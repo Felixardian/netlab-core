@@ -72,8 +72,7 @@ pub(crate) fn clash_memory_inuse_bytes() -> u64 {
     }
 }
 
-/// Parse a cgroup memory limit file body: "max" (v2) and the
-/// v1 near-2^63 sentinel mean unlimited (None).
+#[cfg(test)]
 fn parse_cgroup_memory_limit(body: &str) -> Option<u64> {
     let value: u64 = body.trim().parse().ok()?;
     if value >= (1u64 << 60) {
@@ -83,51 +82,9 @@ fn parse_cgroup_memory_limit(body: &str) -> Option<u64> {
     }
 }
 
-/// clash_api /memory `oslimit`: the tightest finite cgroup
-/// memory limit on this process (v2 memory.max, else v1
-/// memory.limit_in_bytes), walking from the process cgroup up
-/// to the root; 0 when unlimited or unknown, matching the
-/// official no-limit report.
+/// reF1nd api_meta.go reserves this field for future use.
 pub(crate) fn clash_memory_oslimit_bytes() -> u64 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let mut limits: Vec<u64> = Vec::new();
-        // v2: "0::/path" in /proc/self/cgroup.
-        if let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") {
-            for line in cgroup.lines() {
-                if let Some(path) = line.strip_prefix("0::") {
-                    let mut dir = format!("/sys/fs/cgroup{}", path.trim());
-                    loop {
-                        if let Ok(body) = std::fs::read_to_string(format!("{dir}/memory.max")) {
-                            if let Some(limit) = parse_cgroup_memory_limit(&body) {
-                                limits.push(limit);
-                            }
-                        }
-                        if dir == "/sys/fs/cgroup" {
-                            break;
-                        }
-                        match dir.rfind('/') {
-                            Some(idx) if idx >= "/sys/fs/cgroup".len() => dir.truncate(idx),
-                            _ => break,
-                        }
-                    }
-                }
-            }
-        }
-        if limits.is_empty() {
-            if let Ok(body) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-            {
-                if let Some(limit) = parse_cgroup_memory_limit(&body) {
-                    limits.push(limit);
-                }
-            }
-        }
-        limits.into_iter().min().unwrap_or(0)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        0
-    }
+    0
 }
 
 /// clash_api /version string. The version is injected at
@@ -135,7 +92,7 @@ pub(crate) fn clash_memory_oslimit_bytes() -> u64 {
 /// back to the crate version) instead of hard-coding the
 /// official baseline release; a leading `v` on a release tag
 /// is stripped to keep the official `sing-box X.Y.Z` shape.
-pub(crate) fn clash_version() -> String {
+pub fn clash_version() -> String {
     clash_version_string(env!("SING_BOX_BUILD_VERSION"))
 }
 

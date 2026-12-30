@@ -49,6 +49,9 @@ pub(crate) struct GroupConnection {
 /// weakly before.
 pub struct GroupManager {
     pub(crate) selections: Mutex<HashMap<String, String>>,
+    // Keep the user preference separate from the live selection while
+    // a provider member is absent. Serialize swaps with cache persistence.
+    pub(crate) selector_change: Mutex<HashMap<String, String>>,
     /// Manual URLTest delays for selector/loadbalance groups
     /// (libbox URLTest probes any group; history shown in UI).
     pub(crate) manual_delays: Mutex<HashMap<String, HashMap<String, u16>>>,
@@ -108,6 +111,7 @@ impl GroupManager {
     pub fn new(outbounds: &[common::Outbound], urltest_unified_delay: bool) -> Arc<Self> {
         Arc::new(Self {
             selections: Mutex::new(HashMap::new()),
+            selector_change: Mutex::new(HashMap::new()),
             manual_delays: Mutex::new(HashMap::new()),
             urltest_history: Mutex::new(HashMap::new()),
             urltest: Self::build_urltest_states(outbounds),
@@ -290,6 +294,7 @@ impl GroupManager {
                 group: providers,
                 ..
             }) => {
+                let mut missing = self.selector_change.lock().unwrap();
                 let members = self.group_members(group);
                 // Stopped/preview engine: providers have not
                 // loaded, so provider nodes are absent from
@@ -314,16 +319,19 @@ impl GroupManager {
                     .filter(|m| members.contains(m))
                     .or_else(|| default.clone().filter(|d| members.contains(d)))
                     .or_else(|| members.first().cloned());
+                missing.remove(group);
                 self.selections
                     .lock()
                     .unwrap()
                     .insert(group.to_string(), member.to_string());
-                if previous.as_deref() != Some(member) {
-                    self.interrupt_group_connections(group, interrupt_exist_connections);
+                if previous.as_deref() == Some(member) {
+                    return Ok(());
                 }
-                // protocol/group/selector.go SelectOutbound stores
-                // to cache_file when present.
-                host.cache_store_selected(group, member);
+                if !group.is_empty() {
+                    host.cache_store_selected(group, member);
+                }
+                drop(missing);
+                self.interrupt_group_connections(group, interrupt_exist_connections);
                 self.log_tagged(
                     common::LogLevel::Info,
                     &common::instance_log_tag("outbound", "selector", group),
@@ -529,6 +537,8 @@ impl GroupManager {
         if !problems.is_empty() {
             return Err(msg(problems.join("; ")));
         }
+        let mut missing = self.selector_change.lock().unwrap();
+        missing.clear();
         *self.selections.lock().unwrap() = selections;
         Ok(())
     }

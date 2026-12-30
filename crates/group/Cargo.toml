@@ -9,6 +9,7 @@ name = "group"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = "0.22"
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }

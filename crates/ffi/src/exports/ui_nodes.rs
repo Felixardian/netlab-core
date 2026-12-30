@@ -225,8 +225,8 @@ pub(crate) unsafe fn impl_ui_retain_subscription_nodes(
     })
 }
 
-/// libbox `ApplyUIProviderSubscription` (groups is a JSON name
-/// array of the checked groups).
+/// Provider document edit. A JSON array replaces membership. An object
+/// with a selected array preserves references in unchecked groups.
 pub(crate) unsafe fn impl_ui_apply_provider_subscription(
     config: *const c_char,
     provider: *const c_char,

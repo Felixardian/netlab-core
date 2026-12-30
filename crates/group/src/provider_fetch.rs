@@ -39,10 +39,21 @@ impl GroupManager {
     /// fetch retries in the background; see provider.rs module
     /// note), then background loops run.
     pub async fn start_providers(self: &Arc<Self>) -> Result<(), CoreError> {
-        self.scoped(Box::pin(self.start_providers_entry())).await
+        self.scoped(Box::pin(self.start_providers_entry(false)))
+            .await
     }
 
-    pub(crate) async fn start_providers_entry(self: &Arc<Self>) -> Result<(), CoreError> {
+    /// Starting a complete service must surface a failed bootstrap. Standalone
+    /// provider preloading remains available to the lazy dial path.
+    pub async fn start_required_providers(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_providers_entry(true)))
+            .await
+    }
+
+    pub(crate) async fn start_providers_entry(
+        self: &Arc<Self>,
+        required: bool,
+    ) -> Result<(), CoreError> {
         if self.providers_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -55,7 +66,7 @@ impl GroupManager {
                 *token = Arc::new(ProviderCancel::new());
             }
         }
-        let result = self.start_providers_inner().await;
+        let result = self.start_providers_inner(required).await;
         if result.is_err() {
             self.providers_started.store(false, Ordering::SeqCst);
         }
@@ -66,7 +77,10 @@ impl GroupManager {
         result
     }
 
-    pub(crate) async fn start_providers_inner(self: &Arc<Self>) -> Result<(), CoreError> {
+    pub(crate) async fn start_providers_inner(
+        self: &Arc<Self>,
+        required: bool,
+    ) -> Result<(), CoreError> {
         if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
@@ -139,7 +153,7 @@ impl GroupManager {
                     // the startup wait (and the retry loop).
                     self.register_provider_task(runtime::spawn_scoped(async move {
                         manager
-                            .start_remote_provider_initial(provider, host, settled_tx)
+                            .start_remote_provider_initial(provider, host, settled_tx, required)
                             .await;
                     }));
                 }
@@ -165,6 +179,12 @@ impl GroupManager {
             return Err(error);
         }
         for settled in remote_settled {
+            if required {
+                settled
+                    .await
+                    .map_err(|_| msg("initial outbound provider task ended"))??;
+                continue;
+            }
             // Err = task ended without signalling (panic /
             // cancel): settled either way, do not hang.
             if tokio::time::timeout_at(deadline, settled).await.is_err() {
@@ -190,12 +210,13 @@ impl GroupManager {
         self: &Arc<Self>,
         provider: common::Provider,
         host: Arc<dyn crate::host::GroupHost>,
-        settled: tokio::sync::oneshot::Sender<()>,
+        settled: tokio::sync::oneshot::Sender<Result<(), CoreError>>,
+        required: bool,
     ) {
         let mut settled = Some(settled);
-        let settle = |settled: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+        let settle = |settled: &mut Option<tokio::sync::oneshot::Sender<Result<(), CoreError>>>| {
             if let Some(tx) = settled.take() {
-                let _ = tx.send(());
+                let _ = tx.send(Ok(()));
             }
         };
         let ProviderKind::Remote {
@@ -338,6 +359,14 @@ impl GroupManager {
             // backoff until the first success, then the
             // normal update loop takes over.
             if let Err(error) = self.fetch_remote(tag, true).await {
+                if required {
+                    if let Some(tx) = settled.take() {
+                        let _ = tx.send(Err(msg(format!(
+                            "initial outbound provider: {tag}: {error}"
+                        ))));
+                    }
+                    return;
+                }
                 if self.providers_cancel_token().is_cancelled() {
                     settle(&mut settled);
                     return;
@@ -390,9 +419,10 @@ impl GroupManager {
                 // Host strong reference was dropped above;
                 // loops below only need the manager (they
                 // hold it weak and check host_opt).
-                if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
-                    self.spawn_remote_update_loop(tag.clone(), interval);
-                }
+                self.spawn_remote_update_loop(
+                    tag.clone(),
+                    normalize_update_interval(update_interval.as_deref()),
+                );
                 self.spawn_health_loop(tag.clone(), health_check.clone());
                 return;
             }
@@ -401,9 +431,10 @@ impl GroupManager {
         if self.providers_cancel_token().is_cancelled() {
             return;
         }
-        if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
-            self.spawn_remote_update_loop(tag.clone(), interval);
-        }
+        self.spawn_remote_update_loop(
+            tag.clone(),
+            normalize_update_interval(update_interval.as_deref()),
+        );
         self.spawn_health_loop(tag.clone(), health_check.clone());
     }
 
@@ -418,13 +449,16 @@ impl GroupManager {
             return Err(msg(format!("{tag} is not a remote provider")));
         };
         // remote.go decodeContent: raw-cache header + info line.
-        let mut body = content;
-        let mut is_raw = false;
-        if let Some(rest) = body.strip_prefix("# sing-box-provider-raw: v1\n") {
-            body = rest;
-            is_raw = true;
-        }
-        let (info, body) = strip_subscription_info(body);
+        let decoded = decode_provider_body(content);
+        let (first, rest) = decoded.split_once('\n').unwrap_or((&decoded, ""));
+        let is_raw = first.trim_end_matches('\r') == "# sing-box-provider-raw: v1";
+        let (info, raw) = strip_subscription_info(if is_raw { rest } else { &decoded });
+        let decoded_body = if info.is_some() {
+            decode_provider_body(raw)
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        let body = decoded_body.as_ref();
         self.apply_subscription(
             tag,
             body,
@@ -434,11 +468,9 @@ impl GroupManager {
         )?;
         let mut states = self.providers_state.lock().unwrap();
         let state = states.entry(tag.to_string()).or_default();
-        if info.is_some() {
-            state.subscription = info;
-        }
+        state.subscription = info;
         state.updated_at = Some(SystemTime::now());
-        state.last_raw_content = body.to_string();
+        state.last_raw_content = Some(Arc::from(body));
         Ok(is_raw)
     }
 
@@ -602,7 +634,10 @@ impl GroupManager {
                 // when the fetch then fails / is already
                 // updating), fetch errors immediately with
                 // "provider is updating" on collision.
-                self.provider_ticker_reset(tag).notify_one();
+                // Broadcast: batch108 always spawns the normalized
+                // loop, so a second loop may share this Notify;
+                // notify_one would reset only one of them.
+                self.provider_ticker_reset(tag).notify_waiters();
                 self.fetch_remote(tag, false).await
             }
             Some(ProviderKind::Local {
@@ -737,12 +772,10 @@ impl GroupManager {
         }
         {
             let mut updating = self.providers_updating.lock().unwrap();
-            if updating
-                .insert(tag.to_string(), std::time::Instant::now())
-                .is_some()
-            {
+            if updating.contains_key(tag) {
                 return Err(msg("provider is updating"));
             }
+            updating.insert(tag.to_string(), std::time::Instant::now());
         }
         let _guard = UpdatingGuard { manager: self, tag };
         // Test hook only: shorten the bound in regression tests.
@@ -843,119 +876,103 @@ impl GroupManager {
         if cancel.is_cancelled() {
             return Err(msg(format!("provider {tag} update cancelled")));
         }
-        if response.status == 304 {
-            let now = SystemTime::now();
-            let now_unix = now
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            {
+        match response.status {
+            304 => {
+                // A validator alone is not evidence of a cached representation.
+                let (raw, info) = {
+                    let mut states = self.providers_state.lock().unwrap();
+                    let state = states.entry(tag.to_string()).or_default();
+                    let raw = state
+                        .last_raw_content
+                        .clone()
+                        .ok_or_else(|| msg("unexpected status: 304 Not Modified"))?;
+                    (raw, response.subscription.or(state.subscription))
+                };
+                let now = SystemTime::now();
+                // Commit the timestamp only after writing a consistent body and fingerprint.
+                self.save_remote_cache(tag, url, cache_path, &etag, info, &raw, now)?;
                 let mut states = self.providers_state.lock().unwrap();
                 let state = states.entry(tag.to_string()).or_default();
-                if response.subscription.is_some() {
-                    state.subscription = response.subscription;
-                }
+                state.subscription = info;
                 state.updated_at = Some(now);
+                Ok(())
             }
-            // remote.go 304: rewrite path cache from
-            // lastRawContent, refresh cache_file record
-            // (content/hash kept), save errors on the path
-            // file are returned.
-            if let Some(cache_path) = cache_path {
-                let raw = self
-                    .providers_state
-                    .lock()
-                    .unwrap()
-                    .get(tag)
-                    .map(|s| s.last_raw_content.clone())
-                    .unwrap_or_default();
-                let mut cached = String::from("# sing-box-provider-raw: v1\n");
-                if let Some(info) = self.provider_subscription_info(tag) {
-                    cached.push_str(&format!(
-                        "# upload={}; download={}; total={}; expire={};\n",
-                        info.upload, info.download, info.total, info.expire
-                    ));
+            200 => {
+                let text = String::from_utf8_lossy(&response.body);
+                let decoded = decode_provider_body(&text);
+                let (info, raw) = if response.subscription.is_some() {
+                    (response.subscription, decoded)
+                } else {
+                    let (info, body) = strip_subscription_info(&decoded);
+                    (
+                        info,
+                        if info.is_some() {
+                            decode_provider_body(body)
+                        } else {
+                            std::borrow::Cow::Borrowed(body)
+                        },
+                    )
+                };
+                self.apply_subscription(tag, &raw, overrides, exclude, include)?;
+                let now = SystemTime::now();
+                {
+                    let mut states = self.providers_state.lock().unwrap();
+                    let state = states.entry(tag.to_string()).or_default();
+                    state.etag = response.etag.clone();
+                    state.last_raw_content = Some(Arc::from(raw.as_ref()));
+                    // 200 replaces the entire representation, including missing metadata.
+                    state.subscription = info;
+                    state.updated_at = Some(now);
                 }
-                cached.push_str(&raw);
-                if let Some(parent) = std::path::Path::new(cache_path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
-                    }
-                }
-                std::fs::write(cache_path, &cached)
-                    .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
+                self.save_remote_cache(tag, url, cache_path, &response.etag, info, &raw, now)
             }
-            if let Some(mut saved) = self.host().cache_load_subscription(tag) {
-                saved.last_updated_unix = now_unix;
-                saved.url_hash = common::sha256_hash(url.as_bytes()).to_vec();
-                self.host().cache_save_subscription(tag, &saved);
-            }
-            return Ok(());
-        }
-        if response.status != 200 {
-            return Err(msg(format!(
+            _ => Err(msg(format!(
                 "unexpected status: {} {}",
                 response.status, response.reason
-            )));
+            ))),
         }
-        let body = String::from_utf8_lossy(&response.body).into_owned();
-        let (line_info, body) = strip_subscription_info(&body);
-        let info = response.subscription.or(line_info);
-        // Parse/apply first: a bad update keeps the old nodes.
-        self.apply_subscription(tag, body, overrides, exclude, include)?;
-        {
-            let mut states = self.providers_state.lock().unwrap();
-            let state = states.entry(tag.to_string()).or_default();
-            state.etag = response.etag.clone();
-            state.last_raw_content = body.to_string();
-            if info.is_some() {
-                state.subscription = info;
-            }
-            state.updated_at = Some(SystemTime::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_remote_cache(
+        &self,
+        tag: &str,
+        url: &str,
+        path: Option<&str>,
+        etag: &str,
+        info: Option<SubscriptionInfo>,
+        raw: &str,
+        updated: SystemTime,
+    ) -> Result<(), CoreError> {
+        let host = self.host();
+        if path.is_none() && !host.cache_file_exists() {
+            return Ok(());
         }
-        // remote.go saveCacheFile: raw header + info line +
-        // content, to the path file and/or cache_file record.
-        let mut cached = String::from("# sing-box-provider-raw: v1\n");
-        if let Some(info) = info {
-            cached.push_str(&format!(
-                "# upload={}; download={}; total={}; expire={};\n",
-                info.upload, info.download, info.total, info.expire
-            ));
-        }
-        cached.push_str(body);
-        if let Some(cache_path) = cache_path {
-            if let Some(parent) = std::path::Path::new(cache_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        msg(format!("create outbound provider cache directory: {e}"))
-                    })?;
-                }
-            }
-            std::fs::write(cache_path, &cached)
+        let cached = cache_content(info, raw);
+        if let Some(path) = path {
+            replace_cache(std::path::Path::new(path), cached.as_bytes())
                 .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
         }
-        if self.host().cache_file_exists() {
-            let now_unix = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            self.host().cache_save_subscription(
+        if host.cache_file_exists() {
+            host.cache_save_subscription(
                 tag,
                 &adapter::SavedBinary {
-                    hash: if cache_path.is_some() {
+                    last_updated_unix: updated
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64,
+                    last_etag: etag.to_owned(),
+                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
+                    hash: if path.is_some() {
                         common::md5_hash(cached.as_bytes())
                     } else {
                         [0; 16]
                     },
-                    content: if cache_path.is_some() {
-                        Vec::new()
-                    } else {
+                    content: if path.is_none() {
                         cached.into_bytes()
+                    } else {
+                        Vec::new()
                     },
-                    last_updated_unix: now_unix,
-                    last_etag: response.etag.clone(),
-                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
                 },
             );
         }
@@ -973,24 +990,14 @@ pub(crate) fn strip_subscription_info(content: &str) -> (Option<SubscriptionInfo
         _ => (None, content),
     }
 }
-
-/// remote.go normalizeUpdateInterval: negative disables, zero/omitted
-/// is 24h, positive below 1h clamps to 1h.
-pub(crate) fn normalize_update_interval(value: Option<&str>) -> Option<Duration> {
-    let Some(value) = value else {
-        return Some(Duration::from_secs(24 * 3600));
-    };
-    if value.trim().starts_with('-') {
-        return None;
-    }
-    let interval = parse_signed_duration(value).unwrap_or_default();
-    if interval.is_zero() {
-        Some(Duration::from_secs(24 * 3600))
-    } else if interval < Duration::from_secs(3600) {
-        Some(Duration::from_secs(3600))
-    } else {
-        Some(interval)
-    }
+// provider/remote/remote.go NewProvider: non-positive means the default.
+pub(crate) fn normalize_update_interval(value: Option<&str>) -> Duration {
+    value
+        .filter(|v| !v.trim().starts_with('-'))
+        .and_then(parse_signed_duration)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_secs(24 * 3600))
+        .max(Duration::from_secs(3600))
 }
 
 /// adapter.go NewAdapter: interval default 10m, minimum 1m.
@@ -1015,4 +1022,121 @@ pub(crate) fn provider_initial_wait() -> Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(5))
+}
+
+fn cache_content(info: Option<SubscriptionInfo>, raw: &str) -> String {
+    let mut result = String::from("# sing-box-provider-raw: v1\n");
+    if let Some(info) = info {
+        result.push_str(&format!(
+            "# upload={}; download={}; total={}; expire={};\n",
+            info.upload, info.download, info.total, info.expire
+        ));
+    }
+    result.push_str(raw);
+    result
+}
+
+fn replace_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::{fs, io::Write, sync::atomic::AtomicU64};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let index = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".provider-{}-{index}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+// provider/parser/raw.go accepts both alphabets, padding and CR/LF.
+fn decode_provider_body(body: &str) -> std::borrow::Cow<'_, str> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    if body
+        .bytes()
+        .any(|c| !c.is_ascii_alphanumeric() && !b" +/=_-\r\n".contains(&c))
+    {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let normalized: Vec<_> = body
+        .bytes()
+        .filter_map(|byte| match byte {
+            b'=' | b'\r' | b'\n' => None,
+            b' ' | b'+' => Some(b'-'),
+            b'/' => Some(b'_'),
+            other => Some(other),
+        })
+        .collect();
+    URL_SAFE_NO_PAD
+        .decode(normalized)
+        .ok()
+        .and_then(|v| String::from_utf8(v).ok())
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(body))
+}
+
+#[cfg(test)]
+mod batch108 {
+    use super::*;
+
+    #[test]
+    fn schedule_bounds() {
+        for v in [None, Some("0s"), Some("-1s")] {
+            assert_eq!(normalize_update_interval(v), Duration::from_secs(86_400));
+        }
+        assert_eq!(
+            normalize_update_interval(Some("1s")),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            normalize_update_interval(Some("90m")),
+            Duration::from_secs(5400)
+        );
+    }
+
+    #[test]
+    fn cache_format_and_quota() {
+        let info = parse_subscription_info("upload=1 download = 2; total=30;expire=-4").unwrap();
+        assert_eq!(
+            (info.upload, info.download, info.total, info.expire),
+            (1, 2, 30, -4)
+        );
+        let encoded = cache_content(Some(info), "{}");
+        assert_eq!(
+            encoded,
+            "# sing-box-provider-raw: v1\n# upload=1; download=2; total=30; expire=-4;\n{}"
+        );
+        let decoded = decode_provider_body(&encoded);
+        let (restored, body) = strip_subscription_info(decoded.split_once('\n').unwrap().1);
+        assert_eq!(restored.unwrap().total, 30);
+        assert_eq!(body, "{}");
+        assert_eq!(
+            decode_provider_body(&common::base64_encode(encoded.as_bytes())),
+            encoded
+        );
+    }
 }

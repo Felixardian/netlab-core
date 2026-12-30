@@ -137,7 +137,7 @@ pub struct ProviderState {
     pub health: HashMap<String, u16>,
     pub last_content: Vec<u8>,
     /// remote.go lastRawContent: rewritten to cache on 304.
-    pub last_raw_content: String,
+    pub last_raw_content: Option<std::sync::Arc<str>>,
 }
 
 impl GroupManager {

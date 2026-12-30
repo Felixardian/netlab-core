@@ -1528,3 +1528,44 @@ async fn provider_node_removal_cleans_group_state() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn batch108_cold_304_and_failed_refresh() {
+    let state = Arc::new(Mutex::new(RemoteState {
+        status: 304,
+        ..Default::default()
+    }));
+    let server = remote_server(state.clone()).await;
+    let cfg = format!(
+        r#"{{"outbounds":[{{"type":"direct","tag":"d"}}],
+    "providers":[{{"type":"remote","tag":"a","url":"http://{server}/synthetic","download_detour":"d","health_check":{{"enabled":false}}}}]}}"#
+    );
+    let cold = Engine::new(option::parse(&cfg).unwrap());
+    let err = cold.start_inbounds().await.unwrap_err();
+    assert!(err.to_string().contains("304"));
+    assert!(cold.provider_updated_at("a").is_none());
+    cold.close_tasks();
+    {
+        let mut data = state.lock().unwrap();
+        data.status = 200;
+        data.etag = "first".into();
+        data.body = r#"{"outbounds":[{"type":"socks","tag":"unit","server":"127.0.0.1","server_port":1080}]}"#.into();
+    }
+    let engine = Engine::new(option::parse(&cfg).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("a"), ["a/unit"]);
+    assert!(state
+        .lock()
+        .unwrap()
+        .seen_user_agent
+        .starts_with("sing-box "));
+    engine.refresh_provider("a").await.unwrap();
+    assert_eq!(state.lock().unwrap().seen_if_none_match, "first");
+    let saved = engine.provider_updated_at("a").unwrap();
+    state.lock().unwrap().status = 503;
+    assert!(engine.refresh_provider("a").await.is_err());
+    assert_eq!(engine.provider_updated_at("a"), Some(saved));
+    assert_eq!(engine.provider_nodes("a"), ["a/unit"]);
+    assert_eq!(engine.provider_subscription_info("a").unwrap().total, 100);
+    engine.close_tasks();
+}

@@ -105,7 +105,9 @@ async fn read_request_inner(stream: &mut TcpStream) -> Option<Request> {
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            headers
+                .entry(name.trim().to_ascii_lowercase())
+                .or_insert_with(|| value.trim().to_string());
         }
     }
     let content_length: usize = headers
@@ -131,11 +133,16 @@ async fn read_request_inner(stream: &mut TcpStream) -> Option<Request> {
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (
             path_decode(path),
-            query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .map(|(k, v)| (url_decode(k), url_decode(v)))
-                .collect(),
+            query.split('&').filter(|pair| !pair.contains(';')).fold(
+                HashMap::new(),
+                |mut values, pair| {
+                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                    values
+                        .entry(url_decode(key))
+                        .or_insert_with(|| url_decode(value));
+                    values
+                },
+            ),
         ),
         None => (path_decode(&target), HashMap::new()),
     };
@@ -157,10 +164,12 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         307 => "Temporary Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Request Entity Too Large",
+        426 => "Upgrade Required",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -236,6 +245,8 @@ pub(crate) struct StreamPeer {
     buf: Vec<u8>,
     /// Seeded bytes not yet fed through the parser.
     seeded: bool,
+    close_reply: Option<Vec<u8>>,
+    fragmented: bool,
 }
 
 /// Largest inbound websocket frame accepted before the
@@ -256,6 +267,8 @@ impl StreamPeer {
                 Vec::new()
             },
             seeded: websocket && !leftover.is_empty(),
+            close_reply: None,
+            fragmented: false,
         }
     }
 
@@ -274,6 +287,16 @@ impl StreamPeer {
             let opcode = self.buf[0] & 0x0f;
             let masked = self.buf[1] & 0x80 != 0;
             let len7 = (self.buf[1] & 0x7f) as usize;
+            let fin = self.buf[0] & 0x80 != 0;
+            let control = opcode & 8 != 0;
+            if !masked
+                || self.buf[0] & 0x70 != 0
+                || !matches!(opcode, 0 | 1 | 2 | 8 | 9 | 10)
+                || (control && (!fin || len7 > 125))
+                || (!control && (opcode == 0) != self.fragmented)
+            {
+                return (true, pongs);
+            }
             let ext = match len7 {
                 126 => 2,
                 127 => 8,
@@ -310,10 +333,14 @@ impl StreamPeer {
                 }
             }
             self.buf.drain(..total);
+            if !control {
+                self.fragmented = !fin;
+            }
             match opcode {
-                // Close: end the stream (await_peer echoes a
-                // close frame before returning).
-                0x8 => return (true, pongs),
+                0x8 => {
+                    self.close_reply = Some(close_payload(&payload));
+                    return (true, pongs);
+                }
                 // Ping -> pong with the same payload.
                 0x9 => pongs.push(websocket_frame_opcode(0x8a, &payload)),
                 // Pong / text / binary / continuation: panels
@@ -364,9 +391,100 @@ pub(crate) async fn await_peer<T>(
         }
         if close {
             // RFC 6455 close echo; best effort.
-            let _ = write_bounded(stream, &[0x88, 0x00]).await;
+            if let Some(payload) = peer.close_reply.take() {
+                let _ = write_bounded(stream, &websocket_frame_opcode(0x88, &payload)).await;
+            }
             return None;
         }
+    }
+}
+
+impl Request {
+    pub(super) fn websocket(&self) -> bool {
+        self.headers
+            .get("upgrade")
+            .is_some_and(|v| v == "websocket")
+    }
+    pub(super) fn connection_interval(&self) -> Option<Duration> {
+        match self.query.get("interval").map(String::as_str) {
+            None | Some("") => Some(Duration::from_secs(1)),
+            Some(s) => s
+                .parse::<i64>()
+                .ok()
+                .filter(|v| (1..=i64::MAX / 1_000_000).contains(v))
+                .map(|v| Duration::from_millis(v as u64)),
+        }
+    }
+    pub(super) fn origin_allowed(&self, api: &common::ClashApiOptions) -> bool {
+        let Some(origin) = self.headers.get("origin").filter(|v| !v.is_empty()) else {
+            return true;
+        };
+        if api.access_control_allow_origin.is_empty()
+            || api.access_control_allow_origin.iter().any(|pattern| {
+                if pattern == "*" || pattern == origin {
+                    return true;
+                }
+                pattern.split_once('*').is_some_and(|(prefix, suffix)| {
+                    origin
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.ends_with(suffix))
+                })
+            })
+        {
+            return true;
+        }
+        let Some(host) = self.headers.get("host") else {
+            return false;
+        };
+        origin.parse::<http::Uri>().ok().is_some_and(|uri| {
+            uri.scheme().is_some()
+                && uri
+                    .authority()
+                    .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
+        })
+    }
+}
+
+// stream.go replies with only the close code. An empty close has no status.
+fn close_payload(payload: &[u8]) -> Vec<u8> {
+    if payload.is_empty() || payload == 1000u16.to_be_bytes() {
+        return Vec::new();
+    }
+    if let [hi, lo, reason @ ..] = payload {
+        let code = u16::from_be_bytes([*hi, *lo]);
+        if matches!(code,1000..=1003 | 1007..=1011 | 3000..=4999)
+            && std::str::from_utf8(reason).is_ok()
+        {
+            return payload[..2].to_vec();
+        }
+    }
+    1002u16.to_be_bytes().to_vec()
+}
+
+// Go Encoder.Encode terminates each message with LF, also inside a text frame.
+pub(super) fn json_line(value: &Value) -> Vec<u8> {
+    let mut line = escape_json(value.to_string()).into_bytes();
+    line.push(b'\n');
+    line
+}
+pub(super) fn escape_json(json: String) -> String {
+    if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return json;
+    }
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+pub(super) fn stream_payload(websocket: bool, line: &str) -> Vec<u8> {
+    let mut data = Vec::with_capacity(line.len() + 1);
+    data.extend_from_slice(line.as_bytes());
+    data.push(b'\n');
+    if websocket {
+        websocket_frame(&data)
+    } else {
+        data
     }
 }
 
@@ -510,5 +628,50 @@ mod peer_tests {
         .await
         .unwrap();
         assert_eq!(value, None);
+    }
+}
+
+#[cfg(test)]
+mod batch108 {
+    use super::*;
+    #[test]
+    fn interval_is_checked_before_handshake() {
+        let mut req = Request {
+            method: "GET".into(),
+            path: "/connections".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: vec![],
+            leftover: vec![],
+        };
+        for (v, want) in [
+            ("", Some(1000)),
+            ("1", Some(1)),
+            ("30001", Some(30001)),
+            ("9223372036854", Some(9223372036854)),
+            ("9223372036855", None),
+            ("0", None),
+            ("-1", None),
+            ("bad", None),
+        ] {
+            req.query.insert("interval".into(), v.into());
+            assert_eq!(req.connection_interval().map(|d| d.as_millis()), want);
+        }
+    }
+
+    #[test]
+    fn ws_text_line_and_close_bytes() {
+        let text = stream_payload(true, r#"{"up":0,"down":0}"#);
+        assert_eq!(&text[2..], b"{\"up\":0,\"down\":0}\n");
+        assert_eq!(text[0], 0x81);
+        assert_eq!(text[1] as usize, text.len() - 2);
+        assert_eq!(
+            json_line(&json!({"message":"<&>"})),
+            b"{\"message\":\"\\u003c\\u0026\\u003e\"}\n"
+        );
+        assert_eq!(close_payload(&[3, 233, b'x']), [3, 233]);
+        assert_eq!(close_payload(&[3]), [3, 234]);
+        assert_eq!(close_payload(&[3, 233, 255]), [3, 234]);
+        assert!(close_payload(&[]).is_empty());
     }
 }

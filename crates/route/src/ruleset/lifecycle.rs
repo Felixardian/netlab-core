@@ -627,19 +627,9 @@ impl RouteManager {
             .and_then(|v| v.parse::<u64>().ok())
             .map(std::time::Duration::from_millis)
             .unwrap_or(std::time::Duration::from_secs(60));
-        // Queue wait and fetch get separate bounds: a manual
-        // WebUI update queued behind a background initial
-        // fetch otherwise burned its whole bound waiting and
-        // timed out before its own fetch even started
-        // (prism.16 rule update). Official gate queues
-        // unbounded; both bounds here are stated deviations.
-        let _guard = tokio::time::timeout(bound + std::time::Duration::from_secs(5), gate.lock())
-            .await
-            .map_err(|_| {
-                msg(format!(
-                    "rule-set {tag} update timed out waiting for fetch gate"
-                ))
-            })?;
+        // RemoteRuleSet.fetch rejects overlap for a tag instead of queuing
+        // another download for the same resource.
+        let _guard = gate.try_lock().map_err(|_| msg("rule-set is updating"))?;
         // Aggregate load lane (batch 3): at most
         // RULE_SET_LOAD_CONCURRENCY initial/refresh loads
         // hold a body + parsed form at once. The lane

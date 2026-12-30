@@ -74,8 +74,8 @@ impl ServiceManager {
         let type_name = self.outbound_type_name(tag)?;
         // proxies.go proxyInfo: history is the single
         // URLTestHistory of RealTag(tag) with its real probe
-        // time; a failed probe deletes it. `alive`/`extra`
-        // are panel-compat fields reF1nd does not emit: alive
+        // time; a failed probe deletes it. `alive` remains
+        // for the panel compatibility contract. It
         // is false only after a recorded failure, true when
         // never probed or last probe succeeded.
         let real = self.host().real_tag(tag);
@@ -129,7 +129,6 @@ impl ServiceManager {
             "udp": self.host().member_supports_network(tag, "udp"),
             "history": history,
             "alive": alive,
-            "extra": {},
         });
         if self.is_group(tag) {
             let members = self.host().group_members(tag);
@@ -196,8 +195,6 @@ impl ServiceManager {
                 "name": "GLOBAL",
                 "udp": true,
                 "history": [],
-                "alive": true,
-                "extra": {},
                 "all": global_all,
                 "now": default_tag,
             }),
@@ -272,15 +269,8 @@ impl ServiceManager {
             self.respond_error(stream, api, 400, "Body invalid").await;
             return;
         };
-        // An expired panel timeout is an already-cancelled
-        // overall context upstream: the batch returns an
-        // empty result without deleting history, not a 504.
-        // Clamp to 60s: the 32-bit millisecond parse admits
-        // ~24 days, which would pin the handler (and its
-        // admission permit) on a wedged member probe. The
-        // single-proxy delay needs no clamp (16-bit parse,
-        // max ~32s).
-        let timeout = Duration::from_millis(timeout_ms.max(0) as u64).min(Duration::from_secs(60));
+        // api_meta_group.go accepts signed 32-bit milliseconds.
+        let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
         // urltest/loadbalance groups probe their configured
         // link (their URLTest(ctx)); selector groups probe
         // the query url.
@@ -398,11 +388,11 @@ impl ServiceManager {
         match (request.method.as_str(), sub) {
             ("GET", None) => {
                 let info = self.proxy_info_json(name).unwrap_or(Value::Null);
-                self.respond_json(stream, api, 200, info).await;
+                self.respond_proxy_json(stream, api, info).await;
             }
             ("PUT", None) => {
                 // proxies.go updateProxy.
-                let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+                let Ok(body) = decode_clash_body(&request.body, BodyKind::Selector) else {
                     self.respond_error(stream, api, 400, "Body invalid").await;
                     return;
                 };
@@ -415,6 +405,13 @@ impl ServiceManager {
                     return;
                 }
                 let member = body.get("name").and_then(Value::as_str).unwrap_or("");
+                // Pre-start host selection may name a future provider node. The API can
+                // select only members present in the running selector.
+                if !self.host().group_members(name).iter().any(|m| m == member) {
+                    self.respond_error(stream, api, 400, "Selector update error: not found")
+                        .await;
+                    return;
+                }
                 match self.host().select(name, member) {
                     Ok(()) => {
                         self.respond(stream, api, 204, "text/plain", b"", "").await;

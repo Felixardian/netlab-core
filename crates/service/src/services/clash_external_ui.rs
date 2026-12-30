@@ -10,23 +10,46 @@ impl ServiceManager {
         stream: &mut TcpStream,
         api: &common::ClashApiOptions,
         request: &Request,
-    ) -> bool {
-        let is_upgrade = request
-            .headers
-            .get("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-        if !is_upgrade {
-            return false;
+    ) -> Option<bool> {
+        if !request.websocket() {
+            return Some(false);
         }
-        let Some(key) = request.headers.get("sec-websocket-key") else {
-            return false;
-        };
+        let version = request.headers.get("sec-websocket-version");
+        let connection = request.headers.get("connection").is_some_and(|s| {
+            s.split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let key = request
+            .headers
+            .get("sec-websocket-key")
+            .filter(|s| s.len() == 24);
+        if !connection
+            || key.is_none()
+            || !request.headers.contains_key("host")
+            || version.is_none()
+        {
+            self.respond_error(stream, api, 400, "Body invalid").await;
+            return None;
+        }
+        if !version.is_some_and(|v| v == "13") {
+            self.respond(
+                stream,
+                api,
+                426,
+                "text/plain",
+                b"",
+                "Sec-WebSocket-Version: 13\r\n",
+            )
+            .await;
+            return None;
+        }
+        let key = key?;
         let head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n",
             websocket_accept_key(key),
             self.cors_headers(api)
         );
-        write_bounded(stream, head.as_bytes()).await
+        write_bounded(stream, head.as_bytes()).await.then_some(true)
     }
 
     /// clashapi/server.go StartStateStarted external UI:

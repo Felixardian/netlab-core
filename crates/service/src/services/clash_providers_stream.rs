@@ -17,44 +17,31 @@ impl ServiceManager {
                 common::ProviderKind::Local { .. } => "Local",
                 common::ProviderKind::Inline { .. } => "Inline",
             };
-            // provider.go providerInfo: updatedAt is the
-            // provider's real UpdatedAt, subscriptionInfo is
-            // present when the remote provider has one.
+            // Remote providers expose quota counters even before receiving a header.
             let updated_at = self
                 .host()
                 .provider_updated_at(&provider.tag)
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64);
-            // provider.go providerInfo.proxies: the provider's own
-            // nodes. group_members(provider.tag) was wrong here —
-            // a provider tag is not a group outbound, so it always
-            // returned empty and panels showed 0/0.
+                .and_then(|time| jiff::Timestamp::try_from(time).ok())
+                .map(|stamp| stamp.to_string())
+                .unwrap_or_else(|| "0001-01-01T00:00:00Z".to_owned());
             let members = self.host().provider_nodes(&provider.tag);
             let proxies: Vec<Value> = members
                 .iter()
                 .filter_map(|tag| self.proxy_info_json(tag))
                 .collect();
-            // providerInfo.testUrl: the health-check URL panels
-            // probe with; empty made panel delay tests no-ops.
-            let test_url = match &provider.kind {
-                common::ProviderKind::Remote { health_check, .. }
-                | common::ProviderKind::Local { health_check, .. }
-                | common::ProviderKind::Inline { health_check, .. } => health_check
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
-            };
             let mut info = json!({
                 "name": provider.tag,
                 "type": "Proxy",
                 "vehicleType": vehicle,
                 // Go zero time when never updated.
-                "updatedAt": updated_at.map(|ms| rfc3339_ms(ms.max(0) as u64)).unwrap_or_else(|| "0001-01-01T00:00:00Z".to_string()),
+                "updatedAt":updated_at,
                 "proxies": proxies,
-                "testUrl": test_url,
-                "expectedStatus": "",
             });
-            if let Some(sub) = self.host().provider_subscription_info(&provider.tag) {
+            if matches!(provider.kind, common::ProviderKind::Remote { .. }) {
+                let sub = self
+                    .host()
+                    .provider_subscription_info(&provider.tag)
+                    .unwrap_or_default();
                 info["subscriptionInfo"] = json!({
                     "Upload": sub.upload,
                     "Download": sub.download,
@@ -107,27 +94,10 @@ impl ServiceManager {
                     if !is_remote {
                         self.respond(stream, api, 204, "text/plain", b"", "").await;
                     } else {
-                        // Bounded handler wait: a stalled
-                        // subscription fetch must not pin the
-                        // connection (and its admission
-                        // permit) indefinitely; the provider's
-                        // own loop keeps its schedule.
-                        match tokio::time::timeout(
-                            Duration::from_secs(30),
-                            self.host().refresh_provider(rest),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                self.respond(stream, api, 204, "text/plain", b"", "").await
-                            }
-                            Ok(Err(e)) => {
-                                self.respond_error(stream, api, 503, &e.to_string()).await
-                            }
-                            Err(_) => {
-                                self.respond_error(stream, api, 503, "provider refresh timeout")
-                                    .await
-                            }
+                        // The provider owns its deadline and updating guard.
+                        match self.host().refresh_provider(rest).await {
+                            Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                            Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
                         }
                     }
                 }
@@ -144,21 +114,9 @@ impl ServiceManager {
                 self.respond(stream, api, 405, "text/plain", b"", "").await;
                 return;
             }
-            // Bounded handler wait (still always 204): a
-            // wedged probe batch must not pin the connection.
-            if tokio::time::timeout(
-                Duration::from_secs(30),
-                self.host().provider_health_check(name),
-            )
-            .await
-            .is_err()
-            {
-                self.log_tagged(
-                    LogLevel::Warn,
-                    "clash-api",
-                    "provider healthcheck timed out after 30s",
-                );
-            }
+            // Provider.HealthCheck is synchronous at the API boundary. Individual
+            // probes already carry their own deadlines.
+            let _ = self.host().provider_health_check(name).await;
             self.respond(stream, api, 204, "text/plain", b"", "").await;
             return;
         }
@@ -172,24 +130,14 @@ impl ServiceManager {
                 if !known(name) {
                     continue;
                 }
-                // Panels send the full node tag from the
-                // provider's proxies list (`<provider>/<node>`);
-                // accept the bare node name too.
+                // Resolve only names in this provider, including the full prefix.
                 let nodes = self.host().provider_nodes(name);
-                let full = format!("{name}/{proxy}");
-                let target = if nodes.iter().any(|n| n == proxy) {
-                    Some(proxy.to_string())
-                } else if nodes.iter().any(|n| n == &full) {
-                    Some(full)
-                } else {
-                    None
-                };
-                if let Some(target) = target {
+                if nodes.iter().any(|tag| tag == proxy) {
                     if request.method != "GET" {
                         self.respond(stream, api, 405, "text/plain", b"", "").await;
                         return;
                     }
-                    self.handle_proxy_delay(stream, api, request, &target).await;
+                    self.handle_proxy_delay(stream, api, request, proxy).await;
                     return;
                 }
             }
@@ -206,7 +154,9 @@ impl ServiceManager {
     ) {
         // server.go traffic(): one {"up":n,"down":n} per second
         // with per-second deltas, websocket when upgraded.
-        let websocket = self.websocket_upgrade(stream, api, request).await;
+        let Some(websocket) = self.websocket_upgrade(stream, api, request).await else {
+            return;
+        };
         if !websocket {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
@@ -241,11 +191,7 @@ impl ServiceManager {
             );
             last_up = up;
             last_down = down;
-            let payload = if websocket {
-                websocket_frame(line.as_bytes())
-            } else {
-                format!("{line}\n").into_bytes()
-            };
+            let payload = stream_payload(websocket, &line);
             if !write_bounded(stream, &payload).await {
                 return;
             }
@@ -263,6 +209,7 @@ impl ServiceManager {
         let level_text = request
             .query
             .get("level")
+            .filter(|value| !value.is_empty())
             .map(String::as_str)
             .unwrap_or("info");
         let Some(level) = LogLevel::parse(level_text) else {
@@ -277,7 +224,9 @@ impl ServiceManager {
         // in flight — a panel that saw the 200 and then
         // logged a probe could miss its own line.
         let mut subscription = self.logger.subscribe();
-        let websocket = self.websocket_upgrade(stream, api, request).await;
+        let Some(websocket) = self.websocket_upgrade(stream, api, request).await else {
+            return;
+        };
         if !websocket {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
@@ -287,56 +236,23 @@ impl ServiceManager {
                 return;
             }
         }
-        // Heartbeat: without it a disconnected client is
-        // only noticed on the next log line, so quiet
-        // periods accumulate dead stream tasks (the
-        // goroutine-leak class reF1nd.1 fixed upstream).
-        // WebSocket gets a ping frame, plain HTTP a blank
-        // line panels skip; a failed heartbeat write ends
-        // the stream. Writes are time-bounded so a
-        // half-open slow consumer cannot pin the task.
-        // await_peer additionally reads the socket during
-        // the wait, so a close frame / hangup (and client
-        // pings, answered with pong) are handled at once
-        // instead of at the next heartbeat write.
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
-        heartbeat.tick().await;
+        // A silent log stream does not emit synthetic lines or periodic pings.
         let mut peer = StreamPeer::new(websocket, &request.leftover);
         loop {
-            enum Wake {
-                Heartbeat,
-                Entry(Result<common::LogEntry, tokio::sync::broadcast::error::RecvError>),
-            }
-            let wake = await_peer(stream, &mut peer, async {
-                tokio::select! {
-                    _ = heartbeat.tick() => Wake::Heartbeat,
-                    received = subscription.recv() => Wake::Entry(received),
-                }
-            })
-            .await;
-            let entry = match wake {
-                None => return,
-                Some(Wake::Heartbeat) => {
-                    let payload: &[u8] = if websocket { &[0x89, 0x00] } else { b"\n" };
-                    if !write_bounded(stream, payload).await {
-                        return;
-                    }
-                    continue;
-                }
-                Some(Wake::Entry(received)) => received,
+            let Some(entry) = await_peer(stream, &mut peer, subscription.recv()).await else {
+                return;
             };
             match entry {
                 Ok(entry) => {
                     if entry.level > level {
                         continue;
                     }
-                    let line =
-                        json!({"type": entry.level.name(), "payload": entry.payload()}).to_string();
-                    let payload = if websocket {
-                        websocket_frame(line.as_bytes())
-                    } else {
-                        format!("{line}\n").into_bytes()
-                    };
+                    let line = escape_json(format!(
+                        "{{\"type\":{},\"payload\":{}}}",
+                        json!(entry.level.name()),
+                        json!(entry.payload())
+                    ));
+                    let payload = stream_payload(websocket, &line);
                     if !write_bounded(stream, &payload).await {
                         return;
                     }

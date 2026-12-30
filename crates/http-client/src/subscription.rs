@@ -14,23 +14,38 @@ pub struct SubscriptionInfo {
 /// remote.go parseInfo: `upload=..; download=..; total=..; expire=..;`
 pub fn parse_subscription_info(value: &str) -> Option<SubscriptionInfo> {
     let mut info = SubscriptionInfo::default();
-    let mut found = false;
-    for part in value.split(';') {
-        let part = part.trim().trim_start_matches('#').trim();
-        let Some((key, raw)) = part.split_once('=') else {
+    // parseInfo accepts fields separated by whitespace or semicolons,
+    // examines at most four matches, and permits signed decimal values.
+    let mut found = 0;
+    let mut rest = value;
+    while !rest.is_empty() && found < 4 {
+        let Some(pos) = rest.find(['u', 'd', 't', 'e']) else {
+            break;
+        };
+        rest = &rest[pos..];
+        let Some(key) = ["upload", "download", "total", "expire"]
+            .into_iter()
+            .find(|k| rest.starts_with(k))
+        else {
+            rest = &rest[1..];
             continue;
         };
-        let Ok(number) = raw.trim().parse::<i64>() else {
+        rest = rest[key.len()..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(tail) = rest.strip_prefix('=') else {
             continue;
         };
-        match key.trim() {
+        let raw = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let digits = raw.strip_prefix('-').unwrap_or(raw);
+        let len = raw.len() - digits.len() + digits.bytes().take_while(u8::is_ascii_digit).count();
+        let number = raw[..len].parse::<i64>().unwrap_or_default();
+        rest = &raw[len..];
+        match key {
             "upload" => info.upload = number,
             "download" => info.download = number,
             "total" => info.total = number,
-            "expire" => info.expire = number,
-            _ => continue,
+            _ => info.expire = number,
         }
-        found = true;
+        found += 1;
     }
-    found.then_some(info)
+    (found > 0).then_some(info)
 }
