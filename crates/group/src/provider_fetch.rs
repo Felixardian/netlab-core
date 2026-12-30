@@ -1038,43 +1038,6 @@ fn cache_content(info: Option<SubscriptionInfo>, raw: &str) -> String {
     result
 }
 
-fn replace_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::{fs, io::Write, sync::atomic::AtomicU64};
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let (tmp, mut file) = loop {
-        let index = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".provider-{}-{index}.tmp", std::process::id()));
-        if tmp == path {
-            continue;
-        }
-        match options.open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 // provider/parser/raw.go accepts both alphabets, padding and CR/LF.
 fn decode_provider_body(body: &str) -> std::borrow::Cow<'_, str> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
