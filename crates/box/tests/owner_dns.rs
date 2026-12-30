@@ -176,3 +176,74 @@ fn platform_route_never_resolves_non_socket_targets_for_owner() {
     }
     assert_eq!(*calls.lock().unwrap(), vec![("192.0.2.8".to_owned(), 443)]);
 }
+
+#[test]
+fn batch115_owner_numeric_tuple_negative_cache_and_reset() {
+    let e = engine(true, false);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    e.set_owner_finder(Some(Arc::new(move |p, _, _, dst, dp| {
+        calls.lock().unwrap().push((p, dst.to_string(), dp));
+        None
+    })));
+    let run = |name: &str| {
+        let mut t = flow("tcp", name, 443);
+        t.meta.protocol = None;
+        e.route_manager().route_plan(&t, 0, false).unwrap();
+    };
+    run("2001:0db8:0000:0000::2");
+    run("2001:db8::2");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [(6, "2001:db8::2".into(), 443)]
+    );
+    e.reset_network();
+    run("2001:db8::2");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn batch115_my_tun_address_is_local_but_a_neighbour_is_not() {
+    let e=Engine::new(option::parse(r#"{"inbounds":[{"type":"tun","tag":"tun-in","address":["192.0.2.1/30"]}],"route":{"find_process":true,"final":"direct"},"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap());
+    e.set_platform_host(true);
+    e.set_host_environment(HostEnvironment {
+        interface_addresses: vec!["198.51.100.1".parse().unwrap()],
+        ..Default::default()
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    e.set_owner_finder(Some(Arc::new(move |_, src, _, _, _| {
+        calls.lock().unwrap().push(src.to_string());
+        None
+    })));
+    for addr in ["192.0.2.1", "192.0.2.2"] {
+        let mut t = flow("tcp", "198.51.100.2", 443);
+        t.meta.source_ip = Some(addr.parse().unwrap());
+        e.route_manager().route_plan(&t, 0, false).unwrap();
+    }
+    assert_eq!(seen.lock().unwrap().as_slice(), ["192.0.2.1"]);
+}
+
+#[test]
+fn batch115_full_owner_cache_keeps_recent_hits() {
+    let e = engine(true, false);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    e.set_owner_finder(Some(Arc::new(move |_, _, _, _, _| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    })));
+    let lookup = |port| {
+        let target = flow("tcp", "192.0.2.2", port);
+        e.route_manager().route_plan(&target, 0, false).unwrap();
+    };
+    for port in 1..=256 {
+        lookup(port);
+    }
+    lookup(1);
+    lookup(257);
+    lookup(1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 257);
+    lookup(2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 258);
+}

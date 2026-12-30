@@ -20,6 +20,32 @@ pub(crate) struct DefaultNetwork {
     pub(crate) constrained: Option<bool>,
 }
 
+fn interface_type(value: &Value) -> String {
+    match value {
+        Value::Number(n) => match n.as_i64() {
+            Some(0) => "wifi",
+            Some(1) => "cellular",
+            Some(2) => "ethernet",
+            _ => "other",
+        }
+        .into(),
+        Value::String(t) => common::normalize_network_type(t).unwrap_or_else(|| "other".into()),
+        _ => "other".into(),
+    }
+}
+
+fn interface_ips(interface: &Value, field: &str) -> Vec<std::net::IpAddr> {
+    interface[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let text = item.as_str()?;
+            text.split('/').next()?.parse().ok()
+        })
+        .collect()
+}
+
 /// `None`: no entry carries a `default` marker (older
 /// host) — leave the pushed environment alone.
 /// `Some(None)`: markers present, none is the default —
@@ -28,29 +54,26 @@ pub(crate) struct DefaultNetwork {
 pub(crate) fn default_network_from_interfaces(
     interfaces: &[Value],
 ) -> Option<Option<DefaultNetwork>> {
-    let mut marked = false;
+    // A successful empty enumeration is different from a failed callback.
+    let mut marked = interfaces.is_empty();
     for interface in interfaces {
         match interface.get("default") {
             Some(Value::Bool(true)) => {
-                let network_type = match &interface["type"] {
-                    Value::String(text) => {
-                        common::normalize_network_type(text).unwrap_or_else(|| "other".into())
-                    }
-                    Value::Number(n) => match n.as_i64() {
-                        Some(0) => "wifi".into(),
-                        Some(1) => "cellular".into(),
-                        Some(2) => "ethernet".into(),
-                        _ => "other".into(),
+                let name = interface["name"].as_str().unwrap_or_default();
+                if name.is_empty() {
+                    return Some(None);
+                }
+                let index = match interface.get("index") {
+                    None => -1, // legacy host without an index
+                    Some(v) => match v.as_i64().and_then(|i| i32::try_from(i).ok()) {
+                        Some(index) if index >= 0 => index,
+                        _ => return Some(None),
                     },
-                    _ => "other".into(),
                 };
                 return Some(Some(DefaultNetwork {
-                    name: interface["name"].as_str().unwrap_or_default().to_string(),
-                    index: interface["index"]
-                        .as_i64()
-                        .and_then(|v| i32::try_from(v).ok())
-                        .unwrap_or(-1),
-                    network_type,
+                    name: name.to_string(),
+                    index,
+                    network_type: interface_type(&interface["type"]),
                     metered: interface["metered"]
                         .as_bool()
                         .or_else(|| interface["is_expensive"].as_bool()),
@@ -342,6 +365,7 @@ impl ServiceInner {
         let previous_default = ::platform::default_interface();
         let was_paused = self.network_paused;
         let mut env = self.host_environment.clone();
+        let mut wifi_updated = false;
         if let Some(read_wifi) = self.callbacks.read_wifi_state {
             let mut ssid = vec![0u8; 256];
             let mut bssid = vec![0u8; 256];
@@ -360,6 +384,7 @@ impl ServiceInner {
                     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
                     String::from_utf8_lossy(&buf[..end]).to_string()
                 };
+                wifi_updated = true;
                 let ssid = read(&ssid);
                 let bssid = read(&bssid);
                 env.wifi_ssid = if ssid.is_empty() { None } else { Some(ssid) };
@@ -373,89 +398,88 @@ impl ServiceInner {
                     unsafe { get_interfaces(user, buf, cap) }
                 })
             {
-                if let Ok(Value::Array(interfaces)) = serde_json::from_str::<Value>(&text) {
-                    let mut addresses = Vec::new();
-                    let mut addresses_reported = false;
-                    for interface in &interfaces {
-                        if let Some(items) = interface["addresses"].as_array() {
-                            addresses_reported = true;
-                            for item in items {
-                                if let Some(text) = item.as_str() {
-                                    let ip_text = text.split('/').next().unwrap_or(text);
-                                    if let Ok(ip) = ip_text.parse() {
-                                        addresses.push(ip);
-                                    }
-                                }
-                            }
+                if let Ok(Value::Array(mut interfaces)) = serde_json::from_str::<Value>(&text) {
+                    // libbox NetworkInterfaces keeps the first occurrence by
+                    // name. Project the same snapshot into routing and dialers.
+                    let mut names = std::collections::HashSet::new();
+                    interfaces.retain(|it| {
+                        it["name"]
+                            .as_str()
+                            .is_some_and(|n| !n.is_empty() && names.insert(n.to_string()))
+                    });
+                    let current = default_network_from_interfaces(&interfaces);
+                    let changed = matches!(&current,Some(Some(d)) if d.name!=previous_default.name || d.index!=previous_default.index || env.network_type.as_ref()!=Some(&d.network_type));
+                    if changed {
+                        let wifi =
+                            wifi_updated.then(|| (env.wifi_ssid.take(), env.wifi_bssid.take()));
+                        env.clear_network_fields();
+                        if let Some((ssid, bssid)) = wifi {
+                            env.wifi_ssid = ssid;
+                            env.wifi_bssid = bssid;
                         }
                     }
-                    // Replace (not only extend): addresses
-                    // from the previous network must not
-                    // linger after a switch. Hosts that omit
-                    // the field entirely leave the pushed
-                    // values alone.
-                    if addresses_reported {
-                        env.interface_addresses = addresses;
-                    }
-                    let host_interfaces: Vec<::platform::HostInterface> = interfaces
+                    let addresses_reported = interfaces.iter().any(|it| it["addresses"].is_array());
+                    env.host_interfaces = interfaces
                         .iter()
-                        .filter_map(|interface| {
-                            let name = interface["name"].as_str()?.to_string();
-                            let interface_type = match &interface["type"] {
-                                Value::String(text) => common::normalize_network_type(text)
-                                    .unwrap_or_else(|| "other".into()),
-                                Value::Number(n) => match n.as_i64() {
-                                    Some(0) => "wifi".into(),
-                                    Some(1) => "cellular".into(),
-                                    Some(2) => "ethernet".into(),
-                                    _ => "other".into(),
-                                },
-                                _ => "other".into(),
-                            };
-                            Some(::platform::HostInterface {
-                                name,
-                                interface_type,
-                            })
+                        .map(|it| {
+                            (
+                                it["name"].as_str().unwrap_or_default().to_string(),
+                                interface_type(&it["type"]),
+                                interface_ips(it, "addresses"),
+                            )
                         })
                         .collect();
-                    // Always replace the slot, empty
-                    // included: a stale interface list from
-                    // the previous network must not survive.
-                    ::platform::set_host_interfaces(host_interfaces);
-                    // Cold start: the monitor's first
-                    // default-interface publication happens
-                    // before the native handle exists and is
-                    // dropped host-side, so derive
-                    // network_type from the marked default
-                    // interface here — refresh runs before
-                    // engine start, so the first dial already
-                    // matches network_type rules.
-                    match default_network_from_interfaces(&interfaces) {
-                        Some(Some(default)) if default.index >= 0 || !default.name.is_empty() => {
+                    if addresses_reported {
+                        env.interface_addresses = env
+                            .host_interfaces
+                            .iter()
+                            .flat_map(|(_, _, ips)| ips.iter().copied())
+                            .collect();
+                    }
+                    ::platform::set_host_interfaces(
+                        env.host_interfaces
+                            .iter()
+                            .map(|(name, ty, _)| ::platform::HostInterface {
+                                name: name.clone(),
+                                interface_type: ty.clone(),
+                            })
+                            .collect(),
+                    );
+                    match current {
+                        Some(Some(default)) => {
                             self.network_paused = false;
+                            if default.network_type != "wifi" {
+                                env.wifi_ssid = None;
+                                env.wifi_bssid = None;
+                            }
                             env.network_type = Some(default.network_type);
-                            if let Some(metered) = default.metered {
-                                env.network_is_expensive = Some(metered);
+                            if default.metered.is_some() {
+                                env.network_is_expensive = default.metered;
                             }
-                            if let Some(constrained) = default.constrained {
-                                env.network_is_constrained = Some(constrained);
+                            if default.constrained.is_some() {
+                                env.network_is_constrained = default.constrained;
                             }
-                            if !default.name.is_empty() {
-                                ::platform::set_default_interface(::platform::DefaultInterface {
-                                    name: default.name,
-                                    index: default.index,
-                                });
+                            if let Some(entry) =
+                                interfaces.iter().find(|it| it["name"] == default.name)
+                            {
+                                if entry["dns_server"].is_array() {
+                                    env.dns_servers = interface_ips(entry, "dns_server");
+                                }
+                                if let Some(domains) = entry["dns_search_domain"].as_array() {
+                                    env.dns_search_domains = domains
+                                        .iter()
+                                        .filter_map(|s| s.as_str().map(str::to_owned))
+                                        .collect();
+                                }
                             }
+                            ::platform::set_default_interface(::platform::DefaultInterface {
+                                name: default.name,
+                                index: default.index,
+                            });
                         }
-                        Some(_) => {
-                            // Markers present but no default
-                            // (or index -1/none): the default
-                            // network is gone — clear the
-                            // identity and pause work until wake.
+                        Some(None) => {
                             self.network_paused = true;
-                            env.network_type = None;
-                            env.network_is_expensive = None;
-                            env.network_is_constrained = None;
+                            env.clear_network_fields();
                             ::platform::set_default_interface(
                                 ::platform::DefaultInterface::default(),
                             );
@@ -472,6 +496,9 @@ impl ServiceInner {
         // name/index itself (same type+SSID on a
         // different interface is still a switch).
         let network_changed = self.host_environment.network_identity_changed(&env)
+            || self.host_environment.interface_addresses != env.interface_addresses
+            || self.host_environment.dns_servers != env.dns_servers
+            || self.host_environment.dns_search_domains != env.dns_search_domains
             || previous_default != ::platform::default_interface()
             || was_paused != self.network_paused;
         self.host_environment = env.clone();
@@ -522,5 +549,132 @@ mod default_network_tests {
         // Markers but no default: network gone, clear type.
         let gone = vec![json!({"name": "wlan0", "type": 0, "default": false})];
         assert!(matches!(default_network_from_interfaces(&gone), Some(None)));
+    }
+}
+
+#[cfg(test)]
+mod batch115 {
+    use super::*;
+    #[test]
+    fn explicit_loss_is_authoritative_but_legacy_snapshots_still_work() {
+        assert!(matches!(default_network_from_interfaces(&[]), Some(None)));
+        for item in [
+            json!({"name":"wifi0","index":-1,"default":true}),
+            json!({"name":"","index":3,"default":true}),
+            json!({"name":"wifi0","index":4294967296_i64,"default":true}),
+        ] {
+            assert!(matches!(
+                default_network_from_interfaces(&[item]),
+                Some(None)
+            ));
+        }
+        assert!(default_network_from_interfaces(&[json!({"name":"wifi0"})]).is_none());
+        assert_eq!(
+            default_network_from_interfaces(&[json!({"name":"wifi0","default":true,"type":0})])
+                .unwrap()
+                .unwrap()
+                .network_type,
+            "wifi"
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch115_callback {
+    use super::*;
+    unsafe extern "C" fn protect(_: *mut c_void, fd: i32, addr: *const c_char) -> i32 {
+        if fd == 42
+            && !addr.is_null()
+            && unsafe { std::ffi::CStr::from_ptr(addr) }.to_bytes() == b"192.0.2.2"
+        {
+            0
+        } else {
+            -1
+        }
+    }
+    unsafe extern "C" fn snapshot(user: *mut c_void, buf: *mut c_char, cap: i32) -> i32 {
+        let bytes = unsafe { &*user.cast::<String>() }.as_bytes();
+        if cap > bytes.len() as i32 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast(), bytes.len());
+                *buf.add(bytes.len()) = 0;
+            }
+        }
+        bytes.len() as i32
+    }
+    #[test]
+    fn enumeration_protect_and_network_switch() {
+        let mut data = String::from(
+            r#"[{"name":"wifi0","type":0,"index":3,"default":true,"dns_server":["192.0.2.53"],"dns_search_domain":["lab.invalid"],"addresses":["192.0.2.3/24"]},{"name":"wifi0","type":1,"index":4,"addresses":["192.0.2.4/24"]}]"#,
+        );
+        let callbacks = SbPlatformCallbacks {
+            user_data: std::ptr::addr_of_mut!(data).cast(),
+            get_interfaces: Some(snapshot),
+            protect_socket: Some(protect),
+            ..Default::default()
+        };
+        let ptr = unsafe { impl_service_create(c"{}".as_ptr(), &callbacks, std::ptr::null_mut()) };
+        assert!(!ptr.is_null());
+        // Unstarted private service. No real descriptor or socket is used.
+        let svc = unsafe { Box::from_raw(ptr) };
+        let ptr = std::ptr::from_ref(svc.as_ref()).cast_mut();
+        let engine = Engine::new(option::parse("{}").unwrap());
+        {
+            let mut i = svc.inner.lock().unwrap();
+            i.host_gate = Some(HostGate::new());
+            i.install_protector();
+            let hook = ::platform::socket_protector().unwrap();
+            hook(42, Some("192.0.2.2".parse().unwrap())).unwrap();
+            assert_eq!(
+                hook(43, None).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            i.host_gate.as_ref().unwrap().close();
+            assert!(hook(42, Some("192.0.2.2".parse().unwrap())).is_err());
+            i.clear_own_protector();
+            i.refresh_platform_state_locked(&engine);
+            assert_eq!(::platform::host_interfaces().len(), 1);
+            assert_eq!(i.host_environment.interface_addresses.len(), 1);
+            assert_eq!(i.host_environment.host_interfaces.len(), 1);
+            assert_eq!(i.host_environment.dns_servers[0].to_string(), "192.0.2.53");
+            assert_eq!(i.host_environment.dns_search_domains, ["lab.invalid"]);
+            i.host_environment.wifi_ssid = Some("lab".into());
+            i.host_environment.wifi_bssid = Some("02:00:00:00:00:01".into());
+            i.host_environment.network_is_constrained = Some(true);
+        }
+        let update = |name: &std::ffi::CStr, index, ty| unsafe {
+            impl_update_default_interface(ptr, name.as_ptr(), index, ty, 1, 0, std::ptr::null_mut())
+        };
+        assert_eq!(update(c"cell0", 7, 1), SBFFI_OK);
+        assert_eq!(update(c"cell0", 7, 1), SBFFI_OK);
+        {
+            let i = svc.inner.lock().unwrap();
+            assert!(
+                i.host_environment.wifi_ssid.is_none() && i.host_environment.wifi_bssid.is_none()
+            );
+            assert_eq!(i.host_environment.network_type.as_deref(), Some("cellular"));
+            assert!(i.host_environment.interface_addresses.is_empty());
+            assert!(i.host_environment.dns_servers.is_empty());
+        }
+        assert_eq!(update(c"", -1, 3), SBFFI_OK);
+        assert!(svc.inner.lock().unwrap().network_paused);
+        assert_eq!(::platform::default_interface().index, -1);
+        data.clear();
+        data.push_str(r#"[{"name":"wifi1","type":"wifi","index":8,"default":true,"addresses":["198.51.100.1/24"]}]"#);
+        let mut i = svc.inner.lock().unwrap();
+        i.refresh_platform_state_locked(&engine);
+        assert!(!i.network_paused);
+        assert_eq!(i.host_environment.network_type.as_deref(), Some("wifi"));
+        assert_eq!(
+            i.host_environment.interface_addresses[0].to_string(),
+            "198.51.100.1"
+        );
+        data.clear();
+        data.push_str("[]");
+        i.refresh_platform_state_locked(&engine);
+        assert!(i.network_paused);
+        assert!(i.host_environment.interface_addresses.is_empty());
+        assert!(i.host_environment.host_interfaces.is_empty());
+        assert_eq!(::platform::default_interface().index, -1);
     }
 }

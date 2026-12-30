@@ -337,3 +337,30 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
     out.dns01 = parse_acme_dns01(obj, true)?;
     Ok((!out.domain.is_empty()).then_some(out))
 }
+
+#[cfg(test)]
+mod batch115 {
+    #[test]
+    fn malformed_store_and_root_lists_must_not_fall_back_to_system() {
+        for entry in [
+            r#"{"store":false}"#,
+            r#"{"store":1}"#,
+            r#"{"certificate_path":42}"#,
+            r#"{"certificate_directory_path":[true]}"#,
+            r#"{"certificate":[1]}"#,
+        ] {
+            assert!(
+                crate::parse(&format!(r#"{{"certificate":{entry}}}"#)).is_err(),
+                "{entry}"
+            );
+        }
+        for store in ["", "none", "system", "mozilla", "chrome"] {
+            let parsed =
+                crate::parse(&format!(r#"{{"certificate":{{"store":"{store}"}}}}"#)).unwrap();
+            assert_eq!(
+                parsed.certificate.store_kind(),
+                if store.is_empty() { "system" } else { store }
+            );
+        }
+    }
+}

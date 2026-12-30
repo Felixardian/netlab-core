@@ -51,6 +51,7 @@ impl Engine {
             }
         }
         let mut problems = Vec::new();
+        let mut redirect_registered = false;
         for inbound in &self.options.inbounds {
             let tag = &inbound.tag;
             match &inbound.kind {
@@ -74,6 +75,19 @@ impl Engine {
                             problems.push(format!(
                                 "inbound[{tag}]: `{field}` is only supported on Linux"
                             ));
+                        }
+                    }
+                    if let Some(error) = tun.redirect_conflict(cfg!(target_os = "android")) {
+                        problems.push(format!("inbound[{tag}]: {error}"));
+                    }
+                    if linux && tun.host_redirect_mark().is_some() {
+                        if redirect_registered {
+                            problems.push("only one auto-redirect can be configured".into());
+                        }
+                        redirect_registered = true;
+                        if self.options.route.default_mark != 0 {
+                            problems
+                                .push("route.default_mark conflicts with tun.auto_redirect".into());
                         }
                     }
                     for (field, names) in [
@@ -1310,5 +1324,19 @@ impl Engine {
             }
         });
         Ok(addr)
+    }
+}
+
+#[cfg(test)]
+mod batch115_preflight {
+    use super::*;
+    #[test]
+    fn redirect_mark_scope_and_conflicts_precede_listeners() {
+        let config = r#"{"inbounds":[{"type":"tun","tag":"lab","address":["192.0.2.1/30"],"auto_route":true,"auto_redirect":true,"auto_redirect_disable_mark_mode":true,"route_address_set":["lab-set"]}],"route":{"rule_set":[{"type":"inline","tag":"lab-set","rules":[{"ip_cidr":["198.51.100.0/24"]}]}]}}"#;
+        let e = Engine::new(option::parse(config).unwrap());
+        assert!(e
+            .construction_error()
+            .unwrap()
+            .contains("mark mode cannot be disabled"));
     }
 }
