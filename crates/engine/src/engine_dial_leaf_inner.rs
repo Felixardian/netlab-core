@@ -948,7 +948,13 @@ impl Engine {
                     common::instance_log_tag("outbound", "tor", tag),
                 );
                 let client = cell
-                    .get_or_try_init(|| proto::outbound::tor::start(&tor_backend, tor_log))
+                    .get_or_try_init(|| {
+                        proto::outbound::tor::start_with_detour(
+                            &tor_backend,
+                            tor_log,
+                            params.detour.clone().map(|tag| (tag, Arc::downgrade(&ctx))),
+                        )
+                    })
                     .await?
                     .clone();
                 proto::outbound::tor::dial(&client, target).await

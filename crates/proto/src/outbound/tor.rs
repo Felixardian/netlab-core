@@ -34,53 +34,12 @@
 //!   existing local SOCKS5 PT. Other plugin forms require external
 //!   tor. The embedded backend never launches plugin executables.
 //!
-//! Both backends: `detour` and `domain_resolver` are explicit
-//! errors (relay connections cannot be routed through another
-//! outbound; names resolve inside Tor), as are dialer socket
-//! options neither backend can honor (bind_interface,
-//! protect_path, routing_mark, netns, network_type, ...; in
-//! particular the Android protect_socket callback does not
-//! apply, same limitation as official libbox tor). UDP is
-//! unsupported, matching official ListenPacket (os.ErrInvalid).
-//! Clearnet and .onion targets both dial through Tor.
-//!
-//! Dial retry (2026-12-26): transient circuit/timeout
-//! failures during dial (before any application data is
-//! sent) are retried up to 3 times with exponential
-//! backoff + jitter; permanent errors (config, auth,
-//! target refused/rejected, invalid target) fail at once.
-//! Classification uses Arti's typed `ErrorKind`
-//! (`arti_client::HasKind`, tor-error 0.49: e.g.
-//! tor-proto `CircuitClosed` maps to `CircuitCollapse`).
-//! Registered string fallback: tor-proto also reports
-//! `CircProto("Circuit closed while waiting")`, whose kind
-//! is the otherwise-permanent `TorProtocolViolation`; only
-//! that exact circuit-closed wording is treated transient.
-//! After the retries the last error is reported unchanged
-//! (plus layer/kind/attempt diagnostics). External-backend
-//! SOCKS reply codes are classified the same way
-//! (general/network/host-unreachable transient;
-//! refused/not-allowed permanent). Deviation from official
-//! (bine dials once): stated, dial-phase only.
-//!
-//! Tor Reliability follow-up (2026-12-26, local 3/3 fail):
-//! bootstrap returned with ready_for_traffic=false
-//! (frac 0.45-1.00), dial then succeeded after 22-37s and
-//! the stream died exactly ~15s later with bare "Circuit
-//! closed", empty response, dial retry never triggered.
-//! Two candidate causes, both fixed: (a) first connect
-//! released before Arti was ready for traffic -- now
-//! bootstrap/dial wait for ready_for_traffic; (b) relay
-//! copy never flushed, and Arti's DataWriter packs
-//! partial cells, guaranteeing delivery only after
-//! poll_flush (tor-proto docs) -- copy_relay now flushes
-//! each drained chunk (crates/common/src/stream.rs).
-//! Belt-and-suspenders: an Arti stream wrapper rebuilds
-//! the whole connection (redial + replay of buffered
-//! writes, capped) when Circuit closed hits before the
-//! first received byte, up to 3 rebuilds; after the first
-//! byte, errors surface unchanged.
+//! With a detour both backends use a private authenticated loopback SOCKS
+//! bridge for relay connections. Application streams are always opened by
+//! Tor. protocol/tor/outbound.go does not retry a failed stream or replay
+//! application bytes. Backend bootstrap and circuit management remain native.
 
+mod bridge;
 use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -230,10 +189,14 @@ pub fn validate_with_dialer(
     dialer: &common::DialerOptions,
 ) -> Result<TorBackend, CoreError> {
     let mut problems: Vec<String> = Vec::new();
-    if let Some(detour) = &params.detour {
-        problems.push(format!(
-            "detour ({detour}) is not supported: tor relay connections cannot be routed through another outbound"
-        ));
+    if params.detour.is_some()
+        && params.extra_args.iter().any(|arg| {
+            let arg = arg.to_ascii_lowercase();
+            arg == "-f" || arg.starts_with("--defaults-torrc") || arg.contains("socks5proxy")
+        })
+    {
+        problems
+            .push("detour conflicts with upstream proxy or torrc override in extra_args".into());
     }
     if params.domain_resolver {
         problems.push("domain_resolver is not supported: names resolve inside Tor".to_string());
@@ -280,6 +243,9 @@ pub fn validate_with_dialer(
         let mut torrc: Vec<(String, String)> = Vec::new();
         let mut socks_addr: Option<std::net::SocketAddr> = None;
         for (key, value) in &params.torrc {
+            if params.detour.is_some() && key.to_ascii_lowercase().starts_with("socks5proxy") {
+                continue;
+            }
             if key.eq_ignore_ascii_case("DataDirectory") {
                 if data_directory.is_empty() {
                     data_directory = expand_env(value);
@@ -335,6 +301,9 @@ pub fn validate_with_dialer(
         let mut required = std::collections::HashSet::new();
         let mut unsupported_torrc: Vec<String> = Vec::new();
         for (key, value) in &params.torrc {
+            if params.detour.is_some() && key.to_ascii_lowercase().starts_with("socks5proxy") {
+                continue;
+            }
             if key.eq_ignore_ascii_case("DataDirectory") {
                 if data_directory.is_empty() {
                     data_directory = expand_env(value);
@@ -407,11 +376,19 @@ pub fn validate_with_dialer(
     if problems.is_empty() {
         Ok(backend)
     } else {
-        Err(msg(format!("tor outbound: {}", problems.join("; "))))
+        let context = if params.detour.is_some() {
+            " with detour"
+        } else {
+            ""
+        };
+        Err(msg(format!(
+            "tor outbound{context}: {}",
+            problems.join("; ")
+        )))
     }
 }
 
-pub type ArtiClient = arti_client::TorClient<tor_rtcompat::PreferredRuntime>;
+pub type ArtiClient = arti_client::TorClient<bridge::Runtime>;
 
 /// Tor diagnostics sink (boundedness batch 4): every tor
 /// diagnostic goes through the engine logger (tag
@@ -456,6 +433,7 @@ impl TorLog {
 /// A running tor backend for one outbound tag.
 pub struct TorClient {
     backend: TorClientBackend,
+    _bridge: Option<bridge::Bridge>,
     log: TorLog,
 }
 
@@ -467,13 +445,31 @@ enum TorClientBackend {
 /// Spawn/bootstrap the selected backend. Network/process
 /// work happens here; the first dial pays it.
 pub async fn start(backend: &TorBackend, log: TorLog) -> Result<Arc<TorClient>, CoreError> {
+    start_with_detour(backend, log, None).await
+}
+
+pub async fn start_with_detour(
+    backend: &TorBackend,
+    log: TorLog,
+    detour: Option<(String, std::sync::Weak<dyn adapter::DialContext>)>,
+) -> Result<Arc<TorClient>, CoreError> {
+    let bridge = match detour {
+        Some((tag, ctx)) => Some(bridge::Bridge::start(tag, ctx).await?),
+        None => None,
+    };
     let backend = match backend {
-        TorBackend::Arti(config) => TorClientBackend::Arti(bootstrap_arti(config, &log).await?),
+        TorBackend::Arti(config) => {
+            TorClientBackend::Arti(bootstrap_arti(config, &log, bridge.as_ref()).await?)
+        }
         TorBackend::External(config) => {
-            TorClientBackend::External(Arc::new(ExternalTor::spawn(config).await?))
+            TorClientBackend::External(Arc::new(ExternalTor::spawn(config, bridge.as_ref()).await?))
         }
     };
-    Ok(Arc::new(TorClient { backend, log }))
+    Ok(Arc::new(TorClient {
+        backend,
+        log,
+        _bridge: bridge,
+    }))
 }
 
 /// Diagnostic layer a tor dial failure belongs to, so a
@@ -591,13 +587,6 @@ pub fn tor_retry_backoff(retry: u32, jitter_ms: u64) -> std::time::Duration {
     std::time::Duration::from_millis(base_ms + jitter_ms.min(250))
 }
 
-fn retry_jitter_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.subsec_nanos() % 251) as u64)
-        .unwrap_or_default()
-}
-
 /// One failed dial attempt with its classification.
 #[derive(Debug)]
 pub struct TorDialFailure {
@@ -681,10 +670,16 @@ fn arti_config(config: &TorConfig) -> Result<arti_client::TorClientConfig, CoreE
         .map_err(|_| msg("tor outbound: invalid Arti configuration"))
 }
 
-async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClient>, CoreError> {
+async fn bootstrap_arti(
+    config: &TorConfig,
+    log: &TorLog,
+    bridge: Option<&bridge::Bridge>,
+) -> Result<Arc<ArtiClient>, CoreError> {
     let config = arti_config(config)?;
     log.info("layer=bootstrap arti bootstrap starting".to_string());
-    let client = arti_client::TorClient::create_bootstrapped(config)
+    let client = arti_client::TorClient::with_runtime(bridge::runtime(bridge)?)
+        .config(config)
+        .create_bootstrapped()
         .await
         .map_err(|error| {
             let (layer, retryable) =
@@ -813,7 +808,10 @@ impl ExternalTor {
         args
     }
 
-    async fn spawn(config: &ExternalTorConfig) -> Result<ExternalTor, CoreError> {
+    async fn spawn(
+        config: &ExternalTorConfig,
+        bridge: Option<&bridge::Bridge>,
+    ) -> Result<ExternalTor, CoreError> {
         let (data_directory, temp_data_dir) = if config.data_directory.is_empty() {
             let dir = std::env::temp_dir().join(format!(
                 "sing-box-tor-{}-{}",
@@ -844,17 +842,27 @@ impl ExternalTor {
                 (addr, Some(addr))
             }
         };
-        let args = Self::build_args(config, &data_directory, managed);
+        let mut args = Self::build_args(config, &data_directory, managed);
+        let upstream = bridge.map(bridge::Bridge::config);
+        if upstream.is_some() {
+            args.extend(["-f".to_string(), "-".to_string()]);
+        }
         // External tor can echo the entire Bridge line on stderr.
-        let sensitive = config.torrc.iter().any(|(k, _)| {
-            k.eq_ignore_ascii_case("Bridge") || k.eq_ignore_ascii_case("ClientTransportPlugin")
-        }) || config.extra_args.iter().any(|arg| {
-            let lower = arg.to_ascii_lowercase();
-            lower.contains("bridge") || lower.contains("clienttransportplugin")
-        });
+        let sensitive = upstream.is_some()
+            || config.torrc.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("Bridge") || k.eq_ignore_ascii_case("ClientTransportPlugin")
+            })
+            || config.extra_args.iter().any(|arg| {
+                let lower = arg.to_ascii_lowercase();
+                lower.contains("bridge") || lower.contains("clienttransportplugin")
+            });
         let mut child = tokio::process::Command::new(&config.executable_path)
             .args(&args)
-            .stdin(std::process::Stdio::null())
+            .stdin(if upstream.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::null())
             .stderr(if sensitive {
                 std::process::Stdio::null()
@@ -869,6 +877,14 @@ impl ExternalTor {
                     config.executable_path
                 ))
             })?;
+        if let Some(text) = upstream {
+            let mut pipe = child
+                .stdin
+                .take()
+                .ok_or_else(|| msg("tor: missing configuration pipe"))?;
+            pipe.write_all(text.as_bytes()).await?;
+            pipe.shutdown().await?;
+        }
         // Collect the stderr tail for early-exit reporting.
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         if let Some(mut stderr) = child.stderr.take() {
@@ -1086,40 +1102,33 @@ async fn socks_greeting_ok(addr: std::net::SocketAddr) -> bool {
     )
 }
 
-/// Arti connect with dial-phase retry classification.
-pub async fn arti_connect_retry(
-    client: &Arc<ArtiClient>,
+/// A single connection request. Circuit selection is internal to Arti.
+async fn arti_connect_once(
+    client: &ArtiClient,
     host: &str,
     port: u16,
-    log: &TorLog,
 ) -> Result<BoxStream, TorDialFailure> {
-    dial_with_retry(
-        |_attempt| async {
-            client
-                .connect((host, port))
-                .await
-                .map(|stream| Box::pin(stream) as BoxStream)
-                .map_err(|error| {
-                    let kind = arti_client::HasKind::kind(&error);
-                    let message = error.to_string();
-                    let (layer, retryable) = classify_arti_error(kind, &message);
-                    TorDialFailure {
-                        error: msg(format!(
-                            "tor outbound: connect {host}:{port} via tor failed: {error}"
-                        )),
-                        layer,
-                        retryable,
-                        kind: format!("{kind:?}"),
-                    }
-                })
-        },
-        |delay| tokio::time::sleep(delay),
-        retry_jitter_ms,
-        log,
-    )
-    .await
+    client
+        .connect((host, port))
+        .await
+        .map(|stream| Box::pin(stream) as BoxStream)
+        .map_err(|error| {
+            let kind = arti_client::HasKind::kind(&error);
+            let message = error.to_string();
+            let (layer, retryable) = classify_arti_error(kind, &message);
+            TorDialFailure {
+                error: msg(format!(
+                    "tor outbound: connect {host}:{port} via tor failed: {error}"
+                )),
+                layer,
+                retryable,
+                kind: format!("{kind:?}"),
+            }
+        })
 }
 
+// Historical opt-in helpers are kept for existing callers and their tests.
+// Neither backend installs a redial/replay wrapper.
 /// Data-phase Circuit-closed detection on an Arti stream.
 /// tor-proto maps CircuitClosed to io ConnectionReset with
 /// Display "Circuit closed"; the typed ErrorKind is not
@@ -1420,57 +1429,12 @@ pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, Core
             if !client.bootstrap_status().ready_for_traffic() {
                 wait_arti_ready(client, std::time::Duration::from_secs(60), "dial", log).await?;
             }
-            arti_connect_retry(client, &target.host, target.port, log).await
+            arti_connect_once(client, &target.host, target.port).await
         }
-        TorClientBackend::External(tor) => {
-            dial_with_retry(
-                |_attempt| tor.dial_once(target),
-                |delay| tokio::time::sleep(delay),
-                retry_jitter_ms,
-                log,
-            )
-            .await
-        }
+        TorClientBackend::External(tor) => tor.dial_once(target).await,
     };
     match result {
-        Ok(stream) => match &client.backend {
-            TorClientBackend::Arti(client) => {
-                let redial_client = client.clone();
-                let host = target.host.clone();
-                let port = target.port;
-                let redial_log = log.clone();
-                Ok(Box::pin(ArtiRetryStream::new(
-                    stream,
-                    move || {
-                        let client = redial_client.clone();
-                        let host = host.clone();
-                        let log = redial_log.clone();
-                        Box::pin(async move {
-                            if !client.bootstrap_status().ready_for_traffic() {
-                                wait_arti_ready(
-                                    &client,
-                                    std::time::Duration::from_secs(60),
-                                    "rebuild",
-                                    &log,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    TorDialFailure {
-                                        error,
-                                        layer: TorLayer::Bootstrap,
-                                        retryable: false,
-                                        kind: "not-ready".to_string(),
-                                    }
-                                })?;
-                            }
-                            arti_connect_retry(&client, &host, port, &log).await
-                        }) as RedialFuture
-                    },
-                    log.clone(),
-                )) as BoxStream)
-            }
-            TorClientBackend::External(_) => Ok(stream),
-        },
+        Ok(stream) => Ok(stream),
         Err(failure) => {
             // Final failure: layer/kind diagnostics (target
             // stays only in the error itself, as before);
@@ -1515,6 +1479,60 @@ mod tests {
             detour: None,
             domain_resolver: false,
         }
+    }
+
+    #[test]
+    fn batch112_tor_detour() {
+        let mut p = params();
+        p.detour = Some("relay".into());
+        assert!(matches!(validate(&p), Ok(TorBackend::Arti(_))));
+        p.executable_path = "synthetic-tor".into();
+        assert!(matches!(validate(&p), Ok(TorBackend::External(_))));
+    }
+
+    #[tokio::test]
+    async fn batch112_tor_single_attempt() {
+        // Fail a loopback SOCKS greeting. Never start a Tor process.
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let client = TorClient {
+            backend: TorClientBackend::External(Arc::new(ExternalTor {
+                socks_addr: addr,
+                _child: tokio::process::Command::new("true").spawn().unwrap(),
+                temp_data_dir: None,
+            })),
+            _bridge: None,
+            log: TorLog::new(None, "test".into()),
+        };
+        let target = Target {
+            host: "test.invalid".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = socket.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            conn.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            drop(conn);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(900), socket.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let err = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            dial(&client, &target),
+        )
+        .await
+        .expect("Tor must not back off or redial")
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("socks greeting"), "{err}");
+        server.await.unwrap();
     }
 
     #[test]
