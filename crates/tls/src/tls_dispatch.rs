@@ -905,26 +905,21 @@ pub(crate) fn resolve_for_handshake(
         tls.certificate_server_name.clone()
     };
     let sni = client_sni(tls, server);
-    // ECH validates against the inner list (no implicit ALPN). Other
-    // fingerprint backends offer the parrot default ALPN when
-    // none is configured (tls13 shape default / boring chrome);
-    // rustls offers exactly the configured list.
-    let alpn = if tls.alpn.is_empty()
-        && !ech
-        && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
-        && (utls || reality || vision)
-    {
-        // Catalogue ALPN for the parrot; legacy default for Vision alone.
+    // Validate against the same outer offer that the hand-written encoder
+    // emits. ECH still validates the inner list, and BoringSSL uses the
+    // ordinary profile defaults only when no protocols were configured.
+    let alpn = if !ech && backend == TlsBackend::CustomTls13 && (utls || reality || vision) {
+        crate::tls13::select_shape(tls, vision)
+            .effective_alpn(tls)
+            .to_vec()
+    } else if !ech && tls.alpn.is_empty() && backend == TlsBackend::BoringUtls {
         match parrot.and_then(|parrot| {
             parrot.extension(|ext| matches!(ext, common::utls_catalog::Extension::Alpn(_)))
         }) {
-            Some(common::utls_catalog::Extension::Alpn(protocols)) if reality || !vision => {
+            Some(common::utls_catalog::Extension::Alpn(protocols)) => {
                 protocols.iter().map(|proto| proto.to_string()).collect()
             }
-            _ if fingerprint.as_deref() == Some("randomized") && (reality || !vision) => {
-                crate::tls13::randomized_shape().default_alpn.clone()
-            }
-            _ => vec!["h2".to_string(), "http/1.1".to_string()],
+            _ => Vec::new(),
         }
     } else {
         tls.alpn.clone()
