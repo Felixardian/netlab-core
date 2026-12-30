@@ -1311,13 +1311,8 @@ async fn run_stack(
     let mut batch_buffers: Vec<Vec<u8>> = Vec::new();
     let mut current_pressure = MemoryPressure::None;
     let mut last_ingress = Instant::now();
-    // protocol/tun/inbound.go MTU default (non-Android/non-NE): 65535.
-    let mtu = if options.mtu == 0 {
-        65535usize
-    } else {
-        (options.mtu as usize).min(65535)
-    };
-    let hijack_addrs = dns_hijack_addresses(&options);
+    let mtu = options.effective_mtu().min(65535) as usize;
+    let hijack_addrs = options.dns_hijack_addresses();
     let local_addrs: Vec<IpAddr> = options
         .address
         .iter()
@@ -1326,11 +1321,7 @@ async fn run_stack(
         .collect();
     // option/tun.go: udp_timeout default 5m (constant.UDPTimeout),
     // udp_mapping/udp_filtering default endpoint_independent.
-    let udp_timeout = options
-        .udp_timeout
-        .as_deref()
-        .and_then(common::parse_duration)
-        .unwrap_or(std::time::Duration::from_secs(5 * 60));
+    let udp_timeout = options.effective_udp_timeout();
     let udp_mapping = adapter::NatBehavior::parse(&options.udp_mapping);
     let udp_filtering = adapter::NatBehavior::parse(&options.udp_filtering);
     let udp_nat_max = options.udp_nat_max;
@@ -2481,16 +2472,13 @@ pub async fn start_tun_stack(
     .await
 }
 
-pub(crate) async fn start_tun_stack_batched(
-    engine: Arc<dyn DialContext>,
+pub(crate) fn check_tun_fields(
     tag: &str,
-    options: TunOptions,
-    channel: PacketChannel,
+    options: &TunOptions,
     host_applied: bool,
     handled_fields: &[&str],
-    bursts: Option<common::inbound::BurstRx>,
-) -> Result<TunHandle, CoreError> {
-    let mut unimplemented: Vec<String> = unimplemented_platform_fields(&options)
+) -> Result<(), CoreError> {
+    let mut unimplemented: Vec<String> = unimplemented_platform_fields(options)
         .into_iter()
         .filter(|field| {
             !handled_fields
@@ -2499,7 +2487,7 @@ pub(crate) async fn start_tun_stack_batched(
         })
         .collect();
     if !host_applied {
-        for field in host_applied_fields(&options) {
+        for field in host_applied_fields(options) {
             unimplemented.push(format!(
                 "{field} (host-owned: requires a platform open_tun callback)"
             ));
@@ -2511,6 +2499,19 @@ pub(crate) async fn start_tun_stack_batched(
             unimplemented.join(", ")
         )));
     }
+    Ok(())
+}
+
+pub(crate) async fn start_tun_stack_batched(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: TunOptions,
+    channel: PacketChannel,
+    host_applied: bool,
+    handled_fields: &[&str],
+    bursts: Option<common::inbound::BurstRx>,
+) -> Result<TunHandle, CoreError> {
+    check_tun_fields(tag, &options, host_applied, handled_fields)?;
     // address may be empty: official option/tun.go has no
     // default and no requirement (only the system stack errors
     // on a missing interface address, sing-tun stack_system.go).

@@ -38,34 +38,10 @@ impl Prefix {
         self.addr.is_ipv6()
     }
 
-    pub(super) fn contains(&self, other: &Prefix) -> bool {
-        self.addr.is_ipv6() == other.addr.is_ipv6()
-            && self.bits <= other.bits
-            && mask_addr(other.addr, self.bits) == self.addr
-    }
-
+    #[cfg(test)]
     pub(super) fn overlaps(&self, other: &Prefix) -> bool {
-        self.contains(other) || other.contains(self)
-    }
-
-    /// The two halves of this prefix (bits+1).
-    pub(super) fn halves(&self) -> Option<(Prefix, Prefix)> {
-        if self.bits >= addr_bits(self.addr) {
-            return None;
-        }
-        let bits = self.bits + 1;
-        let lo = Prefix {
-            addr: self.addr,
-            bits,
-        };
-        let hi_addr = set_bit(self.addr, self.bits);
-        Some((
-            lo,
-            Prefix {
-                addr: hi_addr,
-                bits,
-            },
-        ))
+        let bits = self.bits.min(other.bits);
+        self.is_v6() == other.is_v6() && mask_addr(self.addr, bits) == mask_addr(other.addr, bits)
     }
 }
 
@@ -106,90 +82,12 @@ pub(super) fn mask_addr(addr: IpAddr, bits: u8) -> IpAddr {
     }
 }
 
-/// Set the bit at position `index` counting from the MSB.
-pub(super) fn set_bit(addr: IpAddr, index: u8) -> IpAddr {
-    match addr {
-        IpAddr::V4(a) => IpAddr::V4((u32::from(a) | (1u32 << (31 - index))).into()),
-        IpAddr::V6(a) => IpAddr::V6((u128::from(a) | (1u128 << (127 - index))).into()),
-    }
-}
-
-/// netipx IPSet RemovePrefix: subtract `exclude` from `ranges`.
-pub(super) fn subtract_prefix(ranges: Vec<Prefix>, exclude: Prefix) -> Vec<Prefix> {
-    let mut out = Vec::new();
-    for range in ranges {
-        if !range.overlaps(&exclude) {
-            out.push(range);
-        } else if exclude.contains(&range) {
-            // Fully excluded.
-        } else if let Some((lo, hi)) = range.halves() {
-            out.extend(subtract_prefix(vec![lo, hi], exclude));
-        }
-    }
-    out
-}
-
-/// sing-tun `BuildAutoRouteRanges` (Linux: no darwin sub-ranges)
-/// plus the `routes()` IPv6-without-auto_route default.
 pub(super) fn build_route_ranges(options: &TunOptions) -> Result<Vec<Prefix>, CoreError> {
-    let addresses: Vec<Prefix> = options
-        .address
-        .iter()
-        .map(|a| Prefix::parse(a))
-        .collect::<Result<_, _>>()?;
-    let route_address: Vec<Prefix> = options
-        .route_address
-        .iter()
-        .map(|a| Prefix::parse(a))
-        .collect::<Result<_, _>>()?;
-    let exclude_address: Vec<Prefix> = options
-        .route_exclude_address
-        .iter()
-        .map(|a| Prefix::parse(a))
-        .collect::<Result<_, _>>()?;
-
-    let mut ranges = Vec::new();
-    for v6 in [false, true] {
-        if !addresses.iter().any(|a| a.is_v6() == v6) {
-            continue;
-        }
-        let family_routes: Vec<Prefix> = route_address
-            .iter()
-            .copied()
-            .filter(|p| p.is_v6() == v6)
-            .collect();
-        let mut family_ranges = if !family_routes.is_empty() {
-            family_routes
-        } else if options.auto_route {
-            vec![Prefix {
-                addr: if v6 {
-                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-                } else {
-                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-                },
-                bits: 0,
-            }]
-        } else {
-            Vec::new()
-        };
-        for exclude in exclude_address.iter().filter(|p| p.is_v6() == v6) {
-            family_ranges = subtract_prefix(family_ranges, *exclude);
-        }
-        ranges.extend(family_ranges);
-    }
-    // routes(): without auto_route, an IPv6 tun still gets a
-    // ::/0 route in the tun table (paired with the oif rule in
-    // rules()) so IPv6 does not leak via the main table.
-    if !options.auto_route
-        && addresses.iter().any(|a| a.is_v6())
-        && !route_address.iter().any(|p| p.is_v6())
-    {
-        ranges.push(Prefix {
-            addr: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            bits: 0,
-        });
-    }
-    Ok(ranges)
+    use crate::tun_routes::{route_ranges, RouteTarget};
+    Ok(route_ranges(options, RouteTarget::Linux)?
+        .into_iter()
+        .map(|(addr, bits)| Prefix { addr, bits })
+        .collect())
 }
 
 // ----------------------------------------------------------------

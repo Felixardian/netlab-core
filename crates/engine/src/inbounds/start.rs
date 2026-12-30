@@ -54,6 +54,47 @@ impl Engine {
         for inbound in &self.options.inbounds {
             let tag = &inbound.tag;
             match &inbound.kind {
+                InboundKind::Tun(tun) => {
+                    // protocol/tun.NewInbound checks these at construction.
+                    // Keep the portable decoder independent of the build target.
+                    let linux = cfg!(any(target_os = "linux", target_os = "android"));
+                    for (enabled, field) in [
+                        (tun.netns.is_some() && !linux, "netns"),
+                        (tun.auto_redirect && !linux, "auto_redirect"),
+                        (
+                            tun.multi_queue
+                                && (!linux
+                                    || self
+                                        .platform_host
+                                        .load(std::sync::atomic::Ordering::Relaxed)),
+                            "multi_queue",
+                        ),
+                    ] {
+                        if enabled {
+                            problems.push(format!(
+                                "inbound[{tag}]: `{field}` is only supported on Linux"
+                            ));
+                        }
+                    }
+                    for (field, names) in [
+                        ("route_address_set", &tun.route_address_set),
+                        ("route_exclude_address_set", &tun.route_exclude_address_set),
+                    ] {
+                        for name in names {
+                            if !self
+                                .options
+                                .route
+                                .rule_sets
+                                .iter()
+                                .any(|set| set.tags.contains(name))
+                            {
+                                problems.push(format!(
+                                    "inbound[{tag}]: parse {field}: rule-set not found: {name}"
+                                ));
+                            }
+                        }
+                    }
+                }
                 InboundKind::Unimplemented { type_name, reason } => {
                     problems.push(format!(
                         "unimplemented inbound {tag} ({type_name}): {reason}"

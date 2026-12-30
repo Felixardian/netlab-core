@@ -1,4 +1,5 @@
 use super::*;
+use crate::tun_routes::{route_ranges, RouteTarget};
 
 /// One external command in a platform plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,33 +138,6 @@ pub(super) fn netmask_v4(prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits)
 }
 
-/// Split-default ranges used by auto_route when no explicit
-/// route_address is configured (sing-tun BuildAutoRouteRanges
-/// with no include ranges: two /1s per family so the original
-/// default route stays for egress binding).
-pub fn auto_route_ranges(options: &TunOptions) -> Vec<(IpAddr, u8)> {
-    if !options.route_address.is_empty() {
-        return parse_addresses(&options.route_address).unwrap_or_default();
-    }
-    let mut ranges = Vec::new();
-    let has_v4 = options.address.iter().any(|a| !a.contains(':'));
-    let has_v6 = options.address.iter().any(|a| a.contains(':'));
-    if has_v4 {
-        ranges.push((IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1));
-        ranges.push((IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1));
-    }
-    if has_v6 {
-        ranges.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1));
-        ranges.push((
-            IpAddr::V6(Ipv6Addr::from([
-                0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ])),
-            1,
-        ));
-    }
-    ranges
-}
-
 /// Fields these backends refuse explicitly (checked before
 /// any device is opened, all listed at once).
 pub fn unsupported_tun_fields(options: &TunOptions) -> Vec<&'static str> {
@@ -174,6 +148,12 @@ pub fn unsupported_tun_fields(options: &TunOptions) -> Vec<&'static str> {
         }
     };
     push(options.strict_route, "strict_route");
+    push(options.iproute2_table_index != 0, "iproute2_table_index");
+    push(options.iproute2_rule_index != 0, "iproute2_rule_index");
+    push(
+        !options.include_android_user.is_empty(),
+        "include_android_user",
+    );
     push(options.auto_redirect, "auto_redirect");
     push(options.netns.is_some(), "netns");
     push(options.multi_queue, "multi_queue");
@@ -218,14 +198,12 @@ pub(super) fn check_supported(tag: &str, options: &TunOptions) -> Result<(), Cor
     }
 }
 
-/// Darwin TUN plan (sing-tun tun_darwin.go start/setRoute):
-/// ifconfig address+mtu+up, split-default (or route_address)
-/// routes via the utun, route_exclude_address via the
-/// pre-existing default gateway when one was resolved.
+/// Darwin routes are computed per family, after subtracting exclusions.
+/// The legacy gateway argument is retained for existing plan callers.
 pub fn darwin_tun_plan(
     interface: &str,
     options: &TunOptions,
-    exclude_gateway: Option<IpAddr>,
+    _exclude_gateway: Option<IpAddr>,
 ) -> Result<PlatformPlan, CoreError> {
     let addresses = parse_addresses(&options.address)?;
     let mtu = options.effective_mtu().to_string();
@@ -275,88 +253,40 @@ pub fn darwin_tun_plan(
             }
         }
     }
-    if options.auto_route {
-        for (range_ip, prefix) in auto_route_ranges(options) {
-            let family = if range_ip.is_ipv6() {
-                "-inet6"
-            } else {
-                "-inet"
-            };
-            let destination = format!("{range_ip}/{prefix}");
-            plan.setup.push(CommandSpec::new(
+    for (range_ip, prefix) in route_ranges(options, RouteTarget::Darwin)? {
+        let family = if range_ip.is_ipv6() {
+            "-inet6"
+        } else {
+            "-inet"
+        };
+        let destination = format!("{range_ip}/{prefix}");
+        plan.setup.push(CommandSpec::new(
+            "route",
+            &[
+                "-n",
+                "add",
+                family,
+                "-net",
+                &destination,
+                "-interface",
+                interface,
+            ],
+        ));
+        plan.teardown.push(
+            CommandSpec::new(
                 "route",
                 &[
                     "-n",
-                    "add",
+                    "delete",
                     family,
                     "-net",
                     &destination,
                     "-interface",
                     interface,
                 ],
-            ));
-            plan.teardown.push(
-                CommandSpec::new(
-                    "route",
-                    &[
-                        "-n",
-                        "delete",
-                        family,
-                        "-net",
-                        &destination,
-                        "-interface",
-                        interface,
-                    ],
-                )
-                .best_effort(),
-            );
-        }
-        // Excluded ranges keep going out the physical
-        // gateway (more specific than the /1s). Without a
-        // resolved gateway this is an explicit error at plan
-        // time, not a silently un-excluded range.
-        let excludes = parse_addresses(&options.route_exclude_address)?;
-        if !excludes.is_empty() {
-            let gateway = exclude_gateway.ok_or_else(|| {
-                msg(
-                    "tun route_exclude_address: no default gateway resolved for exclude routes"
-                        .to_string(),
-                )
-            })?;
-            for (range_ip, prefix) in excludes {
-                let family = if range_ip.is_ipv6() {
-                    "-inet6"
-                } else {
-                    "-inet"
-                };
-                let destination = format!("{range_ip}/{prefix}");
-                plan.setup.push(CommandSpec::new(
-                    "route",
-                    &[
-                        "-n",
-                        "add",
-                        family,
-                        "-net",
-                        &destination,
-                        &gateway.to_string(),
-                    ],
-                ));
-                plan.teardown.push(
-                    CommandSpec::new(
-                        "route",
-                        &[
-                            "-n",
-                            "delete",
-                            family,
-                            "-net",
-                            &destination,
-                            &gateway.to_string(),
-                        ],
-                    )
-                    .best_effort(),
-                );
-            }
-        }
+            )
+            .best_effort(),
+        );
     }
     // Teardown: routes before addresses (reverse of setup
     // groups); the vectors above appended addresses first.
@@ -365,12 +295,11 @@ pub fn darwin_tun_plan(
 }
 
 /// Windows TUN plan (sing-tun tun_windows.go): netsh address,
-/// subinterface MTU, split-default routes bound to the
-/// wintun adapter name with the tun address as nexthop.
+/// subinterface MTU and a per-family next hop.
 pub fn windows_tun_plan(
     interface: &str,
     options: &TunOptions,
-    exclude_gateway: Option<IpAddr>,
+    _exclude_gateway: Option<IpAddr>,
 ) -> Result<PlatformPlan, CoreError> {
     let addresses = parse_addresses(&options.address)?;
     let mtu = options.effective_mtu().to_string();
@@ -418,87 +347,47 @@ pub fn windows_tun_plan(
             .best_effort(),
         );
     }
-    if options.auto_route {
-        for (range_ip, prefix) in auto_route_ranges(options) {
-            let family = if range_ip.is_ipv6() { "ipv6" } else { "ipv4" };
-            // Nexthop is the tun's own address of that family
-            // (on-link route into the adapter).
-            let nexthop = addresses
-                .iter()
-                .find(|(ip, _)| ip.is_ipv6() == range_ip.is_ipv6())
-                .map(|(ip, _)| ip.to_string())
-                .unwrap_or_else(|| range_ip.to_string());
-            plan.setup.push(CommandSpec::new(
+    for (range_ip, prefix) in route_ranges(options, RouteTarget::Windows)? {
+        let family = if range_ip.is_ipv6() { "ipv6" } else { "ipv4" };
+        let nexthop = options
+            .next_address(range_ip.is_ipv6())
+            .or_else(|| {
+                addresses
+                    .iter()
+                    .find(|(ip, _)| ip.is_ipv6() == range_ip.is_ipv6())
+                    .map(|(ip, _)| *ip)
+            })
+            .ok_or_else(|| msg("missing Windows TUN gateway address"))?;
+        plan.setup.push(CommandSpec::new(
+            "netsh",
+            &[
+                "interface",
+                family,
+                "add",
+                "route",
+                &format!("prefix={range_ip}/{prefix}"),
+                &format!("interface={interface}"),
+                &format!("nexthop={nexthop}"),
+                "metric=0",
+                "store=active",
+            ],
+        ));
+        plan.teardown.push(
+            CommandSpec::new(
                 "netsh",
                 &[
                     "interface",
                     family,
-                    "add",
+                    "delete",
                     "route",
                     &format!("prefix={range_ip}/{prefix}"),
                     &format!("interface={interface}"),
                     &format!("nexthop={nexthop}"),
-                    "metric=0",
                     "store=active",
                 ],
-            ));
-            plan.teardown.push(
-                CommandSpec::new(
-                    "netsh",
-                    &[
-                        "interface",
-                        family,
-                        "delete",
-                        "route",
-                        &format!("prefix={range_ip}/{prefix}"),
-                        &format!("interface={interface}"),
-                        &format!("nexthop={nexthop}"),
-                        "store=active",
-                    ],
-                )
-                .best_effort(),
-            );
-        }
-        let excludes = parse_addresses(&options.route_exclude_address)?;
-        if !excludes.is_empty() {
-            let gateway = exclude_gateway.ok_or_else(|| {
-                msg(
-                    "tun route_exclude_address: no default gateway resolved for exclude routes"
-                        .to_string(),
-                )
-            })?;
-            for (range_ip, prefix) in excludes {
-                let family = if range_ip.is_ipv6() { "ipv6" } else { "ipv4" };
-                plan.setup.push(CommandSpec::new(
-                    "netsh",
-                    &[
-                        "interface",
-                        family,
-                        "add",
-                        "route",
-                        &format!("prefix={range_ip}/{prefix}"),
-                        &format!("nexthop={gateway}"),
-                        "metric=0",
-                        "store=active",
-                    ],
-                ));
-                plan.teardown.push(
-                    CommandSpec::new(
-                        "netsh",
-                        &[
-                            "interface",
-                            family,
-                            "delete",
-                            "route",
-                            &format!("prefix={range_ip}/{prefix}"),
-                            &format!("nexthop={gateway}"),
-                            "store=active",
-                        ],
-                    )
-                    .best_effort(),
-                );
-            }
-        }
+            )
+            .best_effort(),
+        );
     }
     plan.teardown.reverse();
     Ok(plan)

@@ -36,6 +36,7 @@ pub mod packet_io;
 pub use host as platform;
 pub mod system_proxy;
 pub mod tun_platform;
+pub mod tun_routes;
 
 pub use common::{BindAddress, DialerOptions};
 pub use egress::{

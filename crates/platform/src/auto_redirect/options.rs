@@ -39,57 +39,14 @@ pub fn effective_nfqueue(options: &TunOptions) -> u16 {
 
 /// sing-tun `DNSModeOrDefault`.
 pub fn dns_mode(options: &TunOptions) -> &str {
-    if options.dns_mode.is_empty() {
-        if options.auto_route {
-            "hijack"
-        } else {
-            "disabled"
-        }
-    } else {
-        &options.dns_mode
-    }
+    options.effective_dns_mode()
 }
 
-/// sing-tun `Inet4DNSAddress` / `Inet6DNSAddress`.
+/// The redirector needs the first server of each configured family.
 pub fn dns_servers(options: &TunOptions) -> (Option<IpAddr>, Option<IpAddr>) {
-    let mut v4 = None;
-    let mut v6 = None;
-    for text in &options.dns_address {
-        if let Ok(addr) = text.parse::<IpAddr>() {
-            if addr.is_ipv4() {
-                v4.get_or_insert(addr);
-            } else {
-                v6.get_or_insert(addr);
-            }
-        }
-    }
-    for prefix in &options.address {
-        let Some((addr, bits)) = prefix.split_once('/') else {
-            continue;
-        };
-        let (Ok(addr), Ok(bits)) = (addr.parse::<IpAddr>(), bits.parse::<u32>()) else {
-            continue;
-        };
-        let next = match addr {
-            IpAddr::V4(a) if bits < 32 => {
-                let next = u32::from(a).wrapping_add(1);
-                let mask = u32::MAX << (32 - bits);
-                (next & mask == u32::from(a) & mask).then(|| IpAddr::V4(next.into()))
-            }
-            IpAddr::V6(a) if bits < 128 => {
-                let next = u128::from(a).wrapping_add(1);
-                let mask = u128::MAX << (128 - bits);
-                (next & mask == u128::from(a) & mask).then(|| IpAddr::V6(next.into()))
-            }
-            _ => None,
-        };
-        if let Some(next) = next {
-            if next.is_ipv4() {
-                v4.get_or_insert(next);
-            } else {
-                v6.get_or_insert(next);
-            }
-        }
-    }
-    (v4, v6)
+    let servers = options.dns_servers().unwrap_or_default();
+    (
+        servers.iter().copied().find(IpAddr::is_ipv4),
+        servers.into_iter().find(IpAddr::is_ipv6),
+    )
 }

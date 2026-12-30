@@ -2010,7 +2010,7 @@ mod tests {
         parse(
             r#"{"inbounds":[{"type":"tun","tag":"tun","address":["172.19.0.1/30"],
                 "auto_route":true,"auto_redirect":true,"auto_redirect_input_mark":"0o10",
-                "auto_redirect_output_mark":null}],
+                "auto_redirect_output_mark":0}],
                "outbounds":[{"type":"direct","tag":"d"}]}"#,
         )
         .unwrap();

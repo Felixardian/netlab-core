@@ -2254,7 +2254,7 @@ async fn tun_hijacked_dns_owner_uses_original_udp_socket() {
         "final":"hosts"
       },
       "inbounds":[{"type":"tun","tag":"tun-in","stack":"go","mtu":1500,
-                   "address":["172.18.0.1/30"],"dns_mode":"hijack","dns_address":["172.18.0.2"]}],
+                   "address":["172.18.0.1/30"],"dns_mode":"hijack"}],
       "outbounds":[{"type":"direct","tag":"direct"}],
       "route":{"find_process":true,"final":"direct"}
     }"#;
