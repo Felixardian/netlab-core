@@ -34,7 +34,7 @@ pub struct Hysteria2Params<'a> {
 // 0.11's generic BBR can enter ProbeRTT on the first busy ACK round.
 fn hy2_congestion(up_mbps: i64, profile: &str) -> &'static str {
     if up_mbps > 0 {
-        return ""; // transport_config selects Brutal by brutal_bps.
+        return ""; // The auth response selects the per-connection sender.
     }
     match profile {
         "conservative" => "bbr-profile:conservative",
@@ -51,6 +51,42 @@ fn hy2_default_uses_standard_profile_unless_rate_limited() {
         assert_eq!(hy2_congestion(10, profile), "");
     }
     assert_eq!(hy2_congestion(10, ""), "");
+}
+
+// sing-quic hysteria2/client.go authenticateAndWrap. The response uses
+// bytes/s. A missing, malformed or zero Rx leaves the client hint intact.
+// "auto" asks for bandwidth detection even if the client supplied a rate.
+fn hy2_upload_bps(up_mbps: i64, rx: Option<&str>) -> Option<u64> {
+    if up_mbps <= 0 || rx == Some("auto") {
+        return None;
+    }
+    let local = (up_mbps as u64).saturating_mul(MBPS_TO_BPS);
+    let remote = rx
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(local);
+    Some(local.min(remote).saturating_mul(8))
+}
+
+#[test]
+fn hy2_upload_negotiation_preserves_auto_units_and_caps() {
+    assert_eq!(hy2_upload_bps(0, Some("12500000")), None);
+    assert_eq!(hy2_upload_bps(-1, None), None);
+    assert_eq!(hy2_upload_bps(300, Some("auto")), None);
+    assert_eq!(hy2_upload_bps(300, Some("12500000")), Some(100_000_000));
+    assert_eq!(hy2_upload_bps(300, Some("1")), Some(8));
+    for rx in [
+        None,
+        Some("0"),
+        Some(""),
+        Some("+1"),
+        Some("bad"),
+        Some("50000000"),
+    ] {
+        assert_eq!(hy2_upload_bps(300, rx), Some(300_000_000));
+    }
+    assert_eq!(hy2_upload_bps(i64::MAX, None), Some(u64::MAX));
 }
 
 pub(super) async fn hysteria2_conn(
@@ -81,14 +117,20 @@ pub(super) async fn hysteria2_conn(
         gecko: params.gecko,
         default_alpn: Some("h3"),
         congestion: hy2_congestion(params.up_mbps, params.bbr_profile),
-        brutal_debug: params.brutal_debug,
-        logger: engine.logger(),
-        log_tag: params.log_tag.clone(),
-        brutal_bps: if params.up_mbps > 0 {
-            params.up_mbps as u64 * 1_000_000
-        } else {
-            0
-        },
+        // Quinn fixes the factory before dialing. Reuse the per-connection
+        // switch from the inbound, including for realm and 0-RTT retries.
+        // The common no-hint path keeps its lock-free BBR factory.
+        hy2_upload: (params.up_mbps > 0).then(|| {
+            let profile = quic::bbr_profile::parse_profile(params.bbr_profile)
+                .unwrap_or(quic::bbr_profile::PROFILE_STANDARD);
+            Arc::new(quic::brutal::DynamicBrutalConfig {
+                fallback: Arc::new(quic::bbr_profile::BbrProfileConfig { profile }),
+                handle: quic::brutal::DynamicBrutalHandle::new(),
+                logger: engine.logger(),
+                log_tag: params.log_tag.clone(),
+            })
+        }),
+        brutal_bps: 0,
         detour: params.detour,
         hy2_defaults: true,
         early_data: true,
@@ -155,7 +197,7 @@ pub(super) async fn hysteria2_conn(
     } else {
         connect(engine, cache, &dial, inbound, false).await?
     };
-    let (send, udp_enabled) = match hysteria2_auth(&conn, params).await {
+    let (send, udp_enabled, upload_bps) = match hysteria2_auth(&conn, params).await {
         Ok(pair) => pair,
         Err(e) => {
             // Auth sent as 0-RTT early data is discarded when
@@ -175,6 +217,9 @@ pub(super) async fn hysteria2_conn(
             retry.inspect_err(|_| conn.close(0u32.into(), b""))?
         }
     };
+    if let (Some(upload), Some(bps)) = (&dial.hy2_upload, upload_bps) {
+        upload.handle.set_brutal(bps, params.brutal_debug);
+    }
     *cache.hy2_udp_enabled.lock().unwrap() = udp_enabled;
     if udp_enabled {
         spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Hysteria2);
@@ -238,6 +283,7 @@ pub(super) async fn hysteria2_auth(
     (
         h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
         bool,
+        Option<u64>,
     ),
     CoreError,
 > {
@@ -288,7 +334,15 @@ pub(super) async fn hysteria2_auth(
             // Go strconv.ParseBool true spellings. Missing or invalid
             // values keep UDP disabled, as in AuthResponseFromHeader.
             .is_some_and(|v| matches!(v, "1" | "t" | "T" | "true" | "True" | "TRUE"));
-        Ok((send_request, udp_enabled))
+        let rx = response
+            .headers()
+            .get("hysteria-cc-rx")
+            .and_then(|v| v.to_str().ok());
+        Ok((
+            send_request,
+            udp_enabled,
+            hy2_upload_bps(params.up_mbps, rx),
+        ))
     };
     tokio::time::timeout(timeout, auth)
         .await
@@ -419,14 +473,12 @@ pub(super) async fn hysteria1_conn(
         // Hysteria v1 always runs Brutal at the send rate
         // (send_bps is bytes/sec in the v1 protocol).
         brutal_bps: params.send_bps.saturating_mul(8),
+        hy2_upload: None,
         detour: params.detour,
         // Same window/idle/keep-alive defaults as hy2
         // (hysteria/protocol.go constants).
         hy2_defaults: true,
         early_data: false,
-        brutal_debug: false,
-        logger: None,
-        log_tag: String::new(),
     };
     let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound, false).await?;
     // Control stream: ClientHello -> ServerHello (10s timeout,
