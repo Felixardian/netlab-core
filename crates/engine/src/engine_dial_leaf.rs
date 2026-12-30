@@ -54,9 +54,12 @@ impl Engine {
             let dialer = self.dialer_for(tag);
             let result = tls::tls::with_ech_config_query(
                 ech_query,
-                Box::pin(net::with_dialer_options(
-                    dialer,
-                    Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                Box::pin(net::socket::with_interface_history(
+                    self.interface_history(tag, &dialer),
+                    net::with_dialer_options(
+                        dialer,
+                        Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                    ),
                 )),
             )
             .await;
@@ -73,9 +76,12 @@ impl Engine {
                 chain.clone(),
                 tls::tls::with_ech_config_query(
                     ech_query,
-                    Box::pin(net::with_dialer_options(
-                        dialer,
-                        Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                    Box::pin(net::socket::with_interface_history(
+                        self.interface_history(tag, &dialer),
+                        net::with_dialer_options(
+                            dialer,
+                            Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                        ),
                     )),
                 ),
             )

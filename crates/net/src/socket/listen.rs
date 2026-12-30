@@ -219,26 +219,10 @@ pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let make = || std::net::UdpSocket::bind(bind_addr);
     let socket = with_netns(&options, make)?;
     socket.set_nonblocking(true)?;
-    let mut effective = options.clone();
-    if effective.bind_interface.is_none() {
-        if let Some(interface) = options
-            .network_type
-            .iter()
-            .chain(options.fallback_network_type.iter())
-            .find_map(|t| interface_for_type(t))
-        {
-            effective.bind_interface = Some(interface);
-        } else if !options.network_type.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "no host interface of network_type {:?} (host must push interfaces)",
-                    options.network_type
-                ),
-            ));
-        }
+    if interfaces::enabled(&options) {
+        interfaces::bind_serial(raw_fd(&socket), &options)?;
     }
-    apply_dialer_options(raw_fd(&socket), &effective, false)?;
+    apply_dialer_options(raw_fd(&socket), &options, false)?;
     apply_udp_socket_buffer(raw_fd(&socket));
     protect_fd_for(raw_fd(&socket), Some(addr.ip()))?;
     Ok(socket)

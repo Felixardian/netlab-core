@@ -272,9 +272,12 @@ impl Engine {
         let dialer = self.dialer_for(tag);
         let inner: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + '_>,
-        > = Box::pin(net::with_dialer_options(
-            dialer,
-            Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+        > = Box::pin(net::socket::with_interface_history(
+            self.interface_history(tag, &dialer),
+            net::with_dialer_options(
+                dialer,
+                Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+            ),
         ));
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             let result = tls::tls::with_ech_config_query(ech_query, inner).await;

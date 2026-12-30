@@ -5,10 +5,10 @@
 //! inbound listeners face clients and skip protect.
 
 use common::{BindAddress, DialerOptions};
-use platform::{
-    bind_to_interface, format_os_error, interface_for_type, interface_index, protect_fd,
-    protect_fd_for, resolve_netns, resolve_netns_path, set_socket_mark,
-};
+pub use interfaces::{with_interface_history, InterfaceHistory};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use platform::{format_os_error, resolve_netns};
+use platform::{interface_index, protect_fd, protect_fd_for, resolve_netns_path, set_socket_mark};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
@@ -39,12 +39,11 @@ pub(crate) use sys::{
     with_netns,
 };
 mod dial;
+mod interfaces;
 #[allow(unused_imports)]
 use dial::*;
 #[allow(unused_imports)]
-pub(crate) use dial::{
-    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY,
-};
+pub(crate) use dial::{connect_mptcp, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY};
 pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_std};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unused_imports)]

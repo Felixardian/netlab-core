@@ -273,6 +273,8 @@ pub struct DialerOptions {
     /// fragmentation there and disables it (DF) elsewhere
     /// (common/dialer/default.go, common/listener/listener_udp.go).
     pub udp_fragment_default: bool,
+    /// Runtime only, analogous to InterfaceMonitor.MyInterfaces.
+    pub own_interfaces: Vec<String>,
     pub network_strategy: Option<String>,
     pub network_type: Vec<String>,
     pub fallback_network_type: Vec<String>,
@@ -289,6 +291,7 @@ impl DialerOptions {
         // it does not make the dialer non-empty.
         let mut this = self.clone();
         this.udp_fragment_default = false;
+        this.own_interfaces.clear();
         this == DialerOptions::default()
     }
 }

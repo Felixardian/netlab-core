@@ -66,6 +66,7 @@ pub struct Engine {
 
 /// proto_cache domain state (Phase 3a; 11 fields).
 pub(crate) struct ProtoCacheState {
+    pub(crate) interface_history: Mutex<HashMap<String, Arc<net::socket::InterfaceHistory>>>,
     pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
     pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
     /// Pooled v2ray grpc/http/quic sessions by pool key
