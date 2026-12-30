@@ -247,12 +247,12 @@ impl Engine {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + 'a>,
     > {
-        Box::pin(async move {
-            adapter::with_exchange_dial_guard(
-                &format!("listen_packet {tag}"),
-                Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
-            )
-            .await?
+        let engine = self.clone();
+        let (tag, dst, inbound) = (tag.to_owned(), dst.clone(), inbound.to_owned());
+        super::engine_dial_leaf::chain_hop(tag.clone(), "udp", async move {
+            engine
+                .listen_packet_leaf_scoped(&tag, &dst, &inbound, depth)
+                .await
         })
     }
 

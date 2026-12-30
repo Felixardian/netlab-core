@@ -111,9 +111,8 @@ fn outcome(error: Option<String>) -> String {
 
 #[test]
 fn d02_synthetic_depth_probe() {
-    // Unoptimized nested protocol futures exhaust libtest's default stack
-    // even at 16 stream hops. The 64 KiB selector test below always runs
-    // in its own thread with an independent, explicit stack size.
+    // Retain the original timing harness. The independent 96-hop case
+    // below runs with the default libtest stack even in debug mode.
     if cfg!(debug_assertions) {
         std::thread::Builder::new()
             .name("d02-debug-probe".into())
@@ -137,10 +136,8 @@ async fn run_probe() {
                  elapsed: u128,
                  result: String| {
         let expected = match case {
-            "stream" | "packet" if depth <= 32 => "blocked by block outbound",
-            "stream" | "packet" => "detour chain too deep (cycle?)",
-            "selector" if depth <= 32 => "ok",
-            "selector" | "low_stack_negative" => "outbound group nesting too deep (cycle?)",
+            "stream" | "packet" => "blocked by block outbound",
+            "selector" | "low_stack_positive" => "ok",
             "ring_selected" => "circular outbound dependency: a -> b -> a",
             "ring_unselected" => "circular outbound dependency: root -> a -> b -> a",
             _ => unreachable!(),
@@ -167,7 +164,7 @@ async fn run_probe() {
     };
 
     for (case, network, call_kind) in [("stream", "tcp", 0u8), ("packet", "udp", 1u8)] {
-        for depth in [16usize, 17, 18, 32, 33] {
+        for depth in [16usize, 17, 18, 32, 33, 34, 65] {
             let engine = make_engine(&detour_config(depth));
             assert!(engine.construction_error().is_none());
             for iteration in 0..9 {
@@ -191,7 +188,7 @@ async fn run_probe() {
         }
     }
 
-    for depth in [16usize, 17, 18, 32, 33] {
+    for depth in [16usize, 17, 18, 32, 33, 34, 65] {
         let engine = make_engine(&config(depth, true));
         assert!(engine.construction_error().is_none());
         for iteration in 0..9 {
@@ -249,11 +246,27 @@ async fn run_probe() {
             .unwrap();
         write(
             &mut raw,
-            "low_stack_negative",
+            "low_stack_positive",
             33,
             trial,
             low_stack.0,
             low_stack.1,
         );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch112_deep_detour_default_stack() {
+    let engine = make_engine(&detour_config(96));
+    for network in ["tcp", "udp"] {
+        let error = if network == "tcp" {
+            engine.dial_via("d0", &target(network)).await.err()
+        } else {
+            engine.listen_packet_via("d0", &target(network)).await.err()
+        }
+        .expect("must reach block")
+        .to_string();
+        assert!(error.ends_with("blocked by block outbound"), "{error}");
+        assert_eq!(error.matches("detour ").count(), 96);
     }
 }

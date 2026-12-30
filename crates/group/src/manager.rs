@@ -407,7 +407,8 @@ impl GroupManager {
     pub fn real_tag(&self, tag: &str) -> String {
         let host = self.host();
         let mut current = tag.to_string();
-        for _ in 0..16 {
+        let mut visited = std::collections::HashSet::new();
+        while visited.insert(current.clone()) {
             match host.kind_clone(&current) {
                 Some(OutboundKind::Selector { default, .. }) => {
                     let members = self.group_members(&current);
@@ -462,16 +463,25 @@ impl GroupManager {
     pub fn resolve_group_network_key(
         &self,
         tag: &str,
-        depth: usize,
+        _depth: usize,
         network: &str,
         key: Option<&(String, String)>,
     ) -> Result<String, CoreError> {
-        // Each selected group consumes one hop. A leaf at the limit is
-        // valid. Keep a single stack frame even on small worker stacks.
+        // Dynamic provider members may change after startup validation.
+        // A repeated active tag, never a hop count, terminates the walk.
         let mut current = tag;
         let mut picked;
-        for _ in depth..=adapter::OUTBOUND_CHAIN_MAX_DEPTH {
+        let mut path = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        loop {
             let tag = current;
+            if !visited.insert(tag.to_owned()) {
+                path.push(tag.to_owned());
+                return Err(msg(format!(
+                    "circular outbound dependency: {}",
+                    path.join(" -> ")
+                )));
+            }
             let host = self.host();
             if host.is_endpoint(tag) {
                 return Ok(tag.to_string());
@@ -479,6 +489,7 @@ impl GroupManager {
             let kind = host
                 .kind_clone(tag)
                 .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
+            path.push(tag.to_owned());
             picked = match &kind {
                 OutboundKind::Selector { default, .. } => {
                     adapter::record_group_chain(tag);
@@ -503,7 +514,6 @@ impl GroupManager {
             };
             current = &picked;
         }
-        Err(msg("outbound group nesting too deep (cycle?)"))
     }
 
     /// common/interrupt.Group.Interrupt(flag): internal

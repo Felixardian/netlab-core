@@ -52,6 +52,19 @@ tokio::task_local! {
 }
 
 impl DialProgress {
+    /// Unlike scope(), inheriting a continuation does not reset the timer.
+    pub fn inherit<F: std::future::Future>(
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let progress = DIAL_PROGRESS.try_with(Clone::clone).ok();
+        async move {
+            match progress {
+                Some(progress) => DIAL_PROGRESS.scope(progress, future).await,
+                None => future.await,
+            }
+        }
+    }
+
     pub async fn scope<F: std::future::Future>(&self, dial: F) -> F::Output {
         *self.0.lock().unwrap() = DialState {
             start: Some(std::time::Instant::now()),

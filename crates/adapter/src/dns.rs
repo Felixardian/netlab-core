@@ -253,14 +253,9 @@ pub const FAKEIP_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const FAKEIP_LEASE_RENEW_AFTER_MS: u64 = FAKEIP_LEASE_TTL_MS / 2;
 
 tokio::task_local! {
-    /// DNS exchange <-> dial recursion depth. A DNS detour dial
-    /// resolves the node server through DNS, whose detour dials
-    /// again...; each leg resets the detour `depth` parameter,
-    /// so this task-local is the bound that actually stops a
-    /// detour/domain_resolver cycle instead of recursing until
-    /// every stage times out. Lives in adapter (Phase 3c) so
-    /// the dns crate and the engine dial path share one depth;
-    /// the cap and error semantics are unchanged.
+    /// Count DNS exchanges only. A resolver that re-enters DNS still
+    /// consumes the budget, while an ordinary outbound detour does not.
+    /// Engine poll segments propagate this value across task boundaries.
     pub static EXCHANGE_DIAL_DEPTH: usize;
 }
 

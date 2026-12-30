@@ -40,6 +40,15 @@ tokio::task_local! {
     static ROUTE_TLS_FRAGMENT: RouteTlsFragment;
 }
 
+impl RouteTlsFragment {
+    /// Keep the same consumed flag when a deep dial resumes in a child task.
+    pub fn current() -> Self {
+        ROUTE_TLS_FRAGMENT
+            .try_with(Clone::clone)
+            .unwrap_or_default()
+    }
+}
+
 pub async fn with_route_tls_fragment<'a, T>(
     fragment: RouteTlsFragment,
     future: Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>,

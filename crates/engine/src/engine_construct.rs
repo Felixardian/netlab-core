@@ -344,7 +344,7 @@ impl Engine {
 
     /// adapter/outbound/manager.go Initialize/sortOutbounds: all declared
     /// dependencies participate, including unused groups and unpicked members.
-    /// Only validate here; the runtime's selection and depth limits are separate.
+    /// Only validate here; dynamic selections are checked on the active dial path.
     pub(crate) fn outbound_dependency_error(&self) -> Option<String> {
         let options = &self.options;
         let mut nodes = Vec::with_capacity(options.outbounds.len() + options.endpoints.len());
