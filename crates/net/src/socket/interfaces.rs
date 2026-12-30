@@ -93,7 +93,10 @@ pub(super) fn enabled(opts: &DialerOptions) -> bool {
             || !opts.fallback_network_type.is_empty())
 }
 pub(super) fn unavailable() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "no available network interface")
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "network_type: no available network interface",
+    )
 }
 pub(super) fn current(opts: &DialerOptions) -> io::Result<Plan> {
     select(
@@ -241,7 +244,7 @@ mod tests {
         o.network_type.clear();
         assert_eq!(
             select(&o, all, "absent".into()).err().unwrap().to_string(),
-            "no available network interface"
+            "network_type: no available network interface"
         );
     }
 }
