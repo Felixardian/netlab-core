@@ -44,6 +44,7 @@ pub(crate) fn run_ok(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn ip_best_effort(args: &[&str]) -> bool {
     run_ok("ip", args)
 }

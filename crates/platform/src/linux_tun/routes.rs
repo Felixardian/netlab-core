@@ -251,7 +251,7 @@ pub(super) fn build_rules(
         for other in [input, reset] {
             if other & mask == output {
                 let diff = other ^ output;
-                mask |= diff & diff.wrapping_neg();
+                mask |= diff.isolate_lowest_one();
             }
         }
         let output = format!("{output:#x}/{mask:#x}");
