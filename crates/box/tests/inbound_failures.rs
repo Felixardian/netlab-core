@@ -51,7 +51,9 @@ async fn socks_route_and_block_have_distinct_failure_replies() {
                 .unwrap();
             let mut response = Vec::new();
             client.read_to_end(&mut response).await.unwrap();
-            assert_eq!(response, [0, 91, 0, 0, 0, 0, 0, 0]);
+            // sing/socks4.WriteResponse omits the invalid address slice.
+            assert_eq!(response.len(), 4);
+            assert_eq!(response, [0, 91, 0, 0]);
         }
     })
     .await
@@ -134,4 +136,43 @@ fn default_handshake_and_tor_options_are_checked() {
     assert!(option::parse(r#"{"inbounds":[{"type":"shadowtls","version":1,"handshake":{"server":"127.0.0.1","server_port":7}}]}"#).is_ok());
     assert!(option::parse(r#"{"outbounds":[{"type":"tor","network":"udp"}]}"#).is_err());
     assert!(option::parse(r#"{"outbounds":[{"type":"tor"}]}"#).is_ok());
+}
+
+/// Compare exact payload and the TCP terminal event independently.
+async fn exchange(addr: SocketAddr, request: &[u8], reset: bool) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        let end = client.read_to_end(&mut response).await;
+        if reset {
+            assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        } else {
+            end.unwrap();
+        }
+        response
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn socks4_boundaries_and_early_failure() {
+    let (_engine, addr) = start("").await;
+    for domain in [false, true] {
+        let mut request = if domain {
+            vec![4, 1, 0, 7, 0, 0, 0, 1, 0]
+        } else {
+            vec![4, 1, 0, 7, 127, 0, 0, 1]
+        };
+        request.extend([b'x'; 255]);
+        request.push(0);
+        assert_eq!(exchange(addr, &request, false).await, [0, 91, 0, 0]);
+        *request.last_mut().unwrap() = b'x';
+        assert!(exchange(addr, &request, true).await.is_empty());
+    }
+    assert_eq!(
+        exchange(addr, &[4, 2, 0, 7, 127, 0, 0, 1, 0], true).await,
+        [0, 91, 0, 0]
+    );
 }

@@ -43,7 +43,7 @@ pub async fn handle_mixed(
     stream.read_exact(&mut first).await?;
     let stream = prefixed(first.to_vec(), stream);
     if first[0] == 0x04 {
-        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
+        handle_socks4(engine, stream, inbound_tag, users, source, domain_resolver).await
     } else if first[0] == 0x05 {
         handle_socks5(
             engine,
@@ -81,7 +81,7 @@ pub async fn handle_socks(
     stream.read_exact(&mut first).await?;
     let stream = prefixed(first.to_vec(), stream);
     if first[0] == 0x04 {
-        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
+        handle_socks4(engine, stream, inbound_tag, users, source, domain_resolver).await
     } else {
         handle_socks5(
             engine,
@@ -98,42 +98,64 @@ pub async fn handle_socks(
     }
 }
 
+// sing/protocol/socks/socks4/protocol.go: the length excludes the NUL.
+// Reject the 256th non-NUL octet without waiting for more input.
+async fn socks4_field(stream: &mut BoxStream) -> Result<Vec<u8>, CoreError> {
+    let mut field = Vec::new();
+    loop {
+        match stream.read_u8().await? {
+            0 => return Ok(field),
+            _ if field.len() == 255 => return Err(msg("socks4 inbound: field too long")),
+            byte => field.push(byte),
+        }
+    }
+}
+
+// WriteResponse serializes the zero port but no IPv4 bytes for an unset
+// Destination. A pre-routing rejection resets TCP, a lazy dial failure does not.
+const SOCKS4_REJECT: &[u8] = &[0, 0x5b, 0, 0];
+
+async fn read_socks4_request(
+    stream: &mut BoxStream,
+    users: &[common::User],
+) -> Result<(String, u16, Option<String>), CoreError> {
+    let mut head = [0; 8];
+    stream.read_exact(&mut head).await?;
+    let user = socks4_field(stream).await?;
+    let host = if head[4..7] == [0, 0, 0] && head[7] != 0 {
+        String::from_utf8(socks4_field(stream).await?)
+            .map_err(|_| msg("socks4 inbound: invalid hostname"))?
+    } else {
+        std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]).to_string()
+    };
+    let matched = users
+        .iter()
+        .find(|u| u.username.as_bytes() == user && u.password.is_empty());
+    if head[1] != 1 || (!users.is_empty() && matched.is_none()) {
+        stream.write_all(SOCKS4_REJECT).await?;
+        return Err(msg(
+            "socks4 inbound: unsupported command or authentication failed",
+        ));
+    }
+    Ok((
+        host,
+        u16::from_be_bytes([head[2], head[3]]),
+        matched.map(|u| u.username.clone()),
+    ))
+}
+
 async fn handle_socks4(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
+    users: &[common::User],
     source: SocketAddr,
     domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
-    let mut head = [0u8; 8];
-    stream.read_exact(&mut head).await?;
-    if head[1] != 0x01 {
-        stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
-        return Err(msg("socks4 inbound: only CONNECT"));
-    }
-    let port = u16::from_be_bytes([head[2], head[3]]);
-    // userid null-terminated, then optional 4a domain.
-    let mut byte = [0u8; 1];
-    loop {
-        stream.read_exact(&mut byte).await?;
-        if byte[0] == 0 {
-            break;
-        }
-    }
-    let host = if head[4] == 0 && head[5] == 0 && head[6] == 0 && head[7] != 0 {
-        let mut name = Vec::new();
-        loop {
-            stream.read_exact(&mut byte).await?;
-            if byte[0] == 0 {
-                break;
-            }
-            name.push(byte[0]);
-        }
-        String::from_utf8_lossy(&name).into_owned()
-    } else {
-        std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]).to_string()
-    };
-    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
+    let (host, port, user) = read_socks4_request(&mut stream, users)
+        .await
+        .inspect_err(|_| common::stream::reset_tcp_on_drop(&stream))?;
+    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), user);
     set_domain_resolver(&mut target, domain_resolver);
     relay_routed_full(
         engine,
@@ -145,8 +167,7 @@ async fn handle_socks4(
             Ok(s)
         },
         |mut s| async move {
-            // Keep the same complete response as the unsupported-command path.
-            s.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+            s.write_all(SOCKS4_REJECT).await?;
             Ok(s)
         },
     )
