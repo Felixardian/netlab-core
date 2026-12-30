@@ -200,10 +200,14 @@ impl Engine {
     /// (anytls/mux/v2ray/ssh/quic/wireguard — stateful,
     /// may carry running connections) are not touched.
     pub fn clear_memory_caches(&self) -> ClearMemoryCachesReport {
+        self.release_memory_caches(None)
+    }
+
+    fn release_memory_caches(&self, history_cutoff: Option<u64>) -> ClearMemoryCachesReport {
         let dns = self.dns.dns_state.clear_memory_caches();
         let (http_transports, http_idle, http_retired) =
             http_client::close_idle_transports(&self.http_client);
-        let (recent_records, recent_bytes) = self.tunnel.clear_recent_connections();
+        let (recent_records, recent_bytes) = self.tunnel.cleanup_recent_connections(history_cutoff);
         let owner_entries = {
             let mut cache = self.platform.owner_cache.lock().unwrap();
             let entries = cache.len();
@@ -273,7 +277,7 @@ impl Engine {
             // clear_memory_caches empties the pool again
             // (already empty: releases 0) and collects
             // non-forced; Critical then forces a collect.
-            let caches = self.clear_memory_caches();
+            let caches = self.release_memory_caches(self.service.recent_history_cutoff_ms());
             report.caches_cleared = true;
             report.released_bytes_estimate = caches.released_bytes_estimate;
             report.allocator_collect = caches.allocator_collect;
