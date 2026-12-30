@@ -60,7 +60,7 @@ impl PlatformPlan {
     /// TUN plans pair each address and route with one undo in reverse
     /// order. A Windows MTU update has no undo on the disposable adapter.
     /// Commit only successfully installed resources to the drop guard.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn apply_tun(&mut self, what: &str) -> Result<(), CoreError> {
         self.apply_with(what, run_command)
     }
