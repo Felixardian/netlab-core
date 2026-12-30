@@ -2,9 +2,9 @@
 //! REALITY (official: `common/tls/utls_client.go`,
 //! `common/tls/reality_client.go`, which drive metacubex/utls).
 //!
-//! Why hand-written: rustls cannot shape the ClientHello (cipher /
-//! extension order, GREASE, session ID), which both uTLS mimicry
-//! and REALITY session-ID authentication require. This is the same
+//! The default rustls configuration does not encode catalogue profiles.
+//! Selected plain TCP profiles use the opt-in fork in utls_fork. This
+//! module retains the original encoder and special transports, using the same
 //! approach already used for ShadowTLS v3
 //! (`crates/proto/src/outbound/shadowtls_v3.rs`), generalized here.
 //!

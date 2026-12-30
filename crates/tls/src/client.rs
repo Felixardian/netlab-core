@@ -384,21 +384,25 @@ async fn tls_wrap_alpn_inner(
                 ));
             }
             crate::tls_dispatch::TlsBackend::CustomTls13 => {
-                let roots = match &static_ech {
-                    Some(dial) => dial.roots.clone(),
-                    None => effective_roots(tls)?,
-                };
-                let client = client_cert(tls)?;
-                crate::tls13::dial_tls13_inner(
-                    stream,
-                    tls,
-                    server,
-                    &roots,
-                    client.as_ref(),
-                    chrome_ech,
-                    static_ech.map(|dial| &mut dial.retry),
-                )
-                .await?
+                if let Some(profile) = resolved.fork_profile() {
+                    crate::utls_fork::connect(stream, tls, server, &resolved, profile).await?
+                } else {
+                    let roots = match &static_ech {
+                        Some(dial) => dial.roots.clone(),
+                        None => effective_roots(tls)?,
+                    };
+                    let client = client_cert(tls)?;
+                    crate::tls13::dial_tls13_inner(
+                        stream,
+                        tls,
+                        server,
+                        &roots,
+                        client.as_ref(),
+                        chrome_ech,
+                        static_ech.map(|dial| &mut dial.retry),
+                    )
+                    .await?
+                }
             }
             crate::tls_dispatch::TlsBackend::Rustls => {
                 let (stream, _alpn, _exported, negotiated, _peer_certificate) =
@@ -954,51 +958,13 @@ fn tls_client_config_build(
             .with_protocol_versions(&versions)
             .map_err(|e| msg(format!("tls config: {e}")))?,
     };
-    let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
-    let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
-    let verify_name = resolved.verify_name.clone();
-    // Pins are never bypassed by insecure (tls_dispatch
-    // VerifyPolicy): a configured pin must be checked.
-    let mode = if !tls.certificate_pin_sha256.is_empty() {
-        VerifierMode::CertificatePin {
-            tls: Box::new(tls.clone()),
-            server: server.to_string(),
-        }
-    } else if !cert_pins.is_empty() || !spki_pins.is_empty() {
-        VerifierMode::Pinning {
-            cert_pins,
-            spki_pins,
-        }
-    } else if tls.insecure {
-        VerifierMode::Insecure
-    } else {
-        VerifierMode::Roots {
-            roots_der: match static_ech {
-                Some(dial) => dial.roots.clone(),
-                None => effective_roots(tls)?,
-            },
-            verify_name: static_ech.is_none().then_some(verify_name),
-        }
-    };
-    let builder = builder
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TlsVerifier {
-            mode,
-            scope: runtime::current_engine_scope(),
-        }));
-    let mut config = match client_cert(tls)? {
-        Some((chain, key_der)) => {
-            let certs = chain
-                .into_iter()
-                .map(rustls::pki_types::CertificateDer::from)
-                .collect();
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into());
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| msg(format!("tls: parse client x509 key pair: {e}")))?
-        }
-        None => builder.with_no_client_auth(),
-    };
+    let mut config = verified_client_config(
+        tls,
+        server,
+        resolved.verify_name,
+        static_ech.map(|d| &d.roots),
+        builder,
+    )?;
     // reF1nd common/tls/std_client.go leaves ClientSessionCache nil.
     // Keep provider, verifier and root caching independent of TLS sessions.
     if entry == crate::tls_dispatch::EntryKind::Tcp {
@@ -1018,6 +984,61 @@ fn tls_client_config_build(
     if tcp_shares {
         config.kx_selector = &TcpKeyShares;
     }
+    Ok(config)
+}
+
+// Apply the same roots, pins, name and client identity on both rustls paths.
+pub(crate) fn verified_client_config(
+    tls: &TlsOptions,
+    server: &str,
+    verify_name: String,
+    frozen_roots: Option<&Arc<Vec<Vec<u8>>>>,
+    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+) -> Result<rustls::ClientConfig, CoreError> {
+    let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
+    let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
+    // Pins are never bypassed by insecure (tls_dispatch
+    // VerifyPolicy): a configured pin must be checked.
+    let mode = if !tls.certificate_pin_sha256.is_empty() {
+        VerifierMode::CertificatePin {
+            tls: Box::new(tls.clone()),
+            server: server.to_string(),
+        }
+    } else if !cert_pins.is_empty() || !spki_pins.is_empty() {
+        VerifierMode::Pinning {
+            cert_pins,
+            spki_pins,
+        }
+    } else if tls.insecure {
+        VerifierMode::Insecure
+    } else {
+        VerifierMode::Roots {
+            roots_der: match frozen_roots {
+                Some(roots) => roots.clone(),
+                None => effective_roots(tls)?,
+            },
+            verify_name: frozen_roots.is_none().then_some(verify_name),
+        }
+    };
+    let builder = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TlsVerifier {
+            mode,
+            scope: runtime::current_engine_scope(),
+        }));
+    let config = match client_cert(tls)? {
+        Some((chain, key_der)) => {
+            let certs = chain
+                .into_iter()
+                .map(rustls::pki_types::CertificateDer::from)
+                .collect();
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into());
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| msg(format!("tls: parse client x509 key pair: {e}")))?
+        }
+        None => builder.with_no_client_auth(),
+    };
     Ok(config)
 }
 
@@ -1052,6 +1073,25 @@ fn verification_outcome(tls: &TlsOptions) -> crate::tls_dispatch::VerificationOu
     } else {
         crate::tls_dispatch::VerificationOutcome::Verified
     }
+}
+
+pub(crate) fn rustls_negotiated(
+    session: &rustls::ClientConnection,
+    tls: &TlsOptions,
+) -> Result<crate::tls_dispatch::NegotiatedTls, CoreError> {
+    Ok(crate::tls_dispatch::NegotiatedTls {
+        version: session
+            .protocol_version()
+            .and_then(crate::tls_dispatch::TlsVersion::from_rustls)
+            .ok_or_else(|| msg("tls: negotiated protocol version missing/unsupported"))?,
+        cipher: session
+            .negotiated_cipher_suite()
+            .map(|suite| format!("{:?}", suite.suite())),
+        alpn: session
+            .alpn_protocol()
+            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+        verification: verification_outcome(tls),
+    })
 }
 
 async fn rustls_wrap_exporter(
@@ -1089,19 +1129,7 @@ async fn rustls_wrap_exporter(
         msg(format!("tls handshake: {e}"))
     })?;
     let session = tls_stream.get_ref().1;
-    let negotiated = crate::tls_dispatch::NegotiatedTls {
-        version: session
-            .protocol_version()
-            .and_then(crate::tls_dispatch::TlsVersion::from_rustls)
-            .ok_or_else(|| msg("tls: negotiated protocol version missing/unsupported"))?,
-        cipher: session
-            .negotiated_cipher_suite()
-            .map(|suite| format!("{:?}", suite.suite())),
-        alpn: session
-            .alpn_protocol()
-            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
-        verification: verification_outcome(tls),
-    };
+    let negotiated = rustls_negotiated(session, tls)?;
     // RFC 5705 keying-material exporter (OpenConnect DTLS PSK,
     // draft-mavrogiannopoulos-openconnect).
     let exported = exporter.and_then(|(label, length)| {

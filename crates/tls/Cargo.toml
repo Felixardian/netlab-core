@@ -21,7 +21,7 @@ path = "src/lib.rs"
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 tokio = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["netlab-hooks"] }
 tokio-rustls = { workspace = true }
 getrandom = { workspace = true }
 libc = "0.2"

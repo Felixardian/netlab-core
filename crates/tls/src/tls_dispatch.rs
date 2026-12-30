@@ -19,8 +19,10 @@
 //! Backends (existing engines, architecture unchanged):
 //! rustls (default plain TLS + ECH), BoringSSL uTLS
 //! (boring-conclusion parrots per utls_matrix, feature
-//! `boring-utls`), and hand-written TLS 1.3
-//! (REALITY/Vision/other fingerprints, tls13.rs). Batch 2
+//! `boring-utls`), and CustomTls13 (REALITY/Vision/other fingerprints).
+//! Within CustomTls13, fork_profile selects one TLS engine before I/O.
+//! Ordinary allowlisted TCP profiles use rustls hooks. All other cases
+//! retain tls13, including REALITY and actual ECH. Batch 2
 //! fingerprint wiring: the selected backend must fully
 //! express the resolved catalogue parrot (registered
 //! deviations aside) or resolution errors before any byte
@@ -268,6 +270,27 @@ pub struct ResolvedTlsConfig {
 }
 
 impl ResolvedTlsConfig {
+    /// The three backends continue to define capability and policy. Only the
+    /// fresh, ordinary TLS 1.3 subset of CustomTls13 uses the fork engine.
+    /// This decision precedes any I/O and is never revisited after failure.
+    pub fn fork_profile(&self) -> Option<&'static common::utls_catalog::Parrot> {
+        if self.backend != TlsBackend::CustomTls13
+            || self.offered_versions != [TlsVersion::V13]
+            || self.reality
+            || self.ech
+            || self.vision_splice
+            || self.kernel_tx
+            || self.kernel_rx
+            || self
+                .sni
+                .as_deref()
+                .is_some_and(|name| rustls::pki_types::DnsName::try_from(name).is_err())
+        {
+            return None;
+        }
+        crate::utls_fork::selected(self.parrot?)
+    }
+
     /// ClientHello feature record for the tls-parity matrix.
     pub fn client_hello_features(&self) -> Vec<String> {
         let mut features = vec![
@@ -293,6 +316,9 @@ impl ResolvedTlsConfig {
         ];
         if let Some(fingerprint) = &self.fingerprint {
             features.push(format!("fingerprint={fingerprint}"));
+        }
+        if self.fork_profile().is_some() {
+            features.push("engine=rustls-netlab-hooks".into());
         }
         if let Some(parrot) = self.parrot {
             features.push(format!("parrot={parrot}"));

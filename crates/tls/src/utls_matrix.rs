@@ -22,16 +22,18 @@
 //! hand-written TLS 1.3 backend (which covers ALPS and
 //! other elements BoringSSL's safe wrapper cannot
 //! express), else no backend fully expresses the parrot.
-//! rustls never expresses a fingerprint (fixed hello
-//! shape); it remains the plain-TLS/ECH backend.
+//! The Rustls column measures the unconfigured plain-TLS/ECH path.
+//! Opt-in rustls hooks are an engine within the CustomTls13 policy,
+//! selected per profile by ResolvedTlsConfig::fork_profile. They do
+//! not relax the three legacy capability columns or their assertions.
 //!
 //! Dispatch (tls_dispatch::resolve) consumes this matrix:
 //! a boring-conclusion parrot goes to BoringSSL when the
 //! feature is compiled in and the config is eligible,
 //! otherwise to the hand-written catalogue shape (which
 //! expresses every boring-conclusion parrot too, ALPS
-//! included); a hand-written-conclusion parrot goes to
-//! the hand-written backend; a none-conclusion parrot is
+//! included). A hand-written conclusion selects the CustomTls13
+//! policy. A none-conclusion parrot is
 //! an explicit pre-handshake error listing the missing
 //! elements (`missing_elements`) — no approximate shape,
 //! no silent downgrade. That makes the official `360`
@@ -561,7 +563,7 @@ mod tests {
                     assert!(row.handwritten.has_fatal(), "{}", row.parrot.name);
                 }
             }
-            // rustls never expresses a fingerprint.
+            // Plain rustls without a wire profile retains the fixed shape.
             assert!(row.rustls.has_fatal(), "{}", row.parrot.name);
         }
     }
