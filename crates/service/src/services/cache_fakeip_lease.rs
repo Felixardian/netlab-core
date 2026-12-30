@@ -1213,7 +1213,11 @@ impl CacheFile {
         // end, the recycle pass may reassign an expired,
         // unreferenced lease (batch 2); otherwise the
         // request fails instead of evicting an owner.
-        let max_offset = range_size.saturating_sub(2);
+        let max_offset = if host_bits >= 128 {
+            u128::MAX - 1
+        } else {
+            range_size.saturating_sub(2)
+        };
         // Adopt an existing consistent mapping (restart,
         // single-flight loser, pre-lease database),
         // backfilling its lease record in this commit.

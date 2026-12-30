@@ -335,7 +335,13 @@ impl DnsState {
                 // this restore ran already inserted the
                 // current mapping; never overwrite it
                 // with the recovered snapshot.
-                if state.by_domain.contains_key(&key) {
+                // An already committed lease wins in *both* index directions.
+                // A mismatched family would strand a reverse-only address.
+                if key.0.is_empty()
+                    || (qtype == TYPE_A) != ip.is_ipv4()
+                    || state.by_domain.contains_key(&key)
+                    || state.by_ip.contains_key(&ip)
+                {
                     continue;
                 }
                 state.by_domain.insert(key.clone(), ip);

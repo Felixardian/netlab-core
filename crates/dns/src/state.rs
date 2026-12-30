@@ -399,7 +399,12 @@ impl FakeIpState {
             base & !(range_size - 1)
         };
         // Largest usable offset: broadcast/last minus one.
-        let max_offset = range_size.saturating_sub(2).max(2);
+        let max_offset = (if host_bits >= 128 {
+            u128::MAX - 1
+        } else {
+            range_size.saturating_sub(2)
+        })
+        .max(2);
         let offset = if bits == 32 {
             self.next4 = self.next4.wrapping_add(1);
             if !(2..=max_offset).contains(&(self.next4 as u128)) {
