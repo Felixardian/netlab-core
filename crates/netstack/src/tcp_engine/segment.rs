@@ -143,10 +143,14 @@ pub(crate) fn checksum_parts(parts: &[&[u8]]) -> u16 {
         // have an unpaired byte, which may belong to the next slice.
         for block in data.chunks(64 * 1024) {
             let (words, remainder) = block.as_chunks::<2>();
-            sum += words
-                .iter()
-                .map(|w| u32::from(u16::from_be_bytes(*w)))
-                .sum::<u32>();
+            sum += if block.len() >= 128 {
+                crate::stack::ip_word_sum(block)
+            } else {
+                words
+                    .iter()
+                    .map(|w| u32::from(u16::from_be_bytes(*w)))
+                    .sum::<u32>()
+            };
             sum = (sum & 0xffff) + (sum >> 16);
             pending = remainder.first().copied();
         }

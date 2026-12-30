@@ -116,3 +116,55 @@ pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV4: u8 = 1;
 pub const PROTO_ICMPV6: u8 = 58;
+
+/// Internet checksum contribution of an even prefix of an IP packet.
+/// A 32-bit lane represents two consecutive 16-bit words. End-around
+/// carry makes their weights identical modulo 65535. A 64-bit sum
+/// holds every lane in a full length IP segment without overflowing.
+/// The caller handles an odd trailing byte and the final carry.
+#[inline]
+pub fn ip_word_sum(data: &[u8]) -> u32 {
+    let (words, rest) = data.as_chunks::<4>();
+    let sum = words
+        .iter()
+        .map(|w| u64::from(u32::from_be_bytes(*w)))
+        .sum::<u64>();
+    let last = match rest {
+        [a, b, ..] => u32::from(u16::from_be_bytes([*a, *b])),
+        _ => 0,
+    };
+    (sum as u32 & 65535) + ((sum >> 16) as u32 & 65535) + (sum >> 32) as u32 + last
+}
+
+#[cfg(test)]
+mod word_sum_tests {
+    #[test]
+    fn wide_lanes_preserve_carries_alignment_and_odd_tail() {
+        fn fold(mut x: u32) -> u32 {
+            while x > 65535 {
+                x = (x & 65535) + (x >> 16);
+            }
+            x
+        }
+        let mut bytes = vec![255u8; 65540];
+        for pass in 0..2 {
+            for start in 0..4 {
+                for len in (0..=257).chain([511, 512, 1459, 1460, 8192, 65534, 65535, 65536]) {
+                    let input = &bytes[start..start + len];
+                    let reference = input
+                        .chunks_exact(2)
+                        .map(|x| u32::from(u16::from_be_bytes([x[0], x[1]])))
+                        .sum();
+                    assert_eq!(
+                        fold(super::ip_word_sum(input)),
+                        fold(reference),
+                        "{pass}/{start}/{len}"
+                    );
+                }
+            }
+            for (i, x) in bytes.iter_mut().enumerate() {
+                *x = (i.wrapping_mul(131) ^ (i >> 3)) as u8;
+            }
+        }
+    }
+}

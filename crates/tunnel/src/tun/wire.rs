@@ -234,8 +234,12 @@ pub(crate) fn transport_checksum_valid(
 pub(crate) fn checksum_sum(a: &[u8], b: &[u8]) -> u16 {
     fn add(sum: &mut u32, data: &[u8]) {
         let (chunks, remainder) = data.as_chunks::<2>();
-        for chunk in chunks {
-            *sum += u16::from_be_bytes(*chunk) as u32;
+        if data.len() >= 128 {
+            *sum += netstack::stack::ip_word_sum(data);
+        } else {
+            for chunk in chunks {
+                *sum += u16::from_be_bytes(*chunk) as u32;
+            }
         }
         if let Some(&last) = remainder.first() {
             *sum += (last as u32) << 8;
