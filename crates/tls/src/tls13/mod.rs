@@ -49,10 +49,8 @@
 //!   within this backend's version, cipher and signature policy.
 //!
 //! Profile tables, GREASE ECH and Chrome extension shuffle
-//! follow meow-rs reality_hello.rs principles; the unified
-//! X25519 key across standalone/hybrid shares and REALITY auth
-//! follows the clash-rs rustls fork (oxi-proxy/rustls
-//! client/reality.rs). Principles borrowed, code independent.
+//! follow meow-rs reality_hello.rs principles. The catalogue controls
+//! classical share reuse, including on the REALITY path.
 //!
 //! REALITY follows reality_client.go for authentication, except
 //! ClientVer: session ID plaintext [26,10,31,0,unix32,shortID8]
@@ -429,7 +427,7 @@ mod grease_tests {
     }
 
     #[test]
-    fn chrome_hello_has_grease_ech_alps_and_unified_reality_key() {
+    fn chrome_hello_has_grease_ech_alps_and_explicit_share_reuse() {
         let shape = shape_for("chrome");
         let secret = [7u8; 32];
         let shares = vec![

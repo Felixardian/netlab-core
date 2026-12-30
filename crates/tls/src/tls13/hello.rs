@@ -655,13 +655,8 @@ pub(crate) fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
     gen_key_share_with_x25519(group, None)
 }
 
-/// `x25519_secret`: reuse one X25519 keypair for the standalone
-/// share and the X25519MLKEM768 hybrid half (clash-rs rustls
-/// fork RealityHybridKeyExchange principle): whichever share a
-/// REALITY server authenticates on, it derives the same auth
-/// key. meow-rs/uTLS keep the two apart and authenticate on the
-/// standalone share; unifying is compatible with both server
-/// behaviours.
+/// Supply classical material only for an explicit template reuse marker
+/// or to preserve the same share on a cookie retry.
 pub(crate) fn gen_key_share_with_x25519(
     group: u16,
     x25519_secret: Option<[u8; 32]>,
@@ -803,8 +798,6 @@ impl KeyShare {
     pub(crate) fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
         match &self.private {
             SharePrivate::X25519(secret) => Some(secret),
-            // Hybrid half: same key as the standalone share
-            // under REALITY (gen_key_share_with_x25519).
             SharePrivate::X25519MlKem768 { x25519, .. } => Some(x25519),
             _ => None,
         }
