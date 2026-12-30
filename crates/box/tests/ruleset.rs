@@ -824,3 +824,81 @@ async fn domain_empty_item_rejected_and_empty_host_never_matches() {
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"ping");
 }
+
+/// Inbound TCP has its own route walk. Check what reaches DNS over the wire,
+/// including a zero TTL (distinct from an absent override) and a cache hit.
+#[tokio::test]
+async fn tcp_inbound_resolve_forwards_query_options() {
+    use singbox::dns::{client_subnet_from_message, Message, Record, TYPE_A};
+    use std::net::Ipv4Addr;
+
+    let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = seen.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = dns.accept().await.unwrap();
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                while let Ok(len) = stream.read_u16().await {
+                    let mut bytes = vec![0; usize::from(len)];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    let query = Message::decode(&bytes).unwrap();
+                    let question = &query.questions[0];
+                    assert_eq!(question.qtype, TYPE_A);
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((question.name.clone(), client_subnet_from_message(&query)));
+                    let mut response = query.response_to(0);
+                    response
+                        .answers
+                        .push(Record::a(&question.name, 60, Ipv4Addr::LOCALHOST));
+                    let bytes = response.encode();
+                    stream.write_u16(bytes.len() as u16).await.unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                }
+            });
+        }
+    });
+
+    let config = serde_json::json!({
+        "dns":{"servers":[{"type":"tcp","tag":"lab","server":"127.0.0.1","server_port":dns_port}]},
+        "inbounds":[{"type":"socks","tag":"entry","listen":"127.0.0.1","listen_port":0}],
+        "outbounds":[{"type":"direct","tag":"local"},{"type":"block","tag":"miss"}],
+        "route":{"final":"miss","default_domain_resolver":"lab","rules":[
+            {"domain":"cached.test","action":"resolve","server":"lab","strategy":"ipv4_only"},
+            {"domain":"fresh.test","action":"resolve","server":"lab","strategy":"ipv4_only",
+             "disable_cache":true,"client_subnet":"192.0.2.0/24"},
+            {"domain":"zero.test","action":"resolve","server":"lab","strategy":"ipv4_only",
+             "rewrite_ttl":0},
+            {"ip_cidr":"127.0.0.1","outbound":"local"}
+        ]}
+    });
+    let engine = Engine::new(option::parse(&config.to_string()).unwrap());
+    let proxy = engine.start_inbounds().await.unwrap()["entry"];
+    let echo = echo_server().await;
+    let mut expected = Vec::new();
+    for (host, queries, subnet) in [
+        ("cached.test", 1, None),
+        ("fresh.test", 2, Some("192.0.2.0/24")),
+        ("zero.test", 2, None),
+    ] {
+        for _ in 0..2 {
+            let code = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socks5_domain(proxy, host, echo.port()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0, "{host}");
+        }
+        for _ in 0..queries {
+            expected.push((host.to_owned(), subnet.map(str::to_owned)));
+        }
+        assert_eq!(*seen.lock().unwrap(), expected, "{host}");
+    }
+    engine.close_tasks();
+    server.abort();
+}
