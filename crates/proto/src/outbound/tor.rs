@@ -282,13 +282,38 @@ pub fn validate_with_dialer(
                 }
             }
         }
+        let mut extra_args = params.extra_args.clone();
+        // protocol/tor/outbound.go: an explicit data directory may
+        // supply its own GeoIP databases alongside bridge settings.
+        if !params.data_directory.is_empty() && !data_directory.is_empty() {
+            let dir = std::path::Path::new(&data_directory);
+            let rc = dir.join("torrc");
+            match std::fs::metadata(&rc) {
+                Ok(meta) if meta.is_dir() => problems.push(format!(
+                    "Tor configuration path is a directory: {}",
+                    rc.display()
+                )),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    problems.push(format!("Tor configuration: {e}"))
+                }
+                _ => {}
+            }
+            for (file, flag) in [("geoip", "--GeoIPFile"), ("geoip6", "--GeoIPv6File")] {
+                let path = dir.join(file);
+                if !extra_args.iter().any(|arg| arg == flag) && path.is_file() {
+                    let path =
+                        std::path::absolute(&path).map_err(|e| msg(format!("Tor {flag}: {e}")))?;
+                    extra_args.extend([flag.to_string(), path.to_string_lossy().into_owned()]);
+                }
+            }
+        }
         TorBackend::External(ExternalTorConfig {
             executable_path: if params.executable_path.is_empty() {
                 "tor".to_string()
             } else {
                 expand_env(&params.executable_path)
             },
-            extra_args: params.extra_args.clone(),
+            extra_args,
             data_directory,
             torrc,
             socks_addr,
@@ -2040,5 +2065,46 @@ while True:
             std::io::ErrorKind::ConnectionRefused,
             "connection refused"
         )));
+    }
+}
+
+#[cfg(test)]
+mod batch116_tor {
+    use super::*;
+    #[test]
+    fn external_bridge_directory() {
+        let dir = std::env::temp_dir().join(format!("batch116-tor-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("torrc")).unwrap();
+        let p = TorParams {
+            executable_path: "tor".into(),
+            data_directory: dir.display().to_string(),
+            extra_args: vec!["--GeoIPFile".into(), "custom".into()],
+            torrc: vec![
+                ("Bridge".into(), "obfs4 127.0.0.1:9001".into()),
+                ("ClientTransportPlugin".into(), "obfs4 exec mock".into()),
+            ],
+            detour: None,
+            domain_resolver: false,
+        };
+        let error = validate(&p).err().map(|e| e.to_string());
+        std::fs::remove_dir(dir.join("torrc")).unwrap();
+        for file in ["geoip", "geoip6"] {
+            std::fs::write(dir.join(file), []).unwrap();
+        }
+        let TorBackend::External(config) = validate(&p).unwrap() else {
+            panic!()
+        };
+        let args = ExternalTor::build_args(&config, &config.data_directory, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error
+            .as_deref()
+            .is_some_and(|e| e.contains("Tor configuration path is a directory")));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--GeoIPv6File", &dir.join("geoip6").display().to_string()]));
+        assert_eq!(args.iter().filter(|a| *a == "--GeoIPFile").count(), 1);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ClientTransportPlugin", "obfs4 exec mock"]));
     }
 }
