@@ -451,7 +451,7 @@ mod tests {
                 }
             }
         }
-        // The two official names that error at runtime.
+        // Preserve the upstream comparison even where configuration remaps the name.
         for name in ["360", "android"] {
             let Some(OfficialTarget::Parrot(target)) = resolve_official(name) else {
                 panic!("{name} must resolve to a parrot");

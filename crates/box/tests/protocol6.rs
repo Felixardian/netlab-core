@@ -983,16 +983,6 @@ async fn utls_fingerprint_shapes() {
         assert!(ciphers.contains(&0x1301), "{fp} missing TLS1.3 cipher");
         assert!(exts.contains(&51), "{fp} missing key_share");
     }
-    // Batch 2: 360/android resolve to parrots no backend
-    // fully expresses; the dial errors explicitly before
-    // any ClientHello byte (error text listing the missing
-    // elements is asserted in tls_dispatch unit tests).
-    for fp in ["android", "360"] {
-        assert!(
-            capture_hello_opt(fp).await.is_none(),
-            "{fp} must not send an approximate ClientHello"
-        );
-    }
     // Unknown fingerprint rejected at config time.
     let err = option::parse(
         r#"{"outbounds":[{"type":"vless","tag":"a","server":"x","server_port":443,"uuid":"u",
@@ -1001,6 +991,25 @@ async fn utls_fingerprint_shapes() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("fingerprint"), "{err}");
+}
+
+#[tokio::test]
+async fn remapped_utls_fingerprint_shapes() {
+    // Assert actual catalogue markers for the two remapped aliases.
+    for fp in ["android", "360"] {
+        let (ciphers, exts) = capture_hello(fp).await;
+        assert!(ciphers.contains(&0x1301) && exts.contains(&51) && exts.contains(&43));
+        assert_eq!(exts.contains(&30032), fp == "360");
+        assert_eq!(exts.contains(&17613), fp == "android");
+        assert_eq!(exts.contains(&65037), fp == "android");
+    }
+    // The original TLS 1.2-only IDs remain explicit zero-write failures.
+    for fp in ["android_11_ok_http", "360_7_5"] {
+        assert!(
+            capture_hello_opt(fp).await.is_none(),
+            "{fp} must not send an approximate ClientHello"
+        );
+    }
 }
 
 #[allow(deprecated)]

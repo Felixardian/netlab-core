@@ -14,7 +14,8 @@
 //! algorithms, extension set/order, GREASE positions, ALPN
 //! defaults, ALPS, compress_certificate and padding match
 //! the parrot modulo the registered deviations in
-//! utls_matrix. Only Vision without REALITY keeps legacy shapes.
+//! utls_matrix. Only Vision without REALITY keeps legacy shapes for
+//! previously supported names.
 //! Deviations from uTLS include the following.
 //! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
 //!   also offer TLS 1.2). HelloRetryRequest (RFC 8446 4.1.4) is
@@ -35,7 +36,7 @@
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
 //!   before X25519. Profiles without this offer keep their own share list.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
-//!   extension). Verified TCP Chrome and Firefox support static ECH. Other shapes
+//!   extension). Verified TCP Chrome, Firefox and 360 support static ECH. Other shapes
 //!   retain catalogue GREASE. No delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.

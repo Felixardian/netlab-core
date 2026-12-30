@@ -113,15 +113,22 @@ fn dispatch_uses_bound_profiles_including_vision_and_keeps_guards() {
         "randomized",
         "360",
         "android",
+        "360_7_5",
+        "android_11_ok_http",
     ] {
         let (mut tls, _) = pair(fp);
         for vision in [false, true] {
             let r = resolve(&tls, "example.com", &ResolveContext::tcp(vision));
-            if matches!(fp, "360" | "android") {
+            if matches!(fp, "360_7_5" | "android_11_ok_http") {
                 assert!(r.is_err());
                 continue;
             }
             let r = r.unwrap();
+            match fp {
+                "360" => assert_eq!(r.parrot, Some("360_11_0")),
+                "android" => assert_eq!(r.parrot, Some("chrome_133")),
+                _ => {}
+            }
             assert_eq!(r.verify_policy, VerifyPolicy::RealityAuth);
             assert_eq!(r.fork_profile().is_some(), fp != "randomized");
             assert_eq!(
@@ -258,10 +265,12 @@ async fn success(fp: &str, curve: &str, fork: bool) {
 
 #[tokio::test]
 async fn both_engines_complete_reality_accept_and_exchange_application_data() {
-    for fp in ["chrome", "firefox", "safari", "edge", "ios", "qq"] {
+    for fp in [
+        "chrome", "firefox", "safari", "edge", "ios", "qq", "360", "android",
+    ] {
         for fork in [false, true] {
             success(fp, "X25519", fork).await;
-            if matches!(fp, "chrome" | "firefox" | "safari") {
+            if matches!(fp, "chrome" | "firefox" | "safari" | "android") {
                 success(fp, "X25519MLKEM768", fork).await;
             }
         }

@@ -986,6 +986,7 @@ mod fingerprint_tests {
     #[test]
     fn utls_catalogue_errors_are_explicit_in_json_and_provider_overrides() {
         let mut denied = 0;
+        let mut remapped = 0;
         for profile in common::utls_catalog::PARROTS {
             let reason = profile.unsupported_reason();
             let mut names = vec![profile.name];
@@ -999,6 +1000,29 @@ mod fingerprint_tests {
                     serde_json::json!({"enabled":true,"utls":{"enabled":true,"fingerprint":fp}});
                 let direct = serde_json::json!({"tls":tls});
                 let overrides = serde_json::json!({"override_tls":tls});
+                if fp != profile.name {
+                    // The two aliases are accepted, but retain the configured
+                    // name for diagnostics. Their raw IDs still fail below.
+                    assert!(reason.unwrap().contains("TLS 1.2-only"));
+                    let parsed = parse_tls(direct.as_object().unwrap(), "test")
+                        .unwrap()
+                        .unwrap();
+                    assert!(parsed.enabled);
+                    let utls = parsed.utls.unwrap();
+                    assert!(utls.enabled);
+                    assert_eq!(utls.fingerprint, fp);
+                    let provider = crate::provider::parse_provider_overrides(
+                        overrides.as_object().unwrap(),
+                        "test",
+                    )
+                    .unwrap();
+                    assert_eq!(provider.tls_enabled, Some(true));
+                    let utls = provider.tls_utls.unwrap();
+                    assert_eq!(utls.enabled, Some(true));
+                    assert_eq!(utls.fingerprint.as_deref(), Some(fp));
+                    remapped += 1;
+                    continue;
+                }
                 let direct = parse_tls(direct.as_object().unwrap(), "test")
                     .err()
                     .unwrap()
@@ -1022,7 +1046,9 @@ mod fingerprint_tests {
                 }
             }
         }
-        assert_eq!(denied, 13);
+        assert_eq!(denied, 11);
+        assert_eq!(remapped, 2);
+        assert_eq!(denied + remapped, 13);
 
         for fp in ["360", "android"] {
             for (tls_on, utls_on) in [(false, true), (true, false)] {

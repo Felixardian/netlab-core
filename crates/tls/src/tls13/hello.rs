@@ -8,7 +8,8 @@
 //! compress_certificate algorithms, GREASE ECH suites);
 //! GREASE placeholders (0x0a0a) in the lists are substituted
 //! with per-hello GREASE values at build time. REALITY and plain uTLS
-//! share catalogue profiles. Vision alone retains the legacy shapes.
+//! share catalogue profiles. Vision alone retains its existing shapes for
+//! previously supported fingerprints.
 
 #[allow(unused_imports)]
 use super::*;
@@ -352,7 +353,7 @@ pub(crate) fn plain_shape() -> Shape {
     }
 }
 
-/// Vision without REALITY keeps its legacy handling.
+/// Vision without REALITY keeps legacy shapes for previously supported names.
 pub(crate) fn shape_for(fingerprint: &str) -> Shape {
     match fingerprint {
         "chrome_pq" | "chrome_pq_psk" => chrome_shape(true),
@@ -371,32 +372,11 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
         "firefox" => firefox_shape(),
         "safari" => safari_shape(false),
         "ios" => safari_shape(true),
-        "android" => Shape {
-            // HelloAndroid_11_OkHttp approximation (legacy
-            // Vision only; plain android is an
-            // explicit dispatch error, batch 2).
-            ciphers: vec![
-                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
-                0xc014, 0x009c, 0x009d, 0x002f, 0x0035, 0x000a,
-            ],
-            groups: vec![29, 23, 24],
-            sigalgs: vec![
-                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
-            ],
-            extensions: exts(&[0, 23, 65281, 10, 11, 35, 16, 5, 13, 43, 51, 45, 21]),
-            default_alpn: vec!["h2".into(), "http/1.1".into()],
-            key_shares: vec![29, 23],
-            ec_point_formats: vec![0, 1, 2],
-            shuffle_extensions: false,
-            versions: vec![0x0304, 0x0303],
-            psk_modes: vec![1],
-            ..Default::default()
-        },
-        "360" | "qq" => Shape {
-            // Older Chromium-based parrots: TLS1.3 ciphers first,
-            // fewer extensions, no GREASE (legacy Vision
-            // only; plain qq uses the qq_11_1 parrot, plain 360
-            // is an explicit dispatch error, batch 2).
+        // These two names previously failed dispatch, including on Vision.
+        // Use the same effective profile on the handwritten path.
+        "360" | "android" => parrot_shape(config_parrot(fingerprint).expect("fixed uTLS alias")),
+        "qq" => Shape {
+            // Older Chromium shape retained for plain Vision.
             ciphers: vec![
                 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
                 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -533,12 +513,12 @@ pub(crate) fn random_modern_pick() -> &'static Parrot {
     })
 }
 
-/// The catalogue parrot an official fingerprint name
+/// The effective catalogue parrot a configuration name
 /// resolves to (`random` = the process pick); `None` for
 /// `randomized` (generated, no fixed spec) and unknown
 /// names (dispatch errors on those before any dial).
-pub(crate) fn official_parrot(fingerprint: &str) -> Option<&'static Parrot> {
-    match common::utls_catalog::resolve_official(fingerprint)? {
+pub(crate) fn config_parrot(fingerprint: &str) -> Option<&'static Parrot> {
+    match common::utls_catalog::resolve_config(fingerprint)? {
         OfficialTarget::Parrot(name) => common::utls_catalog::parrot(name),
         OfficialTarget::RandomModern => Some(random_modern_pick()),
         OfficialTarget::Randomized => None,
@@ -662,7 +642,7 @@ pub(crate) fn select_shape(tls: &TlsOptions, vision: bool) -> Shape {
     if vision && !reality {
         return shape_for(fingerprint);
     }
-    match official_parrot(fingerprint) {
+    match config_parrot(fingerprint) {
         Some(parrot) => parrot_shape(parrot),
         None if fingerprint == "randomized" => randomized_shape().clone(),
         // Unknown names error in dispatch before any dial;

@@ -245,6 +245,8 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
         "safari",
         "qq",
         "random",
+        "360",
+        "android",
     ] {
         let tls = options(fp);
         let r = resolved(&tls);
@@ -266,7 +268,7 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
         tls.min_version = "1.3".into();
         assert!(resolved(&tls).fork_profile().is_some());
     }
-    for fp in ["360", "android", "chrome_133"] {
+    for fp in ["360_7_5", "android_11_ok_http", "360_11_0", "chrome_133"] {
         assert!(resolve(&options(fp), "example.com", &ResolveContext::tcp(false)).is_err());
     }
     assert!(resolved(&options("randomized")).fork_profile().is_none());
@@ -287,13 +289,76 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
 }
 
 #[tokio::test]
+async fn remap_warning_is_scoped_to_the_actual_dial() {
+    let logger = std::sync::Arc::new(common::Logger::capture(common::LogLevel::Warn));
+    let scope = runtime::EngineScope::with_logger(Some(logger.clone()));
+    runtime::with_engine_scope(
+        scope,
+        Box::pin(async {
+            for name in [
+                "360",
+                "android",
+                "chrome",
+                "chrome_psk",
+                "random",
+                "randomized",
+            ] {
+                let _ = resolved(&options(name));
+            }
+            assert!(logger.entries().is_empty());
+            for (name, enabled) in [
+                ("360", true),
+                ("android", true),
+                ("chrome", true),
+                ("chrome_psk", true),
+                ("random", true),
+                ("randomized", true),
+                ("360", false),
+                ("android", false),
+            ] {
+                let mut tls = options(name);
+                tls.utls.as_mut().unwrap().enabled = enabled;
+                let (client, mut peer) = tokio::io::duplex(65536);
+                let dial = crate::client::tls_wrap_alpn(Box::pin(client), &tls, "example.test");
+                tokio::select! {
+                    r = dial => panic!("dial ended before first record: {:?}", r.err()),
+                    byte = peer.read_u8() => assert_eq!(byte.unwrap(), 22),
+                }
+            }
+            let mut rejected = options("360");
+            rejected.max_version = "1.2".into();
+            let (client, _peer) = tokio::io::duplex(1024);
+            assert!(
+                crate::client::tls_wrap_alpn(Box::pin(client), &rejected, "example.test")
+                    .await
+                    .is_err()
+            );
+        }),
+    )
+    .await;
+    let entries = logger.entries();
+    assert_eq!(entries.len(), 2);
+    for (entry, name, old, actual) in [
+        (&entries[0], "360", "360_7_5", "360_11_0"),
+        (&entries[1], "android", "android_11_ok_http", "chrome_133"),
+    ] {
+        assert_eq!(entry.level, common::LogLevel::Warn);
+        assert_eq!(entry.tag, "tls");
+        assert_eq!(
+            entry.message,
+            format!("uTLS fingerprint {name} ({old}) is TLS 1.2-only, using {actual}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn dispatcher_emits_the_planned_offer() {
-    for fp in ["firefox", "safari", "ios", "chrome", "qq", "edge"] {
+    for fp in [
+        "firefox", "safari", "ios", "chrome", "qq", "edge", "360", "android",
+    ] {
         let mut tls = options(fp);
         tls.min_version = "1.3".into();
-        let Some(p) = resolved(&tls).fork_profile() else {
-            continue;
-        };
+        let p = resolved(&tls).fork_profile().expect("fixed profile");
         let (client, mut server) = tokio::io::duplex(65536);
         let read = async {
             let mut head = [0; 5];

@@ -335,6 +335,21 @@ pub fn resolve_official(name: &str) -> Option<OfficialTarget> {
         .map(|fingerprint| fingerprint.target)
 }
 
+/// Effective configuration policy, separate from the upstream catalogue.
+/// Only the two TLS 1.2-only aliases move. A catalogue ID is never a
+/// configuration name, and a failed handshake never changes this choice.
+pub fn resolve_config(name: &str) -> Option<OfficialTarget> {
+    use OfficialTarget::Parrot;
+    let official = resolve_official(name)?;
+    Some(match (name, official) {
+        ("360", Parrot("360_7_5")) => Parrot("360_11_0"),
+        // The only Android entry is the old OkHttp profile. Use the same
+        // verified TLS 1.3 profile as the default Chrome configuration.
+        ("android", Parrot("android_11_ok_http")) => Parrot("chrome_133"),
+        _ => official,
+    })
+}
+
 /// Config-name validation shared by the option layer and
 /// the TLS dispatch resolver (single source; previously
 /// three hand-copied lists).
@@ -346,7 +361,7 @@ pub fn is_official_fingerprint_name(name: &str) -> bool {
 /// Known but unsupported IDs retain an explicit diagnostic even when typed
 /// directly. Unknown names continue to follow the official parser.
 pub fn fingerprint_error(name: &str, enabled: bool) -> Option<String> {
-    let target = resolve_official(name);
+    let target = resolve_config(name);
     let id = match target {
         Some(OfficialTarget::Parrot(id)) if enabled => id,
         Some(_) => return None,
@@ -528,6 +543,42 @@ mod tests {
         ] {
             assert!(!is_official_fingerprint_name(unknown), "{unknown}");
             assert_eq!(resolve_official(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn only_two_config_names_move_to_supported_profiles() {
+        use OfficialTarget::Parrot;
+        for fp in OFFICIAL_FINGERPRINTS {
+            let expected = match fp.name {
+                "360" => Parrot("360_11_0"),
+                "android" => Parrot("chrome_133"),
+                _ => fp.target,
+            };
+            assert_eq!(resolve_config(fp.name), Some(expected), "{}", fp.name);
+        }
+        assert_eq!(resolve_config(""), resolve_official(""));
+        for (name, old) in [("360", "360_7_5"), ("android", "android_11_ok_http")] {
+            assert_eq!(resolve_official(name), Some(Parrot(old)));
+            assert!(parrot(old)
+                .unwrap()
+                .unsupported_reason()
+                .unwrap()
+                .contains("TLS 1.2-only"));
+            assert_eq!(fingerprint_error(name, true), None);
+            let Some(Parrot(actual)) = resolve_config(name) else {
+                panic!("{name}")
+            };
+            assert_eq!(parrot(actual).unwrap().unsupported_reason(), None);
+        }
+        assert_eq!(resolve_config("android"), resolve_config("chrome"));
+        assert!(PARROTS
+            .iter()
+            .filter(|p| p.client == "android")
+            .all(|p| p.unsupported_reason().is_some()));
+        for p in PARROTS {
+            assert_eq!(resolve_config(p.name), None);
+            assert!(fingerprint_error(p.name, true).is_some());
         }
     }
 
