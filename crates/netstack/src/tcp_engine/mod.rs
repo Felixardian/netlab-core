@@ -298,7 +298,12 @@ impl Conn {
         if self.ack_pending > 0 {
             // Due now means the end of this bounded TUN turn. A
             // piggyback or a forced ACK may still cover the batch.
-            let deadline = if burst_acks && (self.rcv_nxt < ACK_RAMP_BYTES || due) {
+            let deadline = if burst_acks && due && self.backlogged_upload() {
+                // There is already a large receive queue for the bridge
+                // to drain. Combine a small run with its next credit,
+                // but never wait for an entire delayed-ACK interval.
+                now_ms.saturating_add(1)
+            } else if burst_acks && (self.rcv_nxt < ACK_RAMP_BYTES || due) {
                 now_ms
             } else {
                 now_ms.saturating_add(DELAYED_ACK_MS)
@@ -306,6 +311,20 @@ impl Conn {
             self.schedule_ack(deadline);
         }
         false
+    }
+
+    fn backlogged_upload(&self) -> bool {
+        self.ws_enabled
+            && self.rx_ready_len >= 256 * 1024
+            && self.ack_pending < 128 * 1024
+            && self.rcv_nxt - self.ack_pending as i64 >= ACK_RAMP_BYTES
+            && self.advertised_window() >= (2 * self.mss) as u64
+            && self.rx_ooo.is_empty()
+            && self.state == TcpState::Established
+            && !self.ece_pending
+            && self.peer_fin.is_none()
+            && !self.fin_queued
+            && self.tx.is_empty()
     }
 
     fn can_combine_ack(&self) -> bool {
@@ -2368,7 +2387,8 @@ impl TcpEngine {
             let reopen = window < unit && edge - conn.rcv_nxt >= unit as i64;
             let mut threshold = (conn.mss as i64).min(conn.receive_capacity as i64 / 2);
             let ample = window > conn.receive_capacity / 2;
-            if self.burst_acks && conn.ack_pending == 0 && ample {
+            let room_for_credit = ample || (conn.ws_enabled && window > 128 * 1024);
+            if self.burst_acks && conn.ack_pending == 0 && room_for_credit {
                 // Only standalone credit on a roomy window uses this
                 // higher threshold, never the cumulative data ACK.
                 threshold = threshold.max((conn.receive_capacity / 4).min(256 * 1024) as i64);
@@ -2378,7 +2398,7 @@ impl TcpEngine {
                 conn.window_update_pending = true;
                 if !self.burst_acks || reopen {
                     conn.force_ack = true;
-                } else if !ample || conn.ack_deadline_ms.is_none() {
+                } else if !room_for_credit || conn.ack_deadline_ms.is_none() {
                     // Up to four bridge drains can share this poll.
                     // Keep an existing data deadline on a roomy window.
                     conn.schedule_ack(now_ms);
@@ -3112,6 +3132,53 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_backlog_flushes_on_byte_limit_or_first_tick_and_never_holds_a_gap() {
+        for gap in [false, true] {
+            let (mut e, id, isn) = tun_established();
+            e.set_read_buffer(id, 1024 * 1024);
+            let mut seq = 1001;
+            let ack = isn.wrapping_add(1);
+            for _ in 0..8 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[9; 32768], 0),
+                    19,
+                );
+                seq += 32768;
+            }
+            e.poll(19);
+            assert_eq!(e.take_output().len(), 1);
+            for _ in 0..4 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[7; 32768], 0),
+                    20,
+                );
+                seq += 32768;
+            }
+            e.poll(20);
+            assert_eq!(e.take_output().len(), 1);
+            e.input_owned(
+                client_packet(seq, ack, FLAG_ACK, 65535, &[], &[8; 32768], 0),
+                21,
+            );
+            seq += 32768;
+            e.poll(21);
+            assert!(e.take_output().is_empty());
+            assert_eq!(e.next_deadline_ms(), Some(22));
+            if gap {
+                e.input_owned(
+                    client_packet(seq + 100, ack, FLAG_ACK, 65535, &[], &[8; 100], 0),
+                    21,
+                );
+            } else {
+                e.poll(22);
+            }
+            let out = e.take_output();
+            assert_eq!(out.len(), 1);
+            assert_eq!(parse_segment(&out[0]).unwrap().ack, seq);
+        }
     }
 
     #[test]
