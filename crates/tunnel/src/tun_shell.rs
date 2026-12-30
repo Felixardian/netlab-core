@@ -482,6 +482,10 @@ mod fd_tests {
         // Host keeps ownership of its fd (kernel dups it);
         // both sides close their own handle.
         let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Set SO_RCVTIMEO while both ends are live. Darwin may
+        // reject setsockopt once the reader and writer have exited.
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
         let host = super::packet_channel_from_fd(kernel_end.as_raw_fd()).unwrap();
         drop(host);
         drop(kernel_end);
@@ -491,8 +495,6 @@ mod fd_tests {
         // shutdown check via a read timeout returning 0/error
         // once both kernel halves are gone. Writer thread exits
         // when host tx drops, reader when host rx drops.
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
-            .unwrap();
         let mut peer = peer;
         let mut buf = [0u8; 1];
         use std::io::Read;
