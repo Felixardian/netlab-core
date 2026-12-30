@@ -2,6 +2,7 @@
 //! `protocol/http/inbound.go`; split from `server.rs`,
 //! layout batch 3, pure move).
 
+mod limit;
 use super::naive::naive_h2_request;
 use adapter::DialContext;
 use common::msg;
@@ -91,13 +92,30 @@ async fn handle_connect_h2_config(
     users: &[common::User],
     padding: bool,
     idle_timeout: std::time::Duration,
-    _options: &common::QuicOptions,
+    options: &common::QuicOptions,
 ) -> Result<(), CoreError> {
     // Concurrent-stream cap: the bare h2 handshake defaults
     // to unlimited streams, each spawning a dial+relay task
     // (common::H2_SERVER_MAX_CONCURRENT_STREAMS).
     let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
+    // transport/http/server.go NewServer: zero selects the HTTP/2
+    // default. The library enforces the limit before spawning a handler.
+    let cap = u32::try_from(options.max_concurrent_streams)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
+    builder.max_concurrent_streams(cap);
+    let stream = if options.max_concurrent_streams > 0 {
+        limit::configured_stream(stream)
+    } else {
+        stream
+    };
+    if let Some(n) = options.stream_receive_window.filter(|n| *n > 0) {
+        builder.initial_window_size(n.min(i32::MAX as u64) as u32);
+    }
+    if let Some(n) = options.connection_receive_window.filter(|n| *n > 0) {
+        builder.initial_connection_window_size(n.min(i32::MAX as u64) as u32);
+    }
     // x/net/http2: an accepted stream that never sends the preface
     // must not hold an accept permit indefinitely.
     let mut connection = tokio::time::timeout(
