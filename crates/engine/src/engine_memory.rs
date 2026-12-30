@@ -257,7 +257,14 @@ impl Engine {
     /// Same-or-lower repeats inside the coalesce window
     /// are no-ops.
     pub fn trim_memory(&self, level: common::MemoryTrimLevel) -> TrimMemoryReport {
-        if !common::trim_gate_decide(level) {
+        // Darwin's pressure callback fans out to every live service.
+        // Only coalesce repeated notifications to this engine.
+        if !self
+            .trim_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decide(level, std::time::Instant::now())
+        {
             return TrimMemoryReport {
                 level: Some(level),
                 coalesced: true,

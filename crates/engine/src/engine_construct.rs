@@ -214,6 +214,7 @@ impl Engine {
             dynamic_nodes: DynamicNodeRegistryState::new(),
             route: route_manager,
             tunnel: tunnel_manager,
+            trim_gate: Mutex::new(common::TrimGate::default()),
             proto_cache: ProtoCacheState {
                 anytls_clients: Mutex::new(HashMap::new()),
                 mux_clients: Mutex::new(HashMap::new()),
