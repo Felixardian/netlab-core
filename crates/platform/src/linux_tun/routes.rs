@@ -175,7 +175,7 @@ pub(super) fn excluded_uid_ranges(options: &TunOptions) -> Result<Vec<(u32, u32)
 }
 
 // ----------------------------------------------------------------
-// Rules (tun_linux.go rules(), non-Android, no auto_redirect)
+// Rules (tun_linux.go rules(), non-Android)
 // ----------------------------------------------------------------
 
 pub(super) struct Rule {
@@ -243,6 +243,53 @@ pub(super) fn build_rules(
     }
 
     let table_s = table.to_string();
+    if options.auto_redirect && !options.auto_redirect_disable_mark_mode {
+        // sing-tun tun_linux.go rules: mark mode replaces the ordinary
+        // rules. The fallback is separate from the input-mark priority.
+        let (input, output, reset) = auto_redirect::effective_marks(options);
+        let mut mask = output;
+        for other in [input, reset] {
+            if other & mask == output {
+                let diff = other ^ output;
+                mask |= diff & diff.wrapping_neg();
+            }
+        }
+        let output = format!("{output:#x}/{mask:#x}");
+        let input = format!("{input:#x}");
+        let fallback = match options.auto_redirect_iproute2_fallback_rule_index {
+            0 => 32768,
+            n => n,
+        };
+        let next = rule_start
+            .checked_add(1)
+            .ok_or_else(|| msg("iproute2_rule_index overflow"))?;
+        let end = rule_start
+            .checked_add(2)
+            .ok_or_else(|| msg("iproute2_rule_index overflow"))?;
+        for family6 in [false, true] {
+            if (family6 && p6) || (!family6 && p4) {
+                push(
+                    family6,
+                    rule_start,
+                    &["fwmark", &output],
+                    &["goto", &end.to_string()],
+                );
+                push(family6, next, &["fwmark", &input], &["table", &table_s]);
+                push(family6, end, &[], &["nop"]);
+            }
+        }
+        for family6 in [false, true] {
+            if (family6 && p6) || (!family6 && p4) {
+                push(
+                    family6,
+                    fallback,
+                    &["not", "fwmark", &output],
+                    &["table", &table_s],
+                );
+            }
+        }
+        return Ok(rules);
+    }
     let nop_priority = rule_start + 10;
     let nop_s = nop_priority.to_string();
     let mut priority = rule_start;
@@ -437,32 +484,61 @@ pub(super) fn build_rules(
     Ok(rules)
 }
 
-/// unsetRules(): delete every rule in [rule_start, rule_start+10]
-/// (both families), plus the non-auto_route v6 oif rule. Used
-/// before setRules (stale cleanup, official start order) and on
-/// close.
+/// unsetRules(): delete only the selectors and actions we generated.
+/// This includes the separate fallback priority and never drains unrelated
+/// policy rules sharing a priority.
+#[cfg(target_os = "linux")]
 pub(super) fn unset_rules(options: &TunOptions, name: &str, table: i64, rule_start: i64) {
-    if !options.auto_route {
-        if options.address.iter().any(|a| a.contains(':')) {
-            ip_best_effort(&[
-                "-6",
-                "rule",
-                "del",
-                "priority",
-                &(rule_start - 1).to_string(),
-                "oif",
-                name,
-                "table",
-                &table.to_string(),
-            ]);
+    if let Ok(rules) = build_rules(options, name, table, rule_start) {
+        for rule in rules.iter().rev() {
+            let args = rule.args("del");
+            ip_best_effort(&args.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        return;
     }
-    for family in ["-4", "-6"] {
-        for priority in rule_start..=rule_start + 10 {
-            // Multiple rules can share a priority; delete until
-            // none is left at this priority.
-            while ip_best_effort(&[family, "rule", "del", "priority", &priority.to_string()]) {}
+}
+#[cfg(test)]
+mod batch115 {
+    use super::*;
+    fn commands(t: &TunOptions) -> Vec<String> {
+        build_rules(t, "lab0", 2345, 9100)
+            .unwrap()
+            .iter()
+            .map(|r| r.args("add").join(" "))
+            .collect()
+    }
+    #[test]
+    fn mark_mode_uses_masked_output_goto_and_inverted_fallback() {
+        let mut t = TunOptions {
+            address: vec!["192.0.2.1/30".into()],
+            auto_route: true,
+            auto_redirect: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            commands(&t),
+            [
+                "-4 rule add priority 9100 fwmark 0x2024/0x2025 goto 9102",
+                "-4 rule add priority 9101 fwmark 0x2023 table 2345",
+                "-4 rule add priority 9102 nop",
+                "-4 rule add priority 32768 not fwmark 0x2024/0x2025 table 2345"
+            ]
+        );
+        t.address.push("2001:db8::1/126".into());
+        t.auto_redirect_input_mark = 7;
+        t.auto_redirect_output_mark = 3;
+        t.auto_redirect_reset_mark = 11;
+        t.auto_redirect_iproute2_fallback_rule_index = 31000;
+        let rules = commands(&t);
+        assert_eq!(rules.len(), 8);
+        for family in ["-4", "-6"] {
+            assert!(rules.contains(&format!(
+                "{family} rule add priority 31000 not fwmark 0x3/0xf table 2345"
+            )));
         }
+        t.auto_redirect_disable_mark_mode = true;
+        assert!(commands(&t).iter().all(|r| !r.contains("fwmark")));
+        t.auto_redirect_disable_mark_mode = false;
+        t.auto_redirect = false;
+        assert!(commands(&t).iter().all(|r| !r.contains("fwmark")));
     }
 }
