@@ -332,9 +332,7 @@ mod tests {
                 token: test_token(),
                 ..Default::default()
             };
-            let error = validate(&options)
-                .err()
-                .expect("PQ cannot fall back to TCP");
+            let error = validate(&options).expect_err("PQ cannot fall back to TCP");
             assert!(error
                 .to_string()
                 .contains("post-quantum is only supported with quic transport"));

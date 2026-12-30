@@ -253,8 +253,7 @@ mod batch116_ssh {
             ] {
                 let cfg = serde_json::json!({"type":"tailscale","ssh_server":{(field):value}});
                 let error = parse_tailscale(cfg.as_object().unwrap())
-                    .err()
-                    .expect("non-boolean accepted")
+                    .expect_err("non-boolean accepted")
                     .to_string();
                 assert!(
                     error.contains("ssh_server") && error.contains(field),
