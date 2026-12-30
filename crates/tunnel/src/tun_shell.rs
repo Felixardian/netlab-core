@@ -557,6 +557,8 @@ mod fd_tests {
         // dup on guard drop or the VPN interface/icon
         // outlives stop (speed-test stop regression).
         let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
         let host = super::packet_channel_from_fd(kernel_end.as_raw_fd()).unwrap();
         let sender_clone = host.tx.clone();
         // No queued messages, but no capacity for try_send either.
@@ -567,8 +569,6 @@ mod fd_tests {
         assert_eq!(sender_clone.capacity(), 0);
         drop(host);
         drop(kernel_end);
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
-            .unwrap();
         let mut peer = peer;
         let mut buf = [0u8; 1];
         use std::io::Read;
