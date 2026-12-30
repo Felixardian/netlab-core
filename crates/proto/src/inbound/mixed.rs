@@ -195,6 +195,37 @@ async fn handle_socks4(
     .await
 }
 
+/// HTTP/2 detection uses the first buffered page. Only those bytes
+/// are outside the per-request socket budget (transport/http/reader.go).
+pub async fn handle_http_versions(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    users: &[common::User],
+    source: SocketAddr,
+    resolver: Option<&common::DomainResolver>,
+    options: &common::QuicOptions,
+) -> Result<(), CoreError> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut page = vec![0; 4096];
+    let mut n = 0;
+    while n < 3 || (page[..3] == PREFACE[..3] && n < PREFACE.len()) {
+        let count = stream.read(&mut page[n..]).await?;
+        if count == 0 {
+            return Err(msg("http: incomplete preface"));
+        }
+        n += count;
+    }
+    page.truncate(n);
+    let h2 = page.starts_with(PREFACE);
+    let stream = prefixed(page, stream);
+    if h2 {
+        super::http::handle_http_h2_options(engine, stream, tag, source, users, options).await
+    } else {
+        handle_http(engine, stream, tag, users, source, resolver, n).await
+    }
+}
+
 /// HTTP inbound (`protocol/http/inbound.go`).
 pub async fn handle_http_inbound(
     engine: Arc<dyn DialContext>,
@@ -436,15 +467,15 @@ async fn handle_socks5_udp_associate(
             let mut recv_batch = net::UdpRecvBatch::new();
             let mut datagrams: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
             let mut association_src = None;
+            let mut expires = tokio::time::Instant::now() + udp_timeout;
             loop {
                 datagrams.clear();
                 let recv = recv_batch.recv_batch(&socket, 64, &mut datagrams);
-                if association_src.is_none() {
-                    match tokio::time::timeout(udp_timeout, recv).await {
-                        Ok(Ok(_)) => {}
-                        _ => return,
+                if udp_timeout.is_zero() {
+                    if recv.await.is_err() {
+                        return;
                     }
-                } else if recv.await.is_err() {
+                } else if !matches!(tokio::time::timeout_at(expires, recv).await, Ok(Ok(_))) {
                     return;
                 }
                 // Keep one routing/NAT key across source changes. As in
@@ -462,6 +493,7 @@ async fn handle_socks5_udp_associate(
                 let (Some(src), Some(client)) = (association_src, reply_to) else {
                     continue;
                 };
+                expires = tokio::time::Instant::now() + udp_timeout;
                 let mut failed = false;
                 let mut batch: Vec<(common::UdpAddr, Vec<u8>)> = Vec::new();
                 for (dst, payload) in packets {
@@ -552,7 +584,7 @@ pub(super) async fn read_http_request(
     use std::io::{Error, ErrorKind};
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let mut budget = buffered + limit;
+    let budget = buffered + limit;
     let mut line_start = 0;
     loop {
         if buf.len() == budget {
@@ -575,10 +607,6 @@ pub(super) async fn read_http_request(
         }
         let old = buf.len();
         buf.extend_from_slice(&chunk[..n]);
-        // HTTP/2 sniffing peeks at least three bytes before ReadRequest.
-        if buffered == 0 && old < 3 {
-            budget = buf.len() + limit;
-        }
         for (idx, &byte) in chunk[..n].iter().enumerate() {
             if byte != b'\n' {
                 continue;
@@ -733,8 +761,15 @@ async fn handle_http(
     use http::StatusCode;
     use std::io::ErrorKind;
     loop {
-        let (buf, head_end) = match read_http_request(&mut stream, buffered, HTTP_HEAD_LIMIT).await
-        {
+        // transport/http/server_conn.go sets one deadline per request
+        // (not per read), then clears it before the CONNECT handoff.
+        let head = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_http_request(&mut stream, buffered, HTTP_HEAD_LIMIT),
+        )
+        .await
+        .map_err(|_| msg("http inbound: request timeout"))?;
+        let (buf, head_end) = match head {
             Ok(head) => head,
             Err(err) => {
                 let status = match err.kind() {
