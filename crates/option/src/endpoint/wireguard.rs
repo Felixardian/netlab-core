@@ -4,6 +4,7 @@ use super::*;
 /// transport/wireguard/endpoint.go validation, problems listed all
 /// at once.
 pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptions, ConfigError> {
+    crate::wire::check_scalars(obj, "wireguard");
     let mut keys = vec![
         "type",
         "tag",

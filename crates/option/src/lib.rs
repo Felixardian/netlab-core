@@ -83,6 +83,7 @@ pub(crate) mod shared;
 pub(crate) mod top;
 pub(crate) mod transport;
 mod validate;
+mod wire;
 
 pub use build_tags::*;
 pub use common::{
@@ -117,3 +118,6 @@ pub use common::{
     SubscriptionNodes, TlsFragmentOverride, UsbipDeviceMatch, UtlsOverride, V2RayApiOptions,
     LOG_LEVELS,
 };
+
+#[cfg(test)]
+mod beta6_tests;

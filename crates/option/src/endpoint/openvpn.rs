@@ -259,7 +259,16 @@ pub(crate) fn parse_openvpn_client(
         mode: get_str(obj, "mode").unwrap_or_default(),
         network: get_str(obj, "network").unwrap_or_default(),
         address: get_str_list(obj, "address"),
-        peer_address: get_str(obj, "peer_address").unwrap_or_default(),
+        peer_address: {
+            let value = get_str(obj, "peer_address");
+            if value
+                .as_ref()
+                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_err())
+            {
+                problems.push(format!("{what} endpoint: invalid peer_address"));
+            }
+            value.unwrap_or_default()
+        },
         username: get_str(obj, "username").unwrap_or_default(),
         static_challenge: get_str(obj, "static_challenge").unwrap_or_default(),
         static_challenge_echo: get_bool(obj, "static_challenge_echo"),
@@ -428,7 +437,16 @@ pub(crate) fn parse_openvpn_server(
         mode: get_str(obj, "mode").unwrap_or_default(),
         network: get_str(obj, "network").unwrap_or_default(),
         address: get_str_list(obj, "address"),
-        peer_address: get_str(obj, "peer_address").unwrap_or_default(),
+        peer_address: {
+            let value = get_str(obj, "peer_address");
+            if value
+                .as_ref()
+                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_err())
+            {
+                problems.push(format!("{what} endpoint: invalid peer_address"));
+            }
+            value.unwrap_or_default()
+        },
         users: parse_vpn_users(obj, what, &mut problems, false),
         static_key: get_str_list(obj, "static_key"),
         static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
@@ -451,6 +469,8 @@ pub(crate) fn parse_openvpn_server(
         match push.as_object() {
             None => problems.push(format!("{what} endpoint: push must be an object")),
             Some(push) => {
+                // OpenVPNPushOptions embeds non-pointer badoption.Duration.
+                crate::wire::check_scalars(push, "openvpn-server.push");
                 for key in push.keys() {
                     if ![
                         "routes",

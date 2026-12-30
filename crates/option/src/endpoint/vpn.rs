@@ -29,6 +29,7 @@ pub(super) fn vpn_problems(
     allowed: &[&str],
     unimpl: &[&str],
 ) -> Vec<String> {
+    crate::wire::check_scalars(obj, what);
     let mut problems = Vec::new();
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -36,6 +37,40 @@ pub(super) fn vpn_problems(
         }
     }
     for key in unimpl.iter().chain(DIALER_UNIMPL.iter()) {
+        // Only the zero value of the declared type is inert. For
+        // example, an empty string is not a disabled boolean.
+        if let Some(value) = obj.get(*key).filter(|v| !v.is_null()) {
+            let valid = match *key {
+                "http_keepalive_disabled"
+                | "xml_post_disabled"
+                | "pfs"
+                | "allow_insecure_crypto"
+                | "mss_fix_disabled"
+                | "redirect_gateway"
+                | "redirect_private"
+                | "block_ipv6"
+                | "duplicate_cn"
+                | "ping_restart_disabled" => value.is_boolean(),
+                "remote_port" => value.as_u64().is_some_and(|n| u16::try_from(n).is_ok()),
+                "queue_length"
+                | "mss_fix"
+                | "fragment"
+                | "replay_window"
+                | "explicit_exit_notify" => {
+                    value.as_u64().is_some_and(|n| u32::try_from(n).is_ok())
+                }
+                "route_metric" | "max_clients" => value.as_i64().is_some(),
+                "pull_filters" => value.is_array(),
+                "route_gateway" | "peer_address_ipv6" => value
+                    .as_str()
+                    .is_some_and(|v| v.parse::<std::net::IpAddr>().is_ok()),
+                _ => true,
+            };
+            if !valid {
+                problems.push(format!("{what} endpoint: invalid {key}"));
+                continue;
+            }
+        }
         if obj.get(*key).is_some_and(|v| {
             !v.is_null()
                 && v != &Value::Bool(false)

@@ -385,6 +385,13 @@ fn parse_inner(value: &Value, complete: bool) -> Result<Options, ConfigError> {
             problems.push(format!("unknown top-level field: {key}"));
         }
     }
+    // option/options.go: metadata still participates in typed decoding.
+    if let Some(v) = obj
+        .get("$schema")
+        .filter(|v| !v.is_null() && !v.is_string())
+    {
+        record_type_error("$schema", "string", v);
+    }
     // log/ntp/certificate(+providers)/http_clients/
     // network_namespaces/services/experimental are modeled in
     // service.rs; runtimes not yet ported fail at engine startup
@@ -590,6 +597,9 @@ fn parse_inner(value: &Value, complete: bool) -> Result<Options, ConfigError> {
         }
     }
     if !complete {
+        // option/options.go checkOptions is per document. Do not resolve
+        // cross-file references here, but reject collisions within a file.
+        crate::validate::collect_tags(&options, &mut problems);
         return if problems.is_empty() {
             Ok(options)
         } else {
@@ -1341,8 +1351,7 @@ mod tests {
         // remote provider http_client (tag + inline), top-level
         // http_clients, route default_http_client /
         // auto_detect_interface / default_interface/default_mark.
-        let options = parse(
-            r#"{
+        let input = r#"{
               "dns":{"servers":[
                 {"type":"hosts","tag":"hosts","predefined":{"example.com":["127.0.0.1","::1"]}},
                 {"type":"udp","tag":"remote","server":"example.com","domain_strategy":"prefer_ipv6"}
@@ -1386,12 +1395,24 @@ mod tests {
                              "http_client":"chosen"}],
                 "final":"direct"
               }
-            }"#,
-        )
-        .unwrap();
+            }"#;
+        assert_eq!(parse_fwmark("0x1234"), Some(0x1234));
+        let options = if cfg!(any(target_os = "linux", target_os = "android")) {
+            let options = parse(input).unwrap();
+            assert_eq!(options.route.default_mark, 0x1234);
+            options
+        } else {
+            let err = parse(input).unwrap_err().to_string();
+            assert!(
+                err.contains("`default_mark` is only supported on linux"),
+                "{err}"
+            );
+            let options = parse(&input.replace("0x1234", "0x0")).unwrap();
+            assert_eq!(options.route.default_mark, 0);
+            options
+        };
         assert!(options.route.auto_detect_interface);
         assert_eq!(options.route.default_interface.as_deref(), Some("wlan0"));
-        assert_eq!(options.route.default_mark, 0x1234);
         assert_eq!(options.route.default_http_client.as_deref(), Some("chosen"));
         assert!(options.route.find_neighbor);
         let resolver_of = |tag: &str| {
@@ -1966,8 +1987,8 @@ mod tests {
     #[test]
     fn option_review_164_165_fwmark_and_126_null_expansion() {
         // 164: routing_mark numbers are strict u32, never truncated
-        // or defaulted; null is the Go zero value.
-        for bad in ["4294967297", "-1", "1.5"] {
+        // or defaulted. FwMark parses null as an invalid empty string.
+        for bad in ["4294967297", "-1", "1.5", "null"] {
             let config =
                 format!(r#"{{"outbounds":[{{"type":"direct","tag":"d","routing_mark":{bad}}}]}}"#);
             let err = parse(&config).unwrap_err().to_string();
@@ -1976,7 +1997,6 @@ mod tests {
         for (mark, want) in [
             ("0", 0),
             ("4294967295", u32::MAX),
-            ("null", 0),
             (r#""0b10""#, 2),
             (r#""0o17""#, 15),
             (r#""017""#, 15),
@@ -2004,11 +2024,19 @@ mod tests {
         let options = parse(
             r#"{"route":{"default_mark":"0B101"},
                 "outbounds":[{"type":"direct","tag":"d"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(options.route.default_mark, 5);
+        );
+        assert_eq!(parse_fwmark("0B101"), Some(5));
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            let options = options.unwrap();
+            assert_eq!(options.route.default_mark, 5);
+        } else {
+            assert!(options
+                .unwrap_err()
+                .to_string()
+                .contains("only supported on linux"));
+        }
         parse(
-            r#"{"inbounds":[{"type":"tun","tag":"tun","address":["172.19.0.1/30"],
+            r#"{"inbounds":[{"type":"tun","tag":"tun","address":["192.0.2.1/30"],
                 "auto_route":true,"auto_redirect":true,"auto_redirect_input_mark":"0o10",
                 "auto_redirect_output_mark":0}],
                "outbounds":[{"type":"direct","tag":"d"}]}"#,
@@ -2536,8 +2564,7 @@ mod tests {
             r#"{"outbounds":[{"type":"direct","tag":"d","network":["tcp"]}]}"#,
             r#"{"outbounds":[{"type":"shadowtls","tag":"s","server":"example.com","server_port":443,"password":"p","network":["tcp"]}]}"#,
             r#"{"outbounds":[{"type":"selector","tag":"g","outbounds":["d"],"network":["tcp"]},{"type":"direct","tag":"d"}]}"#,
-            // http outbound is exempt: official custom
-            // unmarshal ignores unknown fields (GEN-01).
+            r#"{"outbounds":[{"type":"http","server":"192.0.2.1","server_port":443,"network":["tcp"]}]}"#,
             r#"{"outbounds":[{"type":"naive","tag":"n","server":"example.com","server_port":443,"tls":{"enabled":true},"network":["tcp"]}]}"#,
             r#"{"outbounds":[{"type":"ssh","tag":"s","server":"example.com","server_port":22,"network":["tcp"]}]}"#,
             r#"{"outbounds":[{"type":"block","tag":"b","network":["tcp"]}]}"#,
@@ -2554,13 +2581,13 @@ mod tests {
     #[test]
     fn legacy_sniff_timeout_zero_accepted_negative_rejected() {
         // D-06: option/inbound.go zero-struct comparison.
-        for ok in ["\"0s\"", "\"-0s\"", "null"] {
+        for ok in ["\"0s\"", "\"-0s\""] {
             parse(&format!(
                 r#"{{"inbounds":[{{"type":"socks","tag":"in","listen_port":1080,"sniff_timeout":{ok}}}]}}"#
             ))
             .unwrap_or_else(|e| panic!("{ok} rejected: {e}"));
         }
-        for bad in ["\"5s\"", "\"-5s\""] {
+        for bad in ["\"5s\"", "\"-5s\"", "null"] {
             assert!(
                 parse(&format!(
                     r#"{{"inbounds":[{{"type":"socks","tag":"in","listen_port":1080,"sniff_timeout":{bad}}}]}}"#

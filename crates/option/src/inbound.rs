@@ -41,11 +41,7 @@ pub(crate) fn legacy_sniff_timeout_set(obj: &Map<String, Value>) -> bool {
     match obj.get("sniff_timeout") {
         None | Some(Value::Null) => false,
         Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(v)) => {
-            let v = v.trim();
-            let unsigned = v.strip_prefix(['-', '+']).unwrap_or(v);
-            !unsigned.is_empty() && crate::parse_duration(unsigned).is_none_or(|d| !d.is_zero())
-        }
+        Some(Value::String(v)) => crate::wire::duration_nanos(v).is_none_or(|(_, n)| n != 0),
         Some(_) => true,
     }
 }
@@ -91,7 +87,7 @@ pub(crate) fn parse_listen(
             "legacy inbound fields are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-legacy-inbound-fields-to-rule-actions",
         ));
     }
-    let listen = get_str(obj, "listen").filter(|s| !s.is_empty());
+    let listen = get_str(obj, "listen");
     if let Some(addr) = &listen {
         if addr.parse::<std::net::IpAddr>().is_err() {
             return Err(invalid(format!("{what}: invalid listen address: {addr}")));
@@ -99,7 +95,7 @@ pub(crate) fn parse_listen(
     }
     // Negative udp_timeout decodes upstream and means default.
     let udp_timeout = match obj.get("udp_timeout") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(secs) if secs >= 0 => Some(format!("{secs}s")),
             Some(_) => None,
@@ -115,8 +111,7 @@ pub(crate) fn parse_listen(
         Some(_) => return Err(invalid(format!("{what}: invalid udp_timeout"))),
     };
     let mut dialer = parse_dialer_options(obj, what)?;
-    // ListenOptions has no dialer-only fields; unknown-field
-    // ignoring (GEN-01) means they must not take effect here.
+    // ListenOptions has no dialer-only fields.
     dialer.connect_timeout = None;
     dialer.protect_path = None;
     dialer.inet4_bind_address = None;
@@ -192,7 +187,14 @@ pub(crate) fn parse_inbound_tls(
             return Err(invalid(format!("{what}.tls: unknown {name}: {value}")));
         }
     }
+    let curve_preferences = get_str_list(tls, "curve_preferences");
+    crate::transport::validate_curves(&curve_preferences, what)?;
     let client_authentication = get_str(tls, "client_authentication").unwrap_or_default();
+    if tls.contains_key("client_authentication") && client_authentication.is_empty() {
+        return Err(invalid(format!(
+            "{what}.tls: invalid client_authentication"
+        )));
+    }
     if !matches!(
         client_authentication.as_str(),
         "" | "no" | "request" | "require-any" | "verify-if-given" | "require-and-verify"
@@ -223,19 +225,25 @@ pub(crate) fn parse_inbound_tls(
                 ],
                 &format!("{what}.tls.reality"),
             )?;
-            let handshake = reality
-                .get("handshake")
-                .and_then(|h| h.as_object())
-                .cloned()
-                .unwrap_or_default();
-            let handshake_dialer = parse_dialer_options(&handshake, what)?;
+            let empty = Map::new();
+            let handshake = match reality.get("handshake") {
+                None | Some(Value::Null) => &empty,
+                Some(value) => obj_of(value, "tls.reality.handshake")?,
+            };
+            let mut allowed = vec!["server", "server_port"];
+            allowed.extend_from_slice(DIALER_KEYS);
+            check_keys(handshake, &allowed, "tls.reality.handshake")?;
+            legacy_domain_strategy(handshake)?;
+            let handshake_dialer = parse_dialer_options(handshake, what)?;
             // Handshake detour is a DialerOptions outbound
             // reference (string or Tag Options object); both
             // forms are unimplemented here and error by name.
             if handshake
                 .get("detour")
                 .is_some_and(|v| !v.is_null() && v != &Value::String(String::new()))
-                || handshake.contains_key("domain_resolver")
+                || handshake
+                    .get("domain_resolver")
+                    .is_some_and(|v| !v.is_null())
             {
                 return Err(invalid(format!(
                     "{what}.tls.reality.handshake: unimplemented fields: detour/domain_resolver"
@@ -243,8 +251,8 @@ pub(crate) fn parse_inbound_tls(
             }
             Some(InboundRealityOptions {
                 enabled: get_bool(reality, "enabled"),
-                handshake_server: get_str(&handshake, "server").unwrap_or_default(),
-                handshake_server_port: get_u16(&handshake, "server_port").unwrap_or(0),
+                handshake_server: get_str(handshake, "server").unwrap_or_default(),
+                handshake_server_port: get_u16(handshake, "server_port").unwrap_or(0),
                 handshake_dialer,
                 private_key: get_str(reality, "private_key").unwrap_or_default(),
                 short_id: get_str_list(reality, "short_id"),
@@ -273,6 +281,9 @@ pub(crate) fn parse_inbound_tls(
                 ],
                 &format!("{what}.tls.ech"),
             )?;
+            // The deprecated fields still decode as booleans.
+            get_bool(ech, "pq_signature_schemes_enabled");
+            get_bool(ech, "dynamic_record_sizing_disabled");
             (
                 get_bool(ech, "enabled"),
                 get_str_list(ech, "key"),
@@ -325,7 +336,7 @@ pub(crate) fn parse_inbound_tls(
             server_names: get_str_list(tls, "server_names"),
             reject_unknown_sni: get_bool(tls, "reject_unknown_sni"),
             cipher_suites: get_str_list(tls, "cipher_suites"),
-            curve_preferences: get_str_list(tls, "curve_preferences"),
+            curve_preferences,
             client_certificate_sha256: get_str_list(tls, "client_certificate_sha256"),
             client_certificate_public_key_sha256: get_str_list(
                 tls,
@@ -363,12 +374,38 @@ pub(crate) fn parse_inbound_tls(
 }
 
 fn parse_users(obj: &Map<String, Value>, what: &str) -> Result<Vec<User>, ConfigError> {
-    match obj.get("users") {
-        Some(u) => {
-            serde_json::from_value(u.clone()).map_err(|e| invalid(format!("{what} users: {e}")))
-        }
-        None => Ok(Vec::new()),
-    }
+    let Some(raw) = obj.get("users").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let users = raw
+        .as_array()
+        .ok_or_else(|| invalid(format!("{what} users: expected array")))?;
+    // auth.User is a plain tagged struct. HTTP versions that decode the
+    // base with UnmarshalContext (option/http.go) ignore extra members.
+    let strict = what != "http inbound"
+        || match obj.get("version") {
+            Some(Value::Number(n)) => n.as_i64() == Some(1),
+            Some(Value::Array(a)) => !a.is_empty() && a.iter().all(|v| v.as_i64() == Some(1)),
+            _ => false,
+        };
+    users
+        .iter()
+        .enumerate()
+        .map(|(i, user)| {
+            let user = obj_of(user, "user")?;
+            if strict {
+                check_keys(
+                    user,
+                    &["username", "password"],
+                    &format!("{what} users[{i}]"),
+                )?;
+            }
+            Ok(User {
+                username: get_str(user, "username").unwrap_or_default(),
+                password: get_str(user, "password").unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 fn parse_named_users(
@@ -377,7 +414,7 @@ fn parse_named_users(
     keys: &[&str],
 ) -> Result<Vec<NamedUser>, ConfigError> {
     let mut out = Vec::new();
-    let Some(users) = obj.get("users") else {
+    let Some(users) = obj.get("users").filter(|v| !v.is_null()) else {
         return Ok(out);
     };
     let users = users
@@ -420,7 +457,7 @@ fn parse_inbound_multiplex(
     what: &str,
 ) -> Result<crate::InboundMultiplexOptions, ConfigError> {
     let mut out = crate::InboundMultiplexOptions::default();
-    if let Some(mux) = obj.get("multiplex") {
+    if let Some(mux) = obj.get("multiplex").filter(|v| !v.is_null()) {
         let mux = obj_of(mux, &format!("{what}.multiplex"))?;
         check_keys(
             mux,
@@ -429,7 +466,7 @@ fn parse_inbound_multiplex(
         )?;
         out.enabled = get_bool(mux, "enabled");
         out.padding = get_bool(mux, "padding");
-        if let Some(brutal) = mux.get("brutal") {
+        if let Some(brutal) = mux.get("brutal").filter(|v| !v.is_null()) {
             let brutal = obj_of(brutal, &format!("{what}.multiplex.brutal"))?;
             check_keys(
                 brutal,
@@ -498,16 +535,10 @@ fn valid_uuid(s: &str) -> bool {
 /// option/hysteria2.go Hysteria2Masquerade: object form or URL
 /// string (file:// -> file, http(s):// -> proxy).
 fn parse_masquerade(obj: &Map<String, Value>) -> Result<Option<Masquerade>, ConfigError> {
-    let Some(v) = obj.get("masquerade") else {
+    let Some(v) = obj.get("masquerade").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    if v.is_null() {
-        return Ok(None);
-    }
     if let Some(url) = v.as_str() {
-        if url.is_empty() {
-            return Ok(None);
-        }
         if let Some(dir) = url.strip_prefix("file://") {
             return Ok(Some(Masquerade {
                 kind: "file".into(),
@@ -577,10 +608,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
     }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("inbound missing type"))?;
     let (cleaned, problems) = crate::inout_validate::validate_inout(obj, &ty, true);
-    // GEN-01: only http inbound ignores unknown fields
-    // (option/simple.go custom decoder).
-    let result =
-        crate::with_inout_lenient_keys(ty == "http", || parse_inbound_kind(&cleaned, index));
+    let result = parse_inbound_kind(&cleaned, index);
     crate::inout_validate::merge_problems(result, problems)
 }
 
@@ -615,18 +643,16 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             }
         }
         "http" => {
-            check_keys(
-                obj,
-                &keys_with(&[
-                    "users",
-                    "set_system_proxy",
-                    "domain_resolver",
-                    "version",
-                    "h3_congestion_control",
-                    "tls",
-                ]),
-                "http inbound",
-            )?;
+            let mut allowed = keys_with(&[
+                "users",
+                "set_system_proxy",
+                "domain_resolver",
+                "version",
+                "h3_congestion_control",
+                "tls",
+            ]);
+            allowed.extend_from_slice(QUIC_KEYS);
+            check_keys(obj, &allowed, "http inbound")?;
             let mut versions: Vec<i64> = Vec::new();
             match obj.get("version") {
                 Some(Value::Number(n)) => {
@@ -637,8 +663,8 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                         versions.push(item.as_i64().unwrap_or(0));
                     }
                 }
+                None | Some(Value::Null) => {}
                 Some(_) => return Err(invalid("http inbound: invalid version")),
-                None => {}
             }
             for version in &versions {
                 if ![1, 2, 3].contains(version) {
@@ -648,6 +674,9 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             if versions.is_empty() {
                 versions = vec![1, 2];
             }
+            // option/simple.go Versions and option/http.go unmarshalHTTPVersionsOptions.
+            let highest = versions.iter().copied().max().unwrap_or(2);
+            check_http_tuning(obj, highest, "http inbound")?;
             // protocol/http/inbound.go NewInbound: HTTP/3 needs
             // TLS at construct time (check must fail, not start).
             let tls = parse_inbound_tls(obj, "http inbound")?;
@@ -669,9 +698,6 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     return Err(invalid("h3_congestion_control requires HTTP version 3"));
                 }
             }
-            let mut allowed = keys_with(&[]);
-            allowed.extend_from_slice(QUIC_KEYS);
-            let _ = allowed;
             InboundKind::Http {
                 listen: parse_listen(obj, "http inbound")?,
                 users: parse_users(obj, "http inbound")?,
@@ -714,7 +740,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             )?;
             let multiplex = parse_inbound_multiplex(obj, "shadowsocks inbound")?;
             let mut destinations = Vec::new();
-            if let Some(list) = obj.get("destinations") {
+            if let Some(list) = obj.get("destinations").filter(|v| !v.is_null()) {
                 let list = list
                     .as_array()
                     .ok_or_else(|| invalid("shadowsocks inbound destinations must be an array"))?;
@@ -869,7 +895,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 _ => None,
             };
             let mut fallback_for_alpn = Vec::new();
-            if let Some(map) = obj.get("fallback_for_alpn") {
+            if let Some(map) = obj.get("fallback_for_alpn").filter(|v| !v.is_null()) {
                 let map = obj_of(map, "trojan inbound fallback_for_alpn")?;
                 for (alpn, v) in map {
                     let (server, port) = server_options_of(v, "trojan inbound fallback_for_alpn")?;
@@ -907,7 +933,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 _ => None,
             };
             let mut fallback_for_alpn = Vec::new();
-            if let Some(map) = obj.get("fallback_for_alpn") {
+            if let Some(map) = obj.get("fallback_for_alpn").filter(|v| !v.is_null()) {
                 let map = obj_of(map, "anytls inbound fallback_for_alpn")?;
                 for (alpn, v) in map {
                     let (server, port) = server_options_of(v, "anytls inbound fallback_for_alpn")?;
@@ -946,46 +972,49 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     "shadowtls inbound: unknown version: {version}"
                 )));
             }
-            let handshake = match obj.get("handshake") {
-                Some(v) if !v.is_null() => {
-                    let hs = obj_of(v, "shadowtls inbound handshake")?;
-                    // ShadowTLSHandshakeOptions = ServerOptions +
-                    // DialerOptions; dialer fields error if set.
-                    let mut allowed: Vec<&str> = vec!["server", "server_port"];
-                    allowed.extend_from_slice(DIALER_KEYS);
-                    check_keys(hs, &allowed, "shadowtls inbound handshake")?;
-                    collect_unimpl(
-                        hs,
-                        "shadowtls inbound handshake",
-                        &["detour", "domain_resolver", "domain_strategy"],
-                    )?;
-                    Some((
-                        get_str(hs, "server")
-                            .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
-                        get_u16(hs, "server_port").unwrap_or(443),
-                    ))
+            // option/shadowtls.go embeds ServerOptions + DialerOptions
+            // in both the default handshake and every per-name entry.
+            let parse_handshake = |value: &Value| -> Result<(String, u16), ConfigError> {
+                let what = "shadowtls inbound handshake";
+                let hs = obj_of(value, what)?;
+                let mut allowed = vec!["server", "server_port"];
+                allowed.extend_from_slice(DIALER_KEYS);
+                check_keys(hs, &allowed, what)?;
+                let dialer = parse_dialer_options(hs, what)?;
+                collect_unimpl(hs, what, &["detour", "domain_resolver", "domain_strategy"])?;
+                // This inbound stores only a server/port pair. Never
+                // discard a requested dialer setting during conversion.
+                if dialer != common::DialerOptions::default() {
+                    let fields: Vec<_> = DIALER_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|key| hs.contains_key(*key))
+                        .collect();
+                    return Err(invalid(format!(
+                        "{what}: unimplemented dialer fields: {}",
+                        fields.join(", ")
+                    )));
                 }
-                _ => None,
+                Ok((
+                    get_str(hs, "server")
+                        .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
+                    get_u16(hs, "server_port").unwrap_or(443),
+                ))
             };
+            let handshake = obj
+                .get("handshake")
+                .filter(|v| !v.is_null())
+                .map(parse_handshake)
+                .transpose()?;
             let mut handshake_for_server_name = Vec::new();
-            if let Some(map) = obj.get("handshake_for_server_name") {
+            if let Some(map) = obj
+                .get("handshake_for_server_name")
+                .filter(|v| !v.is_null())
+            {
                 let map = obj_of(map, "shadowtls inbound handshake_for_server_name")?;
                 for (name, v) in map {
-                    let hs = obj_of(v, "shadowtls inbound handshake_for_server_name")?;
-                    let mut allowed: Vec<&str> = vec!["server", "server_port"];
-                    allowed.extend_from_slice(DIALER_KEYS);
-                    check_keys(hs, &allowed, "shadowtls inbound handshake")?;
-                    collect_unimpl(
-                        hs,
-                        "shadowtls inbound handshake",
-                        &["detour", "domain_resolver", "domain_strategy"],
-                    )?;
-                    handshake_for_server_name.push((
-                        name.clone(),
-                        get_str(hs, "server")
-                            .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
-                        get_u16(hs, "server_port").unwrap_or(443),
-                    ));
+                    let (server, port) = parse_handshake(v)?;
+                    handshake_for_server_name.push((name.clone(), server, port));
                 }
             }
             let wildcard_sni = get_str(obj, "wildcard_sni").unwrap_or_default();
@@ -1054,7 +1083,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             }
             let (mut obfs_type, mut obfs_password) = (String::new(), String::new());
             let (mut obfs_min_packet_size, mut obfs_max_packet_size) = (0i64, 0i64);
-            if let Some(obfs) = obj.get("obfs") {
+            if let Some(obfs) = obj.get("obfs").filter(|v| !v.is_null()) {
                 let obfs = obj_of(obfs, "hysteria2 inbound obfs")?;
                 check_keys(
                     obfs,
@@ -1063,7 +1092,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 )?;
                 obfs_type = get_str(obfs, "type").unwrap_or_default();
                 obfs_password = get_str(obfs, "password").unwrap_or_default();
-                if !matches!(obfs_type.as_str(), "" | "salamander" | "gecko") {
+                if !matches!(obfs_type.as_str(), "salamander" | "gecko") {
                     return Err(invalid(format!(
                         "hysteria2 inbound: unknown obfs type: {obfs_type}"
                     )));
@@ -1256,7 +1285,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 return Err(invalid("missing download speed configuration"));
             }
             let mut users = Vec::new();
-            if let Some(list) = obj.get("users") {
+            if let Some(list) = obj.get("users").filter(|v| !v.is_null()) {
                 let list = list
                     .as_array()
                     .ok_or_else(|| invalid("hysteria inbound users must be an array"))?;
@@ -1375,17 +1404,18 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             // TestSnellInboundMultiUserAuthentication).
             let mua = get_str(obj, "multi_user_authentication").unwrap_or_default();
             let mua_configured = obj.contains_key("multi_user_authentication");
-            let raw_users: Vec<&Map<String, Value>> = match obj.get("users") {
-                None => Vec::new(),
-                Some(Value::Array(users)) => {
-                    let mut out = Vec::with_capacity(users.len());
-                    for user in users {
-                        out.push(obj_of(user, "snell inbound user")?);
+            let raw_users: Vec<&Map<String, Value>> =
+                match obj.get("users").filter(|v| !v.is_null()) {
+                    None => Vec::new(),
+                    Some(Value::Array(users)) => {
+                        let mut out = Vec::with_capacity(users.len());
+                        for user in users {
+                            out.push(obj_of(user, "snell inbound user")?);
+                        }
+                        out
                     }
-                    out
-                }
-                Some(_) => return Err(invalid("snell inbound users must be an array")),
-            };
+                    Some(_) => return Err(invalid("snell inbound users must be an array")),
+                };
             let top_psk = get_str(obj, "psk").unwrap_or_default();
             let top_psk_configured = obj.contains_key("psk");
             let non_empty =

@@ -11,17 +11,6 @@ pub use common::{
 };
 use serde_json::Value;
 
-pub(crate) fn parse_udp_over_tcp_flag(obj: &serde_json::Map<String, Value>) -> (bool, i64) {
-    match obj.get("udp_over_tcp") {
-        Some(Value::Bool(enabled)) => (*enabled, 2),
-        Some(v) => (
-            v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-            v.get("version").and_then(Value::as_i64).unwrap_or(2),
-        ),
-        None => (false, 2),
-    }
-}
-
 pub(crate) fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
     let mut outbound = parse_outbound_tagged(v, index, true)?;
     // beta.6 adapter/outbound/adapter.go and common/dialer/dialer.go
@@ -63,11 +52,9 @@ pub(crate) fn parse_outbound_tagged(
     {
         cleaned.remove("detour");
     }
-    // GEN-01: only http outbound ignores unknown fields
-    // (option/simple.go custom decoder).
-    let result = crate::with_inout_lenient_keys(ty == "http", || {
-        parse_outbound_kind(&cleaned, index, default_tag)
-    });
+    // Batch106: HTTP unknown fields are strict like other types
+    // (supersedes the earlier http lenient-keys path).
+    let result = parse_outbound_kind(&cleaned, index, default_tag);
     let mut outbound = crate::inout_validate::merge_problems(result, problems)?;
     // validate_inout normalizes negative durations to unset. A signed
     // domain_resolver timeout is a DNS deadline (dns/client.go), so an
@@ -187,7 +174,13 @@ fn parse_outbound_kind(
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "socks outbound")?;
             collect_unimpl(obj, "socks outbound", &[])?;
-            let (udp_over_tcp_enabled, udp_over_tcp_version) = parse_udp_over_tcp_flag(obj);
+            let (udp_over_tcp_enabled, udp_over_tcp_version) =
+                parse_udp_over_tcp(obj, "socks outbound")?;
+            let udp_over_tcp_version = if udp_over_tcp_version == 0 {
+                2
+            } else {
+                udp_over_tcp_version
+            };
             let version = get_str(obj, "version").unwrap_or_else(|| "5".into());
             if !matches!(version.as_str(), "4" | "4a" | "5") {
                 return Err(invalid(format!(
@@ -240,7 +233,13 @@ fn parse_outbound_kind(
                     }
                 }
             }
-            let (udp_over_tcp_enabled, udp_over_tcp_version) = parse_udp_over_tcp_flag(obj);
+            let (udp_over_tcp_enabled, udp_over_tcp_version) =
+                parse_udp_over_tcp(obj, "shadowsocks outbound")?;
+            let udp_over_tcp_version = if udp_over_tcp_version == 0 {
+                2
+            } else {
+                udp_over_tcp_version
+            };
             let method = get_str(obj, "method")
                 .ok_or_else(|| invalid("shadowsocks outbound missing method"))?;
             if !SS_METHODS.contains(&method.as_str()) {
@@ -593,7 +592,7 @@ fn parse_outbound_kind(
             let mut obfs_password = None;
             let (mut obfs_type, mut obfs_min_packet_size, mut obfs_max_packet_size) =
                 (String::new(), 0i64, 0i64);
-            if let Some(obfs) = obj.get("obfs") {
+            if let Some(obfs) = obj.get("obfs").filter(|v| !v.is_null()) {
                 let obfs = obj_of(obfs, "hysteria2 obfs")?;
                 check_keys(
                     obfs,
@@ -882,7 +881,7 @@ fn parse_outbound_kind(
                     "path, Host header and del_host are only supported by HTTP/1",
                 ));
             }
-            let tls = parse_tls(obj, "http outbound")?;
+            let tls = parse_http_client_tls(obj, version, "http outbound")?;
             let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
             if version == 3 && !tls_enabled {
                 return Err(invalid("http outbound: tls required"));
@@ -891,23 +890,7 @@ fn parse_outbound_kind(
             if resolved == 2 && disable_version_fallback && !tls_enabled {
                 return Err(invalid("http outbound: HTTP/2 requires TLS"));
             }
-            let present = |k: &str| {
-                obj.get(k).is_some_and(|v| {
-                    !v.is_null() && v != &Value::Bool(false) && v != &Value::from(0)
-                })
-            };
-            let disallowed: &[&str] = match version {
-                1 => QUIC_KEYS,
-                3 => &[],
-                _ => &["initial_packet_size", "disable_path_mtu_discovery"],
-            };
-            let bad: Vec<&str> = disallowed.iter().copied().filter(|k| present(k)).collect();
-            if !bad.is_empty() {
-                return Err(invalid(format!(
-                    "http outbound: fields not allowed for version {version}: {}",
-                    bad.join(", ")
-                )));
-            }
+            check_http_tuning(obj, version, "http outbound")?;
             let udp_fast_open = get_bool(obj, "udp_fast_open");
             let h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
             if obj.contains_key("h3_congestion_control") {
@@ -1051,7 +1034,7 @@ fn parse_outbound_kind(
             };
             let window = |field: &str| -> Result<Option<u64>, ConfigError> {
                 match obj.get(field) {
-                    None => Ok(None),
+                    None | Some(Value::Null) => Ok(None),
                     // Go/reF1nd: explicit 0 means unset.
                     Some(v) => parse_memory_bytes(v)
                         .map(|n| (n > 0).then_some(n))
@@ -1367,7 +1350,7 @@ fn parse_outbound_kind(
             check_keys(obj, &keys, "tor outbound")?;
             collect_unimpl(obj, "tor outbound", &[])?;
             let torrc = match obj.get("torrc") {
-                None => Vec::new(),
+                None | Some(Value::Null) => Vec::new(),
                 Some(v) => {
                     let map = obj_of(v, "tor outbound torrc")?;
                     let mut out = Vec::new();

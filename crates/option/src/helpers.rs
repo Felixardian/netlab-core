@@ -20,34 +20,14 @@ pub(crate) fn obj_of<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Val
         .ok_or_else(|| invalid(format!("{what} must be an object")))
 }
 
-thread_local! {
-    /// GEN-01: official decode is strict about unknown
-    /// fields (badjson UnmarshallExcludedContext ->
-    /// UnmarshalContextDisallowUnknownFields), except the
-    /// http inbound/outbound whose custom UnmarshalJSONContext
-    /// (option/simple.go) decodes plainly and ignores them.
-    /// Only those two types parse with lenient keys; every
-    /// other inbound/outbound keeps strict rejection.
-    static INOUT_LENIENT_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(crate) fn with_inout_lenient_keys<T>(lenient: bool, f: impl FnOnce() -> T) -> T {
-    INOUT_LENIENT_KEYS.with(|flag| {
-        let previous = flag.replace(lenient);
-        let out = f();
-        flag.set(previous);
-        out
-    })
-}
-
 pub(crate) fn check_keys(
     obj: &Map<String, Value>,
     allowed: &[&str],
     what: &str,
 ) -> Result<(), ConfigError> {
-    if INOUT_LENIENT_KEYS.with(|flag| flag.get()) {
-        return Ok(());
-    }
+    // Check custom wire types before disabled/unimplemented branches
+    // can discard values that look like defaults.
+    crate::wire::check_scalars(obj, what);
     let unknown: Vec<&str> = obj
         .keys()
         .map(String::as_str)
@@ -288,6 +268,32 @@ pub(crate) fn parse_headers(
     Ok(out)
 }
 
+/// option/http.go: excluded fields are unknown even at zero, false
+/// or null. HTTP/2 shares all except the two QUIC-only fields.
+pub(crate) fn check_http_tuning(
+    obj: &Map<String, Value>,
+    version: i64,
+    what: &str,
+) -> Result<(), ConfigError> {
+    let excluded: &[&str] = match version {
+        1 => QUIC_KEYS,
+        3 => &[],
+        _ => &["initial_packet_size", "disable_path_mtu_discovery"],
+    };
+    let bad: Vec<_> = excluded
+        .iter()
+        .copied()
+        .filter(|key| obj.contains_key(*key))
+        .collect();
+    if !bad.is_empty() {
+        return Err(invalid(format!(
+            "{what}: unknown field(s) for HTTP version {version}: {}",
+            bad.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) const QUIC_KEYS: &[&str] = &[
     "idle_timeout",
     "keep_alive_period",
@@ -327,12 +333,12 @@ pub(crate) fn parse_udp_over_tcp(
     what: &str,
 ) -> Result<(bool, i64), ConfigError> {
     match obj.get("udp_over_tcp") {
-        None => Ok((false, 0)),
+        None | Some(Value::Null) => Ok((false, 0)),
         Some(Value::Bool(enabled)) => Ok((*enabled, 0)),
         Some(v) => {
             let map = obj_of(v, "udp_over_tcp")?;
             check_keys(map, &["enabled", "version"], "udp_over_tcp")?;
-            let version = map.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let version = get_i64_opt(map, "version", what)?.unwrap_or(0);
             if ![0, 1, 2].contains(&version) {
                 return Err(invalid(format!(
                     "{what}: unknown udp_over_tcp version: {version}"
@@ -373,33 +379,16 @@ pub(crate) fn parse_network_bytes(v: &Value) -> Option<u64> {
     s.parse::<f64>().ok().map(|n| n as u64)
 }
 
-/// badoption.Duration field: string ("30s") or number
-/// (nanoseconds). Returns the normalized string form;
-/// zero is kept (callers decide whether 0 means unset).
+/// option/http.go connection_rotation_interval is badoption.Duration.
 pub(crate) fn parse_duration_field(
     obj: &Map<String, Value>,
     field: &str,
     what: &str,
 ) -> Result<Option<String>, ConfigError> {
     match obj.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => {
-            // D-08: a negative badoption.Duration decodes
-            // upstream; rotation only fires for > 0
-            // (managed_transport.go), so negative is
-            // set-but-disabled, uniformly at all four
-            // connection_rotation_interval sites.
-            let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-            if parse_duration(unsigned).is_none() {
-                return Err(invalid(format!("{what}: invalid {field}: {text}")));
-            }
-            Ok(Some(text.clone()))
-        }
-        Some(Value::Number(number)) => {
-            let nanos = number
-                .as_u64()
-                .ok_or_else(|| invalid(format!("{what}: invalid {field}: {number}")))?;
-            Ok(Some(format!("{nanos}ns")))
+        None => Ok(None),
+        Some(Value::String(s)) if crate::inout_validate::go_duration_sign(s).is_some() => {
+            Ok(Some(s.clone()))
         }
         Some(_) => Err(invalid(format!("{what}: invalid {field}"))),
     }
@@ -408,8 +397,7 @@ pub(crate) fn parse_duration_field(
 /// Non-zero duration including negative (official
 /// `!= 0` checks on badoption.Duration).
 pub(crate) fn duration_is_nonzero(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    parse_duration(unsigned).is_some_and(|d| !d.is_zero())
+    crate::wire::duration_nanos(text).is_some_and(|(_, nanos)| nanos != 0)
 }
 
 pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOptions, ConfigError> {
@@ -422,7 +410,7 @@ pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOpt
     }
     let window = |field: &str| -> Result<Option<u64>, ConfigError> {
         match obj.get(field) {
-            None => Ok(None),
+            None | Some(Value::Null) => Ok(None),
             // Go/reF1nd: explicit 0 means unset (default window).
             Some(v) => parse_memory_bytes(v)
                 .map(|n| (n > 0).then_some(n))
@@ -553,7 +541,6 @@ pub fn parse_dialer_options(
     out.protect_path = get_str(obj, "protect_path").filter(|v| !v.is_empty());
     if let Some(mark) = obj.get("routing_mark") {
         out.routing_mark = match mark {
-            Value::Null => 0,
             Value::Number(n) => n
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -600,7 +587,7 @@ pub fn parse_dialer_options(
     }
     out.udp_gso = get_bool_opt(obj, "udp_gso", what)?;
     out.udp_fragment = get_bool_opt(obj, "udp_fragment", what)?;
-    if let Some(strategy) = get_str(obj, "network_strategy").filter(|v| !v.is_empty()) {
+    if let Some(strategy) = get_str(obj, "network_strategy") {
         match strategy.as_str() {
             "default" | "fallback" | "hybrid" => out.network_strategy = Some(strategy),
             other => {

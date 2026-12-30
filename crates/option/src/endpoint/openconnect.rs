@@ -154,6 +154,7 @@ pub(crate) fn parse_openconnect(
                         problems.push(format!("{what} endpoint: unimplemented field: tls.{key}"));
                     }
                 }
+                get_bool(tls, "system_trust_disabled");
                 out.tls_insecure = get_bool(tls, "insecure");
                 out.tls_server_name = get_str(tls, "server_name").unwrap_or_default();
                 out.tls_peer_fingerprint = get_str_list(tls, "peer_fingerprint");
@@ -252,11 +253,17 @@ pub(crate) fn parse_openconnect(
         if let Some(certs) = nested_arr(tncc, "certificates", "openconnect.tncc", &mut problems) {
             for (i, cert) in certs.iter().enumerate() {
                 match cert.as_object() {
-                    Some(cert) => out.tncc_certificates.push(
-                        get_str(cert, "certificate_path")
-                            .or_else(|| get_str(cert, "certificate"))
-                            .unwrap_or_default(),
-                    ),
+                    Some(cert) => {
+                        check_keys(
+                            cert,
+                            &["certificate", "certificate_path"],
+                            "openconnect.tncc.certificates[]",
+                        )?;
+                        let parts = get_str_list(cert, "certificate");
+                        let path = get_str(cert, "certificate_path");
+                        out.tncc_certificates
+                            .push(path.unwrap_or_else(|| parts.join("\n")));
+                    }
                     None if cert.is_null() => out.tncc_certificates.push(String::new()),
                     None => problems.push(format!(
                         "openconnect endpoint: tncc.certificates[{i}] must be an object"
