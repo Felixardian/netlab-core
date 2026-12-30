@@ -219,3 +219,21 @@ fn inline_sets_require_nonempty_match_rules() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn port_ranges_use_decimal_endpoints_without_signs() {
+    for key in ["port_range", "source_port_range"] {
+        for bad in ["+80:90", "80:+90", "-1:2", "1:65536", "80", "1:2:3", " 80:"] {
+            let msg = error(json!({"route":{"rules":[{(key):bad,"action":"reject"}]}}));
+            assert!(msg.contains(key), "{bad}: {msg}");
+        }
+    }
+    // NewPortRangeItem keeps a reversed interval; its inclusive match is always false.
+    let e = engine(json!({"route":{"rules":[{"port_range":"100:80","action":"reject"}]}}));
+    for port in [0, 80, 90, 100, 65535] {
+        assert_eq!(
+            e.route_decision(&target("lab.test", port)).unwrap(),
+            RouteDecision::Outbound("direct".into())
+        );
+    }
+}
