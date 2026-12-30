@@ -1,25 +1,8 @@
 //! Record-aligned TLS stream wrapper.
 //!
-//! Principle borrowed from Concord's `boring_backend` design
-//! (record-aligned IO under BoringSSL + keylog capture, so the
-//! socket can change hands between records for XTLS Vision);
-//! this is an independent implementation, no Concord code.
-//!
-//! Reads never cross a TLS record boundary: each `poll_read`
-//! hands out bytes from at most one record (header first, then
-//! body), so whatever sits on top (BoringSSL, the hand-written
-//! TLS 1.3 stack) cannot buffer wire bytes past the record it
-//! is processing. Writes pass through, except the first
-//! handshake record, which may be captured and transformed
-//! once through an injection hook — the seam a REALITY
-//! session_id injection would use. Note the hard limit of
-//! that seam with stock BoringSSL: swapping the session_id
-//! (or the key_share) on the wire desynchronizes BoringSSL's
-//! internal transcript/key schedule from the server's, so a
-//! live REALITY handshake cannot be completed that way;
-//! the rustls fork instead binds the ID before transcript hashing.
-//! The record hook is used
-//! today to capture the exact ClientHello BoringSSL emitted.
+//! Reads stop at record boundaries so Vision can take over pending raw
+//! bytes. REALITY uses the fork's binding before transcript hashing.
+//! The optional record hook remains available for local capture tests.
 
 use std::io;
 use std::pin::Pin;

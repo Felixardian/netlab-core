@@ -809,13 +809,7 @@ mod grease_tests {
             Ok(_) => panic!("second HRR must abort"),
             Err(e) => e.to_string(),
         };
-        // Hand-written backend names it; BoringSSL aborts
-        // with UNEXPECTED_MESSAGE. Either way it must abort,
-        // not loop or time out.
-        assert!(
-            err.contains("second HelloRetryRequest") || err.contains("UNEXPECTED_MESSAGE"),
-            "{err}"
-        );
+        assert!(err.contains("second HelloRetryRequest"), "{err}");
         server.await.unwrap();
     }
 
@@ -983,9 +977,6 @@ mod grease_tests {
 
     #[tokio::test]
     async fn ccs_after_server_hello_and_finished_single_write() {
-        if cfg!(feature = "boring-utls") {
-            return;
-        }
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let server_tls = common::InboundTlsOptions {
             enabled: true,

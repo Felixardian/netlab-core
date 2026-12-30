@@ -246,18 +246,16 @@ pub(crate) fn parse_provider_overrides(
             let u = obj_of(u, "override_tls.utls")?;
             check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;
             let fingerprint = get_str(u, "fingerprint");
+            let enabled = get_bool_opt(u, "enabled", "override_tls.utls")?;
             if let Some(fp) = &fingerprint {
-                // option/tls.go fingerprint enum via the
-                // uTLS catalogue (same validation as
-                // parse_tls).
-                if !common::utls_catalog::is_official_fingerprint_name(fp) {
-                    return Err(invalid(format!(
-                        "override_tls.utls: unknown uTLS fingerprint: {fp}"
-                    )));
+                // An omitted switch inherits the source configuration.
+                let active = overrides.tls_enabled != Some(false) && enabled != Some(false);
+                if let Some(reason) = common::utls_catalog::fingerprint_error(fp, active) {
+                    return Err(invalid(format!("override_tls.utls: {reason}")));
                 }
             }
             overrides.tls_utls = Some(UtlsOverride {
-                enabled: get_bool_opt(u, "enabled", "override_tls.utls")?,
+                enabled,
                 fingerprint,
             });
         }

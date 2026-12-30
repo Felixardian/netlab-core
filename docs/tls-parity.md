@@ -22,9 +22,8 @@ row below claims official interop. Rows marked "unit" are
 | TLS 入口 | 选择后端 | min/max 预检 | 实际版本校验 | 测试 |
 |---|---|---|---|---|
 | 普通 TCP | rustls | Resolver：min>max/未知版本/显式 1.0/1.1 报错（TLS 1.0/1.1 已删除，最低 1.2），offer = bounds ∩ {1.3,1.2} | Validator：协商版本/cipher/ALPN/验证结果 | unit `rustls_offered_versions_follow_bounds`；loopback 5 行 |
-| Chrome/Edge/QQ uTLS（boring 结论 parrot） | BoringSSL（feature 开 + eligible）否则 Custom TLS1.3 目录 shape | Resolver：按能力矩阵选后端并记录 parrot；boring 时 offered = bounds ∩ parrot versions（max1.2 可走 boring 1.2），custom 时 max<1.3 报错；cipher 配指纹报错 | Validator（boring 回报 version_str/cipher/ALPN；custom 回报 1.3/suite） | unit `boring_conclusion_fingerprints_resolve_with_parrot`、结构测试逐 parrot |
-| 其它指纹 uTLS (firefox/safari/ios) | Custom TLS1.3 目录 shape | 同上；hello supported_versions = 目录版本 ∩ bounds（1.0/1.1 已删），协商必须 1.3、选 1.2 显式报错不降级 | Validator + ServerHello 必须 1.3 | unit 六例矩阵、结构测试逐 parrot |
-| 360 / android uTLS（none 结论 parrot） | —（REALITY/Vision 除外，见下） | Resolver 预检显式报错，列缺失要素；无字节写出、不近似 shape | — | unit `none_parrot_fingerprints_error_listing_missing_elements` |
+| 固定 uTLS 与 randomized | CustomTls13 预检，合格 TCP 走 fork | 仅新建 TLS 1.3 连接。Firefox/Safari 的 HTTP/1.1 双版本路径见 `handwritten_tls12` | 版本、套件、ALPN 和验证结果 | `utls_fork::tests` |
+| 360 / android | 无 | 启用时配置层拒绝，直接传入 TlsOptions 也拒绝，含 Vision | 发包前失败 | `none_parrot_fingerprints_error_listing_missing_elements` |
 | REALITY | Custom TLS1.3，含 Vision 时也用目录指纹 | 需要 uTLS 和可用的 TLS 1.3 指纹。禁用 SNI、ECH、证书固定冲突和版本上限不足均预检。保留原有认证参数检查 | 只接受 TLS 1.3 和 RealityVerified | `reality_requires_utls_and_valid_key`、`batch99_reality_profiles_match_catalogue_even_with_vision` |
 | Vision（无 REALITY） | Custom TLS1.3，保留旧指纹 | Vision 与 ECH 冲突，版本上限不足时报错，保留矩阵豁免 | Validator | `vision_without_reality_keeps_legacy_shapes` |
 | ECH (TCP) | 独立 ECH 用 rustls。静态 ECH + 已验证 Chrome 用 Custom TLS 1.3 | 禁止 Vision、其他指纹和 max<1.3。两种构建使用同一份 Chrome 目录 | 验证接受信号、内层 ALPN 和证书。拒绝时只认证外名和重试列表 | `chrome_ech_inner_alpn_and_signature_list`、`chrome_ech_slow_redial_obeys_caller_and_fresh_handshake_timeout` |
@@ -74,22 +73,24 @@ row below claims official interop. Rows marked "unit" are
   REALITY/Vision/uTLS 协商未验。证据层：unit + loopback。
 - QUIC 入口无握手后 Validator（quinn 不暴露协商版本；
   配置 offer 已限定为 1.3 且与 bounds 求交）。
-- BoringSSL 路径默认 feature 关；开启时协商结果已回报
-  Validator，tls-contract 门禁的 boring-utls job 编译并跑
-  契约测试（crates/transport/tests/tls_contract.rs，含六例版本
-  矩阵、七类入口、validator 拒绝行）。
-- TLS 1.0/1.1 已按用户决定删除：原 OpenSSL legacy 后端
-  （`legacy-tls` feature）与 tls-contract 的 legacy-tls /
-  legacy-boring-both / android-legacy-tls job 一并删除；
-  显式 min/max 1.0/1.1 在所有入口预检报错（最低 TLS 1.2），
-  这是与官方 Go TLS 的明确偏差（见
-  docs/parity/diff-external-corners.md X4）。boring-utls
-  转发与默认不链接 BoringSSL/OpenSSL 的 guard 保留在
-  tls-contract `boring-forwarding-default-off` job。
-- ECH+uTLS、cipher/curve+指纹从"静默忽略"变为明确报错：
-  官方 uTLS 能同时做 ECH+指纹，这是与官方的行为偏差，
-  以显式错误呈现而非假装支持，后续如需对齐应在 custom
-  路径实现 ECH。
+- TLS 1.0/1.1 仍然拒绝。带指纹的真实 ECH 仅保留已验证的静态 Chrome / Firefox 条件。
+- CI 在默认和全特性下检查 CLI 与 FFI 的依赖树，禁止链接已退役的 TLS 库。
+
+## D4 当前状态
+
+`crates/tls/src/utls_matrix.rs` 的 fork 列对应已启用的 WireProfile。
+普通 rustls 列只评估未装载 hooks 的配置。手写列保留参考编码能力。
+新增 chrome_70、chrome_155 和 360_11_0 后，41 项中 30 项走 fork，
+8 项仅 TLS 1.2、3 项使用 0x6399，均不支持。旧目录 ID 不新增为配置名。
+`360` 仍然映射到 360_7_5。`chrome` 仍然映射到 chrome_133。
+
+30032 只允许空占位，0xca34 只接受有界的非空 ID 列表，两者均仅用于首包。
+它们不提供 Channel ID 签名或额外的证书信任。签名列表中的 GREASE 按连接生成。
+`randomized` 沿用进程内的加权模板，每次拨号约束 provider 的套件并新建握手。
+特殊传输的适用范围见 [分派说明](tls-dispatch.md)。握手失败不切换引擎。
+
+**历史记录**　以下按原批次保留。旧可选特性、CI 任务和列分布均已失效。
+当前行为以本节、分派说明与测试为准。
 
 ## uTLS fingerprint catalogue + capability matrix (batch 1)
 

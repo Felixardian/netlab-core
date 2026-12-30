@@ -1,17 +1,14 @@
 //! Per-parrot ClientHello structure tests (uTLS batch 2).
 //!
 //! For every expressible catalogue parrot the actual
-//! ClientHello bytes are constructed (hand-written backend)
-//! or captured (BoringSSL backend, feature `boring-utls`)
+//! ClientHello bytes are constructed by both engines
 //! and parsed; cipher order, extension set/order, groups,
 //! signature algorithms, ALPN, supported versions, key-share
 //! groups and GREASE positions are asserted against the
 //! catalogue (`common::utls_catalog`), modulo the registered
 //! deviations in `utls_matrix` (versions below TLS 1.2
 //! dropped, pre_shared_key omitted without a ticket, padding
-//! only in the 256..512 window; on BoringSSL also Chromium
-//! extension order). ALPS and trust_anchors are asserted
-//! on the captured BoringSSL hello too (batch 3 FFI seam).
+//! only in the 256..512 window). ALPS and trust_anchors are checked too.
 //! None-conclusion parrots assert the explicit-error
 //! contract instead. REALITY profiles and Vision-only legacy shapes are
 //! pinned by regression tests here.
@@ -175,14 +172,11 @@ fn catalogue_ext(
 }
 
 /// Shared element assertions for one parsed hello against
-/// its parrot. `boring` relaxes exactly the registered
-/// BoringSSL deviations (extension order, GREASE sigalg
-/// insertion).
+/// its parrot. Fixed orders and all signature slots are exact.
 pub(crate) fn assert_hello_matches_parrot(
     parrot: &Parrot,
     hello_bytes: &[u8],
     parsed: &ParsedHello,
-    boring: bool,
 ) {
     let name = parrot.name;
     // Ciphers: exact order, GREASE normalized.
@@ -195,7 +189,7 @@ pub(crate) fn assert_hello_matches_parrot(
     // catalogue (GREASE = 0), minus pre_shared_key (omitted
     // without a ticket) and padding (window-dependent,
     // checked separately). ALPS/trust_anchors are expected
-    // on both backends (boring via the batch 3 FFI seam).
+    // on both encoders.
     let mut expected: Vec<u16> = Vec::new();
     for extension in parrot.extensions {
         match extension {
@@ -209,10 +203,7 @@ pub(crate) fn assert_hello_matches_parrot(
         .into_iter()
         .filter(|ty| *ty != 21)
         .collect();
-    if parrot.shuffle_extensions || boring {
-        // Shuffle parrots permute; BoringSSL emits its own
-        // Chromium order (registered deviation). Set must
-        // match exactly either way.
+    if parrot.shuffle_extensions {
         let mut expected_sorted = expected.clone();
         let mut actual_sorted = actual.clone();
         expected_sorted.sort_unstable();
@@ -268,22 +259,7 @@ pub(crate) fn assert_hello_matches_parrot(
         matches!(ext, CatalogExtension::SignatureAlgorithms(_))
     }) {
         let actual = u16_list(parsed.ext(13).expect("signature_algorithms"));
-        if boring {
-            // BoringSSL may insert its own GREASE sigalg;
-            // the real algorithms must match in order.
-            let actual: Vec<u16> = actual
-                .into_iter()
-                .filter(|sigalg| *sigalg != GREASE_PLACEHOLDER)
-                .collect();
-            let expected: Vec<u16> = sigalgs
-                .iter()
-                .copied()
-                .filter(|sigalg| *sigalg != GREASE_PLACEHOLDER)
-                .collect();
-            assert_eq!(actual, expected, "{name}: signature_algorithms");
-        } else {
-            assert_eq!(actual, *sigalgs, "{name}: signature_algorithms");
-        }
+        assert_eq!(actual, *sigalgs, "{name}: signature_algorithms");
     }
     if let Some(CatalogExtension::Alpn(protocols)) =
         catalogue_ext(parrot, |ext| matches!(ext, CatalogExtension::Alpn(_)))
@@ -426,15 +402,10 @@ pub(crate) fn assert_hello_matches_parrot(
         assert_eq!(body[0], 0, "{name}: GREASE ECH outer type");
         let kdf = u16::from_be_bytes([body[1], body[2]]);
         let aead = u16::from_be_bytes([body[3], body[4]]);
-        if boring {
-            // BoringSSL's fixed GREASE ECH shape.
-            assert_eq!((kdf, aead), (0x0001, 0x0001), "{name}: GREASE ECH suite");
-        } else {
-            assert!(
-                suites.contains(&(kdf, aead)),
-                "{name}: GREASE ECH suite ({kdf:#x},{aead:#x}) not in catalogue {suites:?}"
-            );
-        }
+        assert!(
+            suites.contains(&(kdf, aead)),
+            "{name}: GREASE ECH suite ({kdf:#x},{aead:#x}) not in catalogue {suites:?}"
+        );
         let enc_len = u16::from_be_bytes([body[6], body[7]]) as usize;
         let payload_at = 8 + enc_len;
         let payload_len = u16::from_be_bytes([body[payload_at], body[payload_at + 1]]) as usize;
@@ -549,10 +520,7 @@ fn handwritten_hello(parrot: &Parrot) -> Vec<u8> {
 
 #[test]
 fn handwritten_hello_structure_per_parrot() {
-    // Every expressible parrot (boring-conclusion ones are
-    // also hand-written-expressible, which is the fallback
-    // when BoringSSL is off/ineligible): exact catalogue
-    // structure modulo registered deviations.
+    // Keep the independent handwritten encoder as a structural reference.
     let mut count = 0;
     for row in crate::utls_matrix::matrix() {
         if row.conclusion == crate::utls_matrix::Conclusion::NoneFullyExpressible {
@@ -560,10 +528,10 @@ fn handwritten_hello_structure_per_parrot() {
         }
         let hello = handwritten_hello(row.parrot);
         let parsed = parse_hello(&hello);
-        assert_hello_matches_parrot(row.parrot, &hello, &parsed, false);
+        assert_hello_matches_parrot(row.parrot, &hello, &parsed);
         count += 1;
     }
-    assert_eq!(count, 30, "16 boring + 14 hand-written parrots");
+    assert_eq!(count, 30, "handwritten reference coverage");
 }
 
 #[test]
@@ -576,7 +544,7 @@ fn none_parrots_assert_explicit_error_contract() {
         count += 1;
         // Both backends have fatal blockers; the error
         // lists every missing element.
-        assert!(row.boring.has_fatal(), "{}", row.parrot.name);
+        assert!(row.fork.has_fatal(), "{}", row.parrot.name);
         assert!(row.handwritten.has_fatal(), "{}", row.parrot.name);
         let missing = crate::utls_matrix::missing_elements(row.parrot);
         assert!(!missing.is_empty(), "{}", row.parrot.name);
@@ -587,25 +555,6 @@ fn none_parrots_assert_explicit_error_contract() {
         }
     }
     assert_eq!(count, 11);
-}
-
-#[cfg(feature = "boring-utls")]
-#[tokio::test]
-async fn boring_hello_structure_per_parrot() {
-    // Captured BoringSSL ClientHello per boring-conclusion
-    // parrot, asserted against the catalogue modulo the
-    // registered BoringSSL deviations.
-    let mut count = 0;
-    for row in crate::utls_matrix::matrix() {
-        if row.conclusion != crate::utls_matrix::Conclusion::Boring {
-            continue;
-        }
-        let hello = crate::boring_utls::capture_client_hello(row.parrot).await;
-        let parsed = parse_hello(&hello);
-        assert_hello_matches_parrot(row.parrot, &hello, &parsed, true);
-        count += 1;
-    }
-    assert_eq!(count, 16);
 }
 
 fn tls_with_fingerprint(fingerprint: &str, reality: bool) -> TlsOptions {
@@ -790,7 +739,7 @@ fn batch99_reality_profiles_match_catalogue_even_with_vision() {
                 .collect();
             let (hello, _) = build_client_hello(&tls, "example.com", &shape, &shares, &[0; 32]);
             let parsed = parse_hello(&hello);
-            assert_hello_matches_parrot(parrot, &hello, &parsed, false);
+            assert_hello_matches_parrot(parrot, &hello, &parsed);
             if matches!(fp, "edge" | "ios" | "qq") {
                 assert_eq!(shape.share_groups(), [29]);
                 assert_eq!(hello.len(), 512);

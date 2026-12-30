@@ -52,55 +52,18 @@ jobs:
         run: cargo test -p sing-box-tls --test tls_contract
       - name: Run transport TLS and handshake unit tests
         run: cargo test -p sing-box-tls --lib
-
-  boring-utls:
-    name: Optional BoringSSL uTLS contract
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tls-contract-boring-utls
-      - name: Run TLS contract tests on BoringSSL-backed uTLS path
-        run: cargo test -p sing-box-tls --test tls_contract --features boring-utls
-      - name: Compile and test BoringSSL-backed uTLS path
-        run: cargo test -p sing-box-tls --lib --features boring-utls
-
-  boring-forwarding-default-off:
-    # boring-utls forwarding + default-off guard (retained
-    # from the former legacy-boring-both job after TLS
-    # 1.0/1.1 support was removed): the engine/box/ffi
-    # forwarding of boring-utls must actually pull BoringSSL
-    # in when opted into, and a default build of the shipped
-    # binary / Android ffi must link neither BoringSSL nor
-    # OpenSSL (the OpenSSL legacy backend is deleted).
-    name: Optional boring-utls forwarding (default-off guard)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tls-contract-boring-forwarding
-      - name: Default build links neither OpenSSL nor BoringSSL (box + ffi)
+      - name: Check default and all-feature TLS dependency trees
+        shell: bash
         run: |
+          set -euo pipefail
           for pkg in sing-box-box sing-box-ffi; do
-            if cargo tree -p "$pkg" --edges normal | grep -E '(openssl|boring) v[0-9]'; then
-              echo "::error::$pkg default build unexpectedly depends on openssl/boring"
-              exit 1
-            fi
-            echo "$pkg default: no openssl/boring dependency"
+            for mode in default all; do
+              flags=()
+              if [[ "$mode" == all ]]; then flags+=(--all-features); fi
+              tree=$(cargo tree --locked -p "$pkg" "${flags[@]}" --edges normal --prefix none)
+              if grep -Eq '^(openssl(-sys)?|boring(-sys)?|tokio-boring) v[0-9]' <<< "$tree"; then
+                echo "::error::$pkg ($mode) depends on an excluded TLS library"
+                exit 1
+              fi
+            done
           done
-          # And opting in must actually pull BoringSSL in
-          # through the forwarding chain.
-          cargo tree -p sing-box-ffi --features boring-utls --edges normal -i boring
-      - name: Forwarded boring-utls feature checks on shipped binary and ffi crates
-        run: |
-          cargo check -p sing-box-box --features boring-utls
-          cargo check -p sing-box-ffi --features boring-utls

@@ -81,6 +81,14 @@ fn relation(p: &ParsedHello) -> Option<bool> {
     x.zip(hybrid).map(|(x, h)| x == h)
 }
 
+fn pin_signature_grease(shape: &mut Shape) {
+    for scheme in &mut shape.sigalgs {
+        if *scheme == G {
+            *scheme = 0x2a2a;
+        }
+    }
+}
+
 fn compare(a: &[u8], b: &[u8], shape: &Shape) {
     assert_eq!(a.len(), b.len());
     let (a, b) = (parse_hello(a), parse_hello(b));
@@ -125,7 +133,13 @@ fn compare(a: &[u8], b: &[u8], shape: &Shape) {
 fn every_enabled_profile_matches_the_old_wire_fields() {
     let tls = options("firefox");
     assert_eq!(PARROTS.len(), 41);
-    assert_eq!(ENABLED.len(), 27);
+    let added = ["chrome_70", "chrome_155", "360_11_0"];
+    assert!(added.iter().all(|name| selected(name).is_some()));
+    assert_eq!(
+        ENABLED.iter().filter(|name| !added.contains(name)).count(),
+        27
+    );
+    assert_eq!(ENABLED.len(), 30);
     assert_eq!(
         PARROTS
             .iter()
@@ -138,7 +152,7 @@ fn every_enabled_profile_matches_the_old_wire_fields() {
         let mut shape = tls13::parrot_shape(p);
         let fresh = new(&tls, &shape);
         let parsed = parse_hello(&fresh);
-        assert_hello_matches_parrot(p, &fresh, &parsed, false);
+        assert_hello_matches_parrot(p, &fresh, &parsed);
         let second = new(&tls, &shape);
         assert!(fresh[6..38] != second[6..38]);
         let next = parse_hello(&second);
@@ -155,6 +169,9 @@ fn every_enabled_profile_matches_the_old_wire_fields() {
                 .collect();
         }
         let count = cases.len();
+        // Fix only the random signature slot for byte-exact comparisons.
+        // The fresh connection above checks the live GREASE slot separately.
+        pin_signature_grease(&mut shape);
         for choice in cases {
             shape.extensions = tls13::parrot_shape(p).extension_order();
             shape.shuffle_extensions = false;
@@ -165,8 +182,8 @@ fn every_enabled_profile_matches_the_old_wire_fields() {
             }
             let a = old(&tls, &shape);
             let b = new(&tls, &shape);
-            assert_hello_matches_parrot(p, &a, &parse_hello(&a), false);
-            assert_hello_matches_parrot(p, &b, &parse_hello(&b), false);
+            assert_hello_matches_parrot(p, &a, &parse_hello(&a));
+            assert_hello_matches_parrot(p, &b, &parse_hello(&b));
             compare(&a, &b, &shape);
         }
         eprintln!(
@@ -231,10 +248,8 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
     ] {
         let tls = options(fp);
         let r = resolved(&tls);
-        assert_eq!(
-            r.fork_profile().is_some(),
-            r.backend != TlsBackend::BoringUtls
-        );
+        assert_eq!(r.backend, TlsBackend::CustomTls13);
+        assert!(r.fork_profile().is_some());
         if let Some(p) = r.fork_profile() {
             assert_eq!(Some(p.name), r.parrot);
         }
@@ -362,7 +377,7 @@ async fn every_profile_completes_verified_tls13_and_p384_retry() {
                 s.flush().await.unwrap();
             };
             let dial = async {
-                let (mut io, result) = connect(Box::pin(client), &tls, "example.com", &r, p)
+                let (mut io, result) = connect(Box::pin(client), &tls, "example.com", &r, &shape)
                     .await
                     .unwrap();
                 r.validate_handshake_result(&result).unwrap();
@@ -459,3 +474,79 @@ fn catalogue_and_default_backend_inventory() {
 }
 
 mod reality;
+
+#[test]
+fn generated_shapes_cover_optional_slots_and_each_nonempty_suite_subset() {
+    let mut tls = options("randomized");
+    let r = resolved(&tls);
+    assert!(r.fork_profile().is_none());
+    let template = r.fork_shape().unwrap();
+    assert_eq!(template.ciphers, tls13::randomized_shape().ciphers);
+    assert!(r
+        .client_hello_features()
+        .iter()
+        .any(|f| f == "engine=rustls-netlab-hooks-generated"));
+    assert!(resolve(&tls, "example.com", &ResolveContext::tcp(true))
+        .unwrap()
+        .fork_shape()
+        .is_none());
+    compare(&old(&tls, &template), &new(&tls, &template), &template);
+    for mask in 1..=7 {
+        for present in [true, false] {
+            let mut shape = template.clone();
+            shape
+                .ciphers
+                .retain(|c| !matches!(*c, 0x1301..=0x1303) || mask & (1 << (*c - 0x1301)) != 0);
+            for i in 0..3 {
+                let id = 0x1301 + i;
+                if mask & (1 << i) != 0 && !shape.ciphers.contains(&id) {
+                    shape.ciphers.insert(0, id);
+                }
+            }
+            for code in [5, 18, 23, 65281, 17513] {
+                shape
+                    .extensions
+                    .retain(|e| !matches!(e, ExtSpec::Type(id) if *id == code));
+                if present {
+                    shape.extensions.push(ExtSpec::Type(code));
+                }
+            }
+            shape.default_alpn = if present { vec!["h2".into()] } else { vec![] };
+            shape.alps = present.then(|| (17513, vec!["h2".into()]));
+            tls.alpn = vec!["h2".into()];
+            let (provider, _) = plan(&tls, r.sni.clone(), &shape).unwrap();
+            assert_eq!(
+                provider.cipher_suites.len(),
+                (mask as u32).count_ones() as usize
+            );
+            compare(&old(&tls, &shape), &new(&tls, &shape), &shape);
+        }
+    }
+    let mut invalid = template;
+    invalid.ciphers = vec![0xc02b];
+    assert!(plan(&tls, r.sni, &invalid).is_err());
+}
+
+#[tokio::test]
+async fn unsupported_catalogue_ids_never_write_a_client_hello() {
+    let mut rejected = 0;
+    for profile in PARROTS {
+        let Some(reason) = profile.unsupported_reason() else {
+            continue;
+        };
+        assert!(selected(profile.name).is_none());
+        for vision in [false, true] {
+            let tls = options(profile.name);
+            let err = resolve(&tls, "example.com", &ResolveContext::tcp(vision)).unwrap_err();
+            assert!(err.to_string().contains(reason), "{}: {err}", profile.name);
+        }
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let result =
+            crate::tls::tls_wrap(Box::pin(client), &options(profile.name), "example.com").await;
+        assert!(result.is_err());
+        let mut first = [0; 1];
+        assert_eq!(peer.read(&mut first).await.unwrap(), 0);
+        rejected += 1;
+    }
+    assert_eq!(rejected, 11);
+}

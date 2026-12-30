@@ -917,23 +917,39 @@ async fn capture_hello_opt(fingerprint: &str) -> Option<(Vec<u16>, Vec<u16>)> {
             }
         }
     });
-    let mixed = run_config(format!(
-        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},"uuid":"{UUID}",
+    let json = format!(
+        r#"{{"outbounds":[{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},"uuid":"{UUID}",
             "tls":{{"enabled":true,"server_name":"example.com","insecure":true,
-                    "utls":{{"enabled":true,"fingerprint":"{fingerprint}"}}}}}}"#
-    ))
-    .await;
-    let mut s = TcpStream::connect(("127.0.0.1", mixed)).await.unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut r = [0u8; 2];
-    let _ = s.read_exact(&mut r).await;
-    s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+                    "utls":{{"enabled":true,"fingerprint":"{fingerprint}"}}}}}}]}}"#
+    );
+    let err = option::parse(&json).unwrap_err().to_string();
+    assert!(
+        err.contains(fingerprint) && err.contains("TLS 1.2-only"),
+        "{err}"
+    );
+
+    // The config no longer starts a listener. Also exercise callers that
+    // construct TlsOptions directly, using a real loopback TCP connection.
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let tls = common::TlsOptions {
+        enabled: true,
+        server_name: Some("example.com".into()),
+        insecure: true,
+        utls: Some(common::UtlsOptions {
+            enabled: true,
+            fingerprint: fingerprint.into(),
+        }),
+        ..Default::default()
+    };
+    let error = match tls::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await {
+        Ok(_) => panic!("unsupported profile connected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(error.contains("TLS 1.2-only"), "{error}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx)
         .await
-        .unwrap();
-    match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
-        Ok(Ok(hello)) => Some(hello),
-        _ => None,
-    }
+        .expect("rejected connection must close")
+        .ok()
 }
 
 #[tokio::test]

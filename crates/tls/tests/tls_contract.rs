@@ -142,13 +142,10 @@ fn version_matrix_six_cases() {
 fn seven_entries_one_contract() {
     // 1. Plain TCP -> rustls.
     assert_eq!(tcp(&tls("", "")).unwrap().backend, TlsBackend::Rustls);
-    // 2. Chrome uTLS -> BoringSSL when the feature is on and
-    //    eligible, else the hand-written path; never rustls.
+    // 2. Chrome uses the fixed TLS 1.3 wire profile.
     let chrome = tcp(&utls("chrome")).unwrap();
-    assert!(matches!(
-        chrome.backend,
-        TlsBackend::BoringUtls | TlsBackend::CustomTls13
-    ));
+    assert_eq!(chrome.backend, TlsBackend::CustomTls13);
+    assert_eq!(chrome.fork_profile().unwrap().name, "chrome_133");
     assert!(chrome.offered_versions.contains(&TlsVersion::V13));
     // 3. Other fingerprint -> custom TLS 1.3, offers only 1.3.
     let firefox = tcp(&utls("firefox")).unwrap();

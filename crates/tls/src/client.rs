@@ -111,8 +111,7 @@ pub fn unsupported_tls_version_error(min_version: &str, max_version: &str) -> Co
 /// the config features this backend cannot combine with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsBackendCapability {
-    /// Stable backend name: "rustls", "handwritten-tls13",
-    /// or "boring-utls".
+    /// Stable backend name.
     pub name: &'static str,
     /// Lowest negotiable version, "1.2".."1.3".
     pub min_version: &'static str,
@@ -128,10 +127,10 @@ pub struct TlsBackendCapability {
     pub excludes: &'static [&'static str],
 }
 
-/// Capabilities of all three TLS backends in dispatch order.
+/// Capabilities of the two TLS policies in dispatch order.
 /// No backend negotiates below TLS 1.2 (see
 /// `below_tls12_requested`).
-pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
+pub fn tls_backend_capabilities() -> [TlsBackendCapability; 2] {
     [
         TlsBackendCapability {
             name: "rustls",
@@ -152,16 +151,6 @@ pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
             feature: None,
             available: true,
             excludes: &["ech outside verified TCP chrome with static config"],
-        },
-        TlsBackendCapability {
-            name: "boring-utls",
-            min_version: "1.2",
-            max_version: "1.3",
-            client: true,
-            server: false,
-            feature: Some("boring-utls"),
-            available: cfg!(feature = "boring-utls"),
-            excludes: &["ech", "reality", "vision splice", "TLS 1.0/1.1"],
         },
     ]
 }
@@ -373,19 +362,9 @@ async fn tls_wrap_alpn_inner(
         // here is final: no retry on another backend and no
         // version downgrade.
         let (stream, negotiated) = match resolved.backend {
-            #[cfg(feature = "boring-utls")]
-            crate::tls_dispatch::TlsBackend::BoringUtls => {
-                crate::boring_utls::dial_boring(stream, tls, server).await?
-            }
-            #[cfg(not(feature = "boring-utls"))]
-            crate::tls_dispatch::TlsBackend::BoringUtls => {
-                return Err(msg(
-                    "tls: boringssl-utls backend selected but feature boring-utls is not compiled in",
-                ));
-            }
             crate::tls_dispatch::TlsBackend::CustomTls13 => {
-                if let Some(profile) = resolved.fork_profile() {
-                    crate::utls_fork::connect(stream, tls, server, &resolved, profile).await?
+                if let Some(shape) = resolved.fork_shape() {
+                    crate::utls_fork::connect(stream, tls, server, &resolved, &shape).await?
                 } else {
                     let roots = match &static_ech {
                         Some(dial) => dial.roots.clone(),
