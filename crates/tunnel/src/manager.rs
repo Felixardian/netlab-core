@@ -208,7 +208,17 @@ impl TunnelManager {
         ttl: Option<Duration>,
         now_ms: u64,
     ) {
-        self.connections.lock().unwrap().remove(&info.id);
+        // trafficcontrol.Manager.leave: remove once. A delayed close
+        // must not retire a replacement registered under the same ID.
+        let mut active = self.connections.lock().unwrap();
+        if !active
+            .get(&info.id)
+            .is_some_and(|current| Arc::ptr_eq(current, info))
+        {
+            return;
+        }
+        active.remove(&info.id);
+        drop(active);
         info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
         let mut recent = self.recent_connections.lock().unwrap();
         recent.push_back(info.clone());
