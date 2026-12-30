@@ -538,10 +538,10 @@ impl RouteManager {
                 .is_some_and(|s| c.wifi_ssid.contains(s)));
         }
         if !c.wifi_bssid.is_empty() {
-            check!(meta
-                .wifi_bssid
-                .as_ref()
-                .is_some_and(|s| c.wifi_bssid.iter().any(|w| w.eq_ignore_ascii_case(s))));
+            check!(meta.wifi_bssid.as_ref().is_some_and(|s| {
+                let current = wifi_bssid_key(s);
+                c.wifi_bssid.iter().any(|w| wifi_bssid_key(w) == current)
+            }));
         }
         if !c.gateway_mac_address.is_empty() {
             // route/rule/rule_item_gateway_mac_address.go:
@@ -727,6 +727,35 @@ fn port_range_matches(ranges: &[(u16, u16)], list: &[String], c: &Conditions, po
             .filter_map(|r| parse_port_range(r))
             .any(|(start, end)| port >= start && port <= end)
     }
+}
+
+// adapter/network.go NormalizeWIFIBSSID and route/network.go UpdateWIFIState.
+// Only six-octet addresses are equivalent. Compare malformed values literally
+// after trimming, without allocating or rewriting exported/SRS data.
+fn wifi_bssid_key(input: &str) -> Result<[u8; 6], &str> {
+    let text = input.trim();
+    let bytes = text.as_bytes();
+    let (width, separator) = match bytes.len() {
+        12 => (12, 0),
+        14 => (4, b'.'),
+        17 if matches!(bytes[2], b':' | b'-') => (2, bytes[2]),
+        _ => return Err(text),
+    };
+    let mut address = [0; 6];
+    let mut digits = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i % (width + 1) == width {
+            if byte != separator {
+                return Err(text);
+            }
+            continue;
+        }
+        let nibble = (byte as char).to_digit(16).ok_or(text)? as u8;
+        let octet = &mut address[digits / 2];
+        *octet = (*octet << 4) | nibble;
+        digits += 1;
+    }
+    Ok(address)
 }
 
 fn domain_list_matches(c: &Conditions, host: &str) -> bool {

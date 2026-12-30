@@ -28,3 +28,14 @@
 {"id":"ssid-exact","rule":{"wifi_ssid":"Lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
 {"id":"ssid-case","rule":{"wifi_ssid":"lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
 {"id":"ssid-space","rule":{"wifi_ssid":" Lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"bssid-0","rule":{"wifi_bssid":"02:AA:bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02-AA-BB-01-23-45","want":true}
+{"id":"bssid-1","rule":{"wifi_bssid":" 02aa.bb01.2345 ","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02AABB012345","want":true}
+{"id":"bssid-2","rule":{"wifi_bssid":"02AABB012345","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":" 02:aa:bb:01:23:45 ","want":true}
+{"id":"bssid-3","rule":{"wifi_bssid":"bad","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"BAD","want":false}
+{"id":"bssid-4","rule":{"wifi_bssid":"AA:BB:CC:DD:EE:FF:00:11","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"aa:bb:cc:dd:ee:ff:00:11","want":false}
+{"id":"bssid-5","rule":{"wifi_bssid":" bad ","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"bad","want":true}
+{"id":"bssid-6","rule":{"wifi_bssid":"02:aa-bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aabb012345","want":false}
+{"id":"bssid-7","rule":{"wifi_bssid":"02:+a:bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"020abb012345","want":false}
+{"id":"bssid-8","rule":{"wifi_bssid":"02aa.bb01.2345","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aabb012346","want":false}
+{"id":"bssid-9","rule":{"wifi_bssid":"　02aabb012345\t","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aa.bb01.2345","want":true}
+{"id":"bssid-10","rule":{"wifi_bssid":"a中.bbbb.cccc","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"aabb.ccdd.eeff","want":false}
