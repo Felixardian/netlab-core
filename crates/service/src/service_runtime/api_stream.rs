@@ -293,7 +293,26 @@ pub(crate) async fn api_stream_produce(
                 }
             }
         }
-        "SubscribeTailscaleStatus" | "SubscribeTaildropInbox" => {
+        "SubscribeTaildropInbox" => {
+            let tag = api_request_endpoint_tag(&request);
+            let mut out = Vec::new();
+            match api_resolve_tailscale_provider(&engine, &tag) {
+                Ok(()) => {
+                    // A nil inbox still identifies its Tailscale endpoint.
+                    if let Some(endpoint) = engine.options.endpoints.iter().find(|ep| {
+                        ep.type_name() == "tailscale" && (tag.is_empty() || ep.tag == tag)
+                    }) {
+                        pw::string(&mut out, 1, &endpoint.tag);
+                    }
+                }
+                Err((GRPC_NOT_FOUND, _)) => {}
+                Err(error) => return error,
+            }
+            send!(out);
+            tx.closed().await;
+            (GRPC_OK, String::new())
+        }
+        "SubscribeTailscaleStatus" => {
             let configured = engine
                 .options
                 .endpoints
@@ -331,6 +350,7 @@ pub(crate) async fn api_stream_produce(
             let tag = api_request_endpoint_tag(&request);
             match api_resolve_tailscale_provider(&engine, &tag) {
                 Err((code, message)) => (code, message),
+                Ok(()) if method=="DownloadTaildropFile" => (GRPC_NOT_FOUND,"file does not exist".into()),
                 Ok(()) => (
                     GRPC_UNIMPLEMENTED,
                     format!(
