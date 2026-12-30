@@ -398,6 +398,9 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
                 // never an empty rule-set.
                 Some(_) => return Err(invalid("logical headless rule: rules must be an array")),
             }
+            if rules.is_empty() {
+                return Err(invalid("logical headless rule: missing conditions"));
+            }
             Ok(HeadlessRule::Logical {
                 mode,
                 rules,
@@ -408,10 +411,11 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
             let mut allowed: Vec<&str> = HEADLESS_CONDITION_KEYS.to_vec();
             allowed.push("type");
             check_keys(obj, &allowed, "headless rule")?;
-            Ok(HeadlessRule::Default(Box::new(parse_conditions(
-                obj,
-                "headless rule",
-            )?)))
+            let conditions = parse_conditions(obj, "headless rule")?;
+            if conditions.is_empty() {
+                return Err(invalid("headless rule: missing conditions"));
+            }
+            Ok(HeadlessRule::Default(Box::new(conditions)))
         }
         other => Err(invalid(format!("unknown rule type: {other}"))),
     }
@@ -469,6 +473,11 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                     }
                 }
                 Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
+            }
+            // route/rule/rule_set_local.go NewLocalRuleSet. An empty
+            // source document is distinct from an empty inline definition.
+            if rules.is_empty() {
+                return Err(invalid("empty inline rule-set"));
             }
             // Boundedness batch 3: compact once at parse
             // time and share one Arc between the options

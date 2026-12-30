@@ -198,3 +198,24 @@ fn nested_leaves_require_conditions_even_under_inversion() {
         json!({"route":{"rules":[{"action":"sniff"},{"type":"logical","mode":"and","rules":[{"port":0}],"action":"reject"}]}}),
     );
 }
+
+#[test]
+fn inline_sets_require_nonempty_match_rules() {
+    for children in [
+        json!([]),
+        json!([{}]),
+        json!([{"invert":true}]),
+        json!([{"type":"logical","mode":"and","rules":[]}]),
+        json!([{"type":"logical","mode":"or","rules":[{"port":1},{}]}]),
+    ] {
+        let message = error(json!({"route":{"rule_set":[{"tag":"s","rules":children}]}}));
+        assert!(
+            message.contains("empty inline rule-set") || message.contains("missing conditions"),
+            "{children}: {message}"
+        );
+    }
+    assert!(option::parse_plain_rule_set(br#"{"version":5,"rules":[{"invert":true}]}"#).is_err());
+    assert!(option::parse_plain_rule_set(br#"{"version":5,"rules":[]}"#)
+        .unwrap()
+        .is_empty());
+}
