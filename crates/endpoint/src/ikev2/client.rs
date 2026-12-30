@@ -576,7 +576,7 @@ pub async fn start_client(
             &keys.sk_ei,
             &inner,
             &mut auth_iv_counter,
-            fragmentation_supported.then(|| fragment_max_message_len(peer.ip())),
+            fragmentation_supported.then(|| udp_fragment_budget(peer.ip())),
         );
         let (message, resp_inner) = exchange_sk(
             &socket,
@@ -729,7 +729,7 @@ pub async fn start_client(
             &keys.sk_ei,
             &inner,
             &mut iv_counter,
-            fragmentation_supported.then(|| fragment_max_message_len(peer.ip())),
+            fragmentation_supported.then(|| udp_fragment_budget(peer.ip())),
         );
         let (message, resp_inner) = exchange_sk(
             &socket,
@@ -1308,6 +1308,14 @@ pub(super) fn probe_local_ip(peer: SocketAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
+pub(super) fn is_packet_too_big(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    const TOO_BIG: i32 = 10040; // WSAEMSGSIZE
+    #[cfg(not(windows))]
+    const TOO_BIG: i32 = libc::EMSGSIZE;
+    error.raw_os_error() == Some(TOO_BIG)
+}
+
 pub(super) async fn client_pump(
     socket: Arc<IkeTransport>,
     mut session: IkeSession,
@@ -1317,6 +1325,7 @@ pub(super) async fn client_pump(
     mut close_rx: oneshot::Receiver<oneshot::Sender<()>>,
 ) {
     let mut buf = vec![0u8; 65536];
+    let mut limiter = crate::masque::PacketTooBigLimiter::new();
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut probe = tokio::time::interval(Duration::from_secs(5));
@@ -1363,9 +1372,24 @@ pub(super) async fn client_pump(
             packet = packet_out.recv() => {
                 match packet {
                     Some(packet) => {
+                        if let Some(limit)=session.esp_udp_limit().filter(|limit|packet.len()>*limit) {
+                            if let Some(reply)=limiter.reply(&packet,limit) { let _=inner_tx.try_send(reply); }
+                            continue;
+                        }
                         let (dest, encrypted) = session.esp_encrypt(&packet);
                         if !encrypted.is_empty() {
-                            let _ = socket.send(dest, &encrypted).await;
+                            if let IkeTransport::Socket(udp)=socket.as_ref() {
+                                if let Err(error)=udp.send_to(&encrypted,dest).await {
+                                    if is_packet_too_big(&error) {
+                                        session.note_packet_too_big(encrypted.len());
+                                        if let Some(limit)=session.esp_udp_limit() {
+                                            if let Some(reply)=limiter.reply(&packet,limit) { let _=inner_tx.try_send(reply); }
+                                        }
+                                    }
+                                }
+                            } else if socket.send(dest, &encrypted).await.is_err() && socket.is_tcp() {
+                                break 'pump;
+                            }
                         }
                     }
                     None => {

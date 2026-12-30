@@ -569,3 +569,63 @@ async fn tailscale_exit_node_reference_selection() {
         "mismatched exit_node must fail explicitly"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs the local tsnet mock"]
+async fn batch116_taildrop_transfer_and_absent_inbox() {
+    mock_gate();
+    let dir = std::env::temp_dir().join(format!("batch116-drop-{}", std::process::id()));
+    let config = format!(
+        r#"{{
+        "log":{{"disabled":true}},
+        "services":[{{"type":"api","tag":"api","listen":"127.0.0.1","listen_port":0}}],
+        "endpoints":[{{"type":"tailscale","tag":"ts","hostname":"mock","state_directory":{dir:?}}}],
+        "outbounds":[{{"type":"direct","tag":"d"}}]
+    }}"#
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    engine.start_endpoints().await.unwrap();
+    let addr = engine.service_addr("api").unwrap();
+    let request = proto_string(1, "ts");
+    for (method, status) in [
+        ("MarkTaildropInboxRead", "0"),
+        ("CancelTaildropReceiving", "0"),
+        ("DownloadTaildropFile", "5"),
+        ("DeleteTaildropFile", "5"),
+    ] {
+        let (_, actual) = grpc_bidi(addr, method, vec![request.clone()]).await;
+        assert_eq!(actual, status, "{method}");
+    }
+    let mut start = request;
+    start.extend(proto_string(2, "mock-peer"));
+    for (name, size) in [("empty", 0), ("second", 3)] {
+        let mut file = proto_string(1, name);
+        file.extend([0x10, size]);
+        start.extend(proto_message(3, &file));
+    }
+    let done = proto_message(3, &[]);
+    let chunk = |data: &[u8]| proto_message(2, &proto_message(1, data));
+    let (responses, status) = grpc_bidi(
+        addr,
+        "SendTaildropFiles",
+        vec![
+            proto_message(1, &start),
+            done.clone(),
+            chunk(&[]),
+            chunk(b"ab"),
+            chunk(b"c"),
+            done,
+        ],
+    )
+    .await;
+    assert_eq!(status, "0");
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|m| m.windows(2).any(|w| w == [0x18, 1]))
+            .count(),
+        2
+    );
+    engine.close_endpoints().await;
+}

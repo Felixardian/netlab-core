@@ -74,6 +74,18 @@ mod capsule;
 #[allow(unused_imports)]
 pub use capsule::*;
 mod route;
+
+/// Reuse the IP error checks and ICMP rate limit for learned ESP MTUs.
+pub(crate) struct PacketTooBigLimiter(route::IcmpRateLimiter);
+impl PacketTooBigLimiter {
+    pub(crate) fn new() -> Self {
+        Self(route::IcmpRateLimiter::new())
+    }
+    pub(crate) fn reply(&mut self, packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
+        self.0
+            .synthesize(packet, None, route::IcmpErrorKind::PacketTooBig(mtu))
+    }
+}
 #[allow(unused_imports)]
 pub use route::*;
 mod pool;

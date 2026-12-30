@@ -39,6 +39,23 @@ impl Engine {
         problems.extend(self.inbound_construction_problems());
         problems.extend(self.outbound_ech_problems());
         for (index, outbound) in self.options.outbounds.iter().enumerate() {
+            // protocol/shadowsocks/outbound.go creates SIP003 transports
+            // at construction, before any selector can dial a member.
+            if let common::OutboundKind::Shadowsocks {
+                plugin,
+                plugin_opts,
+                ..
+            } = &outbound.kind
+            {
+                if !plugin.is_empty() {
+                    if let Err(error) = transport::sip003::validate_plugin(plugin, plugin_opts) {
+                        problems.push(format!(
+                            "initialize outbound[{index}] shadowsocks[{}]: {error}",
+                            outbound.tag
+                        ));
+                    }
+                }
+            }
             if let Some(params) = proto::outbound::tor::TorParams::from_kind(&outbound.kind) {
                 if let Err(error) =
                     proto::outbound::tor::validate_with_dialer(&params, &outbound.dialer)

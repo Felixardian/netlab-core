@@ -159,6 +159,11 @@ pub(crate) async fn api_dispatch(
             };
             match resolved {
                 Err((code, message)) => (code, message, Vec::new()),
+                // protocol/tailscale/taildrop.go: tsnet ABI v1 has no
+                // receive hook. With a nil inbox, marking and cancelling
+                // are idempotent and a named file cannot exist.
+                Ok(()) if matches!(method,"MarkTaildropInboxRead"|"CancelTaildropReceiving") => (GRPC_OK,String::new(),Vec::new()),
+                Ok(()) if method=="DeleteTaildropFile" => (GRPC_NOT_FOUND,"file does not exist".into(),Vec::new()),
                 Ok(()) => (
                     GRPC_UNIMPLEMENTED,
                     format!(

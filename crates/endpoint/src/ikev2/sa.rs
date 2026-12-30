@@ -406,6 +406,16 @@ pub(super) fn fragment_max_message_len(peer: IpAddr) -> usize {
     }
 }
 
+/// sing-ikev2/path.go udpPathTraits uses 1280 for both families.
+/// Retain the RFC fallback for an as-yet unknown destination.
+pub(super) fn udp_fragment_budget(peer: IpAddr) -> usize {
+    if peer.is_ipv4() && !peer.is_unspecified() {
+        1280 - 20 - 8 - 4
+    } else {
+        fragment_max_message_len(peer)
+    }
+}
+
 /// Inner-content bytes that fit in one SKF fragment message
 /// of at most `max_len` bytes.
 pub(super) fn fragment_chunk_capacity(encr: Encr, max_len: usize) -> usize {
@@ -1079,6 +1089,9 @@ pub(super) struct IkeSession {
     /// time while the observed local address still differs.
     pub(super) mobike_retry: Option<(Instant, Option<SocketAddr>, Option<SocketAddr>)>,
     pub(super) observed_local: Option<SocketAddr>,
+    // Learned only from the local datagram socket. Bound to both ends
+    // of a path so a MOBIKE move cannot inherit a stale ceiling.
+    path_mtu: Option<(SocketAddr, SocketAddr, usize)>,
     pub(super) last_nat_dst_hash: Option<Vec<u8>>,
     pub(super) last_create_child: Option<(u64, u64, u32, Vec<Vec<u8>>)>,
     #[allow(clippy::type_complexity)]
@@ -1144,6 +1157,7 @@ impl IkeSession {
             pending_peer: None,
             mobike_retry: None,
             observed_local: None,
+            path_mtu: None,
             last_nat_dst_hash: None,
             last_create_child: None,
             last_informational: None,
@@ -1224,9 +1238,7 @@ impl IkeSession {
             }
         };
         let flags = if is_initiator { 0x08 } else { 0 };
-        let max_len = self
-            .fragmentation
-            .then(|| fragment_max_message_len(dest.ip()));
+        let max_len = self.fragmentation.then(|| udp_fragment_budget(dest.ip()));
         let send_key = self.send_key(keys, is_initiator).clone();
         let messages = build_sk_messages(
             spi_i,
@@ -1251,9 +1263,7 @@ impl IkeSession {
         dest: SocketAddr,
     ) -> Vec<Vec<u8>> {
         let flags = 0x20 | if is_initiator { 0x08 } else { 0 };
-        let max_len = self
-            .fragmentation
-            .then(|| fragment_max_message_len(dest.ip()));
+        let max_len = self.fragmentation.then(|| udp_fragment_budget(dest.ip()));
         let send_key = self.send_key(keys, is_initiator).clone();
         let messages = build_sk_messages(
             request.spi_i,
@@ -1891,7 +1901,15 @@ impl IkeSession {
         if addr == self.local_addr || !self.mobike || self.closed {
             return out;
         }
-        if self.observed_local == Some(addr) && self.mobike_retry.is_some() {
+        // A poll may observe the same address while the COOKIE2
+        // exchange is in flight. Its retransmit timer owns that retry.
+        if self.observed_local == Some(addr)
+            && (self.mobike_retry.is_some()
+                || matches!(
+                    self.pending.as_ref().map(|p|&p.kind),
+                    Some(PendingKind::UpdateAddresses{new_local:Some(local),..}) if *local==addr
+                ))
+        {
             return out;
         }
         self.observed_local = Some(addr);
@@ -1908,6 +1926,43 @@ impl IkeSession {
             self.enqueue(Queued::AdditionalAddresses, now, &mut out);
         }
         out
+    }
+
+    fn udp_overhead(&self) -> usize {
+        if self.peer.is_ipv6() {
+            48
+        } else {
+            28
+        }
+    }
+
+    pub(super) fn esp_udp_limit(&self) -> Option<usize> {
+        let (local, remote, outer) = self.path_mtu?;
+        if remote != self.peer
+            || local != self.local_addr
+            || self.esp.protocol != 3
+            || self.esp.transport.is_some()
+        {
+            return None;
+        }
+        let (iv, align) = match self.esp.encr {
+            Encr::AesGcm256 => (8, 4),
+            _ => (16, 16),
+        };
+        Some(((outer - self.udp_overhead() - 8 - iv - 16) & !(align - 1)) - 2)
+    }
+
+    pub(super) fn note_packet_too_big(&mut self, wire_len: usize) {
+        let outer = wire_len + self.udp_overhead();
+        let plateau = [1492, 1472, 1450, 1400, 1360, 1280]
+            .into_iter()
+            .find(|p| *p < outer)
+            .unwrap_or(1280);
+        let previous = self
+            .path_mtu
+            .filter(|(local, remote, _)| *local == self.local_addr && *remote == self.peer)
+            .map_or(usize::MAX, |(_, _, size)| size);
+        self.path_mtu = Some((self.local_addr, self.peer, plateau.min(previous)));
     }
 
     pub(super) fn esp_encrypt(&self, packet: &[u8]) -> (SocketAddr, Vec<u8>) {

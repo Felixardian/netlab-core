@@ -294,6 +294,7 @@ pub struct StackHandle {
     /// IKEv2 client Delete exchange. Taken on first close so
     /// a repeated close is a no-op.
     close_hook: Mutex<Option<CloseHook>>,
+    pub(crate) peer_terminated: Arc<AtomicBool>,
     /// Packets dropped at bounded packet channels
     /// (packet_out full/closed, system-device writer,
     /// UDP registration delivery) and NAT/registration
@@ -428,6 +429,17 @@ impl StackHandle {
 }
 
 impl adapter::Endpoint for StackHandle {
+    fn wait_disconnected(&self) -> adapter::BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            // run_stack drops the command receiver on pump EOF.
+            self.cmd_tx.closed().await;
+            if self.peer_terminated.load(Ordering::Acquire) {
+                return Err(msg("VPN session terminated by peer"));
+            }
+            Ok(())
+        })
+    }
+
     fn dial_tcp<'a>(
         &'a self,
         dst: SocketAddr,
@@ -575,6 +587,7 @@ pub fn start_stack(
         dns_config: Mutex::new(None),
         preferred: Mutex::new(None),
         close_hook: Mutex::new(None),
+        peer_terminated: Arc::new(AtomicBool::new(false)),
         packet_drops: packet_drops.clone(),
     });
     // Dedicated stack thread: carry the starting engine's

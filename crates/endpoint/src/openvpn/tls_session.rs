@@ -1007,7 +1007,7 @@ pub(super) async fn tls_handshake(
                         continue;
                     }
                     let (bytes, packets) = channel.counters();
-                    if renegotiate.due(last_install.elapsed(), bytes, packets) {
+                    if channel.nearing_wrap() || renegotiate.due(last_install.elapsed(), bytes, packets) {
                         let next = match channel.current_key_id() {
                             0..=6 => channel.current_key_id() + 1,
                             _ => 1,

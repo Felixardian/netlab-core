@@ -155,14 +155,12 @@ impl Drop for WaitEdgeGuard {
 /// placeholder is registered immediately, dials wait for
 /// readiness (waitReady), and a pending interactive
 /// challenge surfaces as auth-pending through the broker.
-/// Terminal failure is recorded in the endpoint status and
-/// returned to waiting dials; there is no reconnect loop
-/// (pre-existing for every endpoint type here), so a
-/// cancelled/failed attempt stays error until restart or
-/// provider replacement.
+/// A failed initial setup is surfaced to waiting dials. After
+/// establishment the supervisor can replace a lost VPN stack.
 pub(crate) struct AsyncVpnEndpoint {
     tag: String,
-    broker: Arc<adapter::AuthChallengeBroker>,
+    broker: Option<Arc<adapter::AuthChallengeBroker>>,
+    stop: tokio::sync::watch::Sender<bool>,
     inner: tokio::sync::watch::Receiver<Option<Result<Arc<dyn adapter::Endpoint>, String>>>,
     keep_idle: Mutex<bool>,
 }
@@ -187,6 +185,181 @@ impl AsyncVpnEndpoint {
                 return Err(msg(format!("endpoint {}: connect task ended", self.tag)));
             }
         }
+    }
+}
+
+type VpnSender = tokio::sync::watch::Sender<Option<EndpointStartResult>>;
+
+impl AsyncVpnEndpoint {
+    fn publish(
+        &self,
+        host: &dyn crate::host::TunnelHost,
+        tx: &VpnSender,
+        node: Arc<dyn adapter::Endpoint>,
+        addresses: Vec<String>,
+        mtu: u32,
+    ) {
+        let mut dns = Vec::new();
+        if let Some(config) = node.dns_config() {
+            for addr in config.general_addresses() {
+                let ip = addr.ip().to_string();
+                if !dns.contains(&ip) {
+                    dns.push(ip);
+                }
+            }
+        }
+        host.record_endpoint_status(
+            &self.tag,
+            adapter::EndpointStatus {
+                state: "connected".into(),
+                connected_since: common::unix_now(),
+                addresses,
+                dns,
+                mtu,
+                ..Default::default()
+            },
+        );
+        let keep = self.keep_idle.lock().unwrap();
+        node.set_keep_idle_connections(*keep);
+        tx.send_replace(Some(Ok(node)));
+    }
+}
+
+fn vpn_error(host: &dyn crate::host::TunnelHost, tag: &str, error: &str) {
+    host.record_endpoint_status(
+        tag,
+        adapter::EndpointStatus {
+            state: "error".into(),
+            error: error.into(),
+            last_error: error.into(),
+            ..Default::default()
+        },
+    );
+}
+
+async fn supervise_vpn(
+    owner: std::sync::Weak<AsyncVpnEndpoint>,
+    host: std::sync::Weak<dyn crate::host::TunnelHost>,
+    endpoint: common::Endpoint,
+    mut current: Option<Arc<dyn adapter::Endpoint>>,
+    tx: VpnSender,
+) {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let budget = match &endpoint.kind {
+        common::EndpointKind::OpenConnect(o) => Some(
+            o.reconnect_timeout
+                .as_deref()
+                .and_then(common::parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(Duration::from_secs(300)),
+        ),
+        _ => None,
+    };
+    let mut since = None;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        if let Some(node) = current.take() {
+            let ended = node.wait_disconnected().await;
+            tx.send_replace(None);
+            let (Some(host), Some(owner)) = (host.upgrade(), owner.upgrade()) else {
+                return;
+            };
+            if !owner.current(host.as_ref()) {
+                return;
+            }
+            if let Err(error) = ended {
+                vpn_error(host.as_ref(), &owner.tag, &error.to_string());
+                tx.send_replace(Some(Err(error.to_string())));
+                return;
+            }
+            host.record_endpoint_status(
+                &owner.tag,
+                adapter::EndpointStatus {
+                    state: "connecting".into(),
+                    ..Default::default()
+                },
+            );
+            since = Some(Instant::now());
+            delay = Duration::from_secs(1);
+            // AnyConnect rekey should resume immediately. Other VPNs
+            // wait before replacing a lost session.
+            if budget.is_none() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        let (Some(host), Some(owner)) = (host.upgrade(), owner.upgrade()) else {
+            return;
+        };
+        if !owner.current(host.as_ref()) {
+            return;
+        }
+        let tag = &owner.tag;
+        let connect = async {
+            if let Some(broker) = &owner.broker {
+                host.start_async_vpn(tag.clone(), endpoint.kind.clone(), broker.clone())
+                    .await
+            } else {
+                host.build_endpoint(tag, &endpoint).await
+            }
+        };
+        let remaining = || {
+            budget
+                .zip(since)
+                .map(|(total, start)| total.saturating_sub(start.elapsed()))
+        };
+        let result = if let Some(left) = remaining() {
+            if left.is_zero() {
+                Err(msg("reconnect timeout exceeded"))
+            } else {
+                tokio::time::timeout(left, connect)
+                    .await
+                    .unwrap_or_else(|_| Err(msg("reconnect timeout exceeded")))
+            }
+        } else {
+            connect.await
+        };
+        if !owner.current(host.as_ref()) {
+            return;
+        }
+        match result {
+            Ok((node, addresses, mtu)) => {
+                owner.publish(host.as_ref(), &tx, node.clone(), addresses, mtu);
+                current = Some(node);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let lower = message.to_ascii_lowercase();
+                let terminal = [
+                    "auth",
+                    "certificate",
+                    "rejected",
+                    "invalid",
+                    "unsupported",
+                    "not supported",
+                    "cancel",
+                ]
+                .iter()
+                .any(|word| lower.contains(word));
+                if since.is_none() || terminal || remaining().is_some_and(|left| left.is_zero()) {
+                    vpn_error(host.as_ref(), tag, &message);
+                    tx.send_replace(Some(Err(message)));
+                    return;
+                }
+                tokio::time::sleep(remaining().map_or(delay, |left| left.min(delay))).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+impl AsyncVpnEndpoint {
+    fn current(&self, host: &dyn crate::host::TunnelHost) -> bool {
+        !*self.stop.borrow()
+            && self
+                .broker
+                .as_ref()
+                .is_none_or(|b| host.vpn_auth_broker_current(&self.tag, b))
     }
 }
 
@@ -218,7 +391,7 @@ impl adapter::Endpoint for AsyncVpnEndpoint {
         }
     }
     fn auth_broker(&self) -> Option<Arc<adapter::AuthChallengeBroker>> {
-        Some(self.broker.clone())
+        self.broker.clone()
     }
     fn is_ready(&self) -> bool {
         self.ready_node().is_some()
@@ -228,6 +401,7 @@ impl adapter::Endpoint for AsyncVpnEndpoint {
     }
     fn close<'a>(&'a self) -> adapter::BoxFuture<'a, ()> {
         Box::pin(async move {
+            self.stop.send_replace(true);
             if let Some(node) = self.ready_node() {
                 node.close().await;
             }
@@ -698,95 +872,61 @@ impl TunnelManager {
                 ..Default::default()
             },
         );
-        // VPN client endpoints with an interactive-auth
-        // surface connect asynchronously: validation errors
-        // still fail here synchronously, everything else
-        // (including auth-pending) progresses in the
-        // background and dials wait for readiness.
         if matches!(
             endpoint.kind,
-            common::EndpointKind::OpenConnect(_) | common::EndpointKind::OpenVpnClient(_)
+            common::EndpointKind::OpenConnect(_)
+                | common::EndpointKind::OpenVpnClient(_)
+                | common::EndpointKind::IkeV2Client(_)
         ) {
-            host.validate_async_vpn(tag, endpoint)?;
-            let broker = adapter::AuthChallengeBroker::new();
-            host.register_vpn_auth_broker(tag, broker.clone());
-            let (inner_tx, inner_rx) = tokio::sync::watch::channel(None);
-            let placeholder = Arc::new(AsyncVpnEndpoint {
-                tag: tag.to_string(),
-                broker: broker.clone(),
-                inner: inner_rx,
-                keep_idle: Mutex::new(true),
-            });
-            {
-                let mut clients = host.lock_endpoint_registry().await;
-                clients.insert(
-                    tag.to_string(),
-                    placeholder.clone() as Arc<dyn adapter::Endpoint>,
-                );
-            }
-            // Reference-manager keep-idle policy, applied to
-            // the inner node when it becomes ready.
-            adapter::Endpoint::set_keep_idle_connections(
-                &*placeholder,
-                host.endpoint_keep_idle(tag),
-            );
-            let host = host.clone();
-            let tag_owned = tag.to_string();
-            let kind = endpoint.kind.clone();
-            let task_placeholder = placeholder.clone();
-            runtime::spawn_scoped(async move {
-                let started = host
-                    .start_async_vpn(tag_owned.clone(), kind, broker.clone())
-                    .await;
-                // Generation guard: a provider replacement
-                // may have registered a newer broker for this
-                // tag; stale generations must not overwrite
-                // the status record.
-                let current = host.vpn_auth_broker_current(&tag_owned, &broker);
-                match started {
-                    Ok((node, addresses, mtu)) => {
-                        node.set_keep_idle_connections(*task_placeholder.keep_idle.lock().unwrap());
-                        if current {
-                            let mut dns: Vec<String> = Vec::new();
-                            if let Some(config) = node.dns_config() {
-                                for address in config.general_addresses() {
-                                    let ip = address.ip().to_string();
-                                    if !dns.contains(&ip) {
-                                        dns.push(ip);
-                                    }
-                                }
-                            }
-                            host.record_endpoint_status(
-                                &tag_owned,
-                                adapter::EndpointStatus {
-                                    state: "connected".into(),
-                                    connected_since: common::unix_now(),
-                                    addresses,
-                                    dns,
-                                    mtu,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        let _ = inner_tx.send(Some(Ok(node)));
-                    }
+            let mut first = None;
+            let broker = if matches!(endpoint.kind, common::EndpointKind::IkeV2Client(_)) {
+                // Preserve the synchronous initial IKE_AUTH and Delete hook.
+                match host.build_endpoint(tag, endpoint).await {
+                    Ok(built) => first = Some(built),
                     Err(error) => {
-                        if current {
-                            host.record_endpoint_status(
-                                &tag_owned,
-                                adapter::EndpointStatus {
-                                    state: "error".into(),
-                                    error: error.to_string(),
-                                    last_error: error.to_string(),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        let _ = inner_tx.send(Some(Err(error.to_string())));
+                        vpn_error(host.as_ref(), tag, &error.to_string());
+                        return Err(error);
                     }
                 }
+                None
+            } else {
+                host.validate_async_vpn(tag, endpoint)?;
+                let broker = adapter::AuthChallengeBroker::new();
+                host.register_vpn_auth_broker(tag, broker.clone());
+                Some(broker)
+            };
+            let (inner_tx, inner) = tokio::sync::watch::channel(None);
+            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let placeholder = Arc::new(AsyncVpnEndpoint {
+                tag: tag.into(),
+                broker,
+                inner,
+                stop,
+                keep_idle: Mutex::new(host.endpoint_keep_idle(tag)),
             });
-            return Ok(placeholder as Arc<dyn adapter::Endpoint>);
+            if let Some((node, addresses, mtu)) = &first {
+                placeholder.publish(
+                    host.as_ref(),
+                    &inner_tx,
+                    node.clone(),
+                    addresses.clone(),
+                    *mtu,
+                );
+            }
+            host.lock_endpoint_registry()
+                .await
+                .insert(tag.into(), placeholder.clone());
+            let owner = Arc::downgrade(&placeholder);
+            let host = Arc::downgrade(&host);
+            let endpoint = endpoint.clone();
+            runtime::spawn_scoped(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed()=>{},
+                    _ = supervise_vpn(owner,host,endpoint,first.map(|v|v.0),inner_tx)=>{},
+                }
+            });
+            return Ok(placeholder);
         }
         let started = host.build_endpoint(tag, endpoint).await;
         let (node, addresses, mtu) = match started {

@@ -60,8 +60,9 @@
 //! GP/Fortinet browser SAML but has no F5 SAML path, so
 //! the F5 flow follows the F5 APM webtop cookie model),
 //! F5 JSON-form auth, legacy
-//! HTML form auth (xml_post_disabled), rekey and reconnect
-//! are unimplemented and error at start.
+//! HTML form auth (xml_post_disabled) is not available.
+//! CSTP ssl/new-tunnel timers trigger a fresh connection via the
+//! endpoint supervisor. Existing streams do not migrate.
 //! `compression_disabled` is accepted: no compression is
 //! ever offered, and a compressed frame errors explicitly.
 //! `tls.peer_fingerprint` format unverified against

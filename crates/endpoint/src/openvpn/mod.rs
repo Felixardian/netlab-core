@@ -248,6 +248,12 @@ mod ep9_tests {
         let _ = delayed_channel.encrypt(b"seen");
         let old = delayed_channel.encrypt(b"delayed");
         assert_eq!(server.decrypt(&old).await.as_deref(), Some(&b"delayed"[..]));
+        // sing-openvpn/rekey_schedule.go consumeTransfer ignores old key IDs.
+        assert_eq!(
+            server.counters(),
+            (5, 1),
+            "delayed data charged to the new key"
+        );
         // Unknown key_id dropped; counters reset on install then
         // count data packets.
         let mut unknown = packet.clone();
@@ -256,6 +262,13 @@ mod ep9_tests {
         let (bytes, packets) = client.counters();
         assert_eq!(packets, 1);
         assert_eq!(bytes, 5);
+        assert!(!client.nearing_wrap());
+        client.keys.lock().unwrap()[&1]
+            .packet_id
+            .store(0xff00_0000, Ordering::SeqCst);
+        assert!(client.nearing_wrap());
+        client.install(channel(2, 3, 0, 1));
+        assert!(!client.nearing_wrap());
     }
 }
 

@@ -300,11 +300,22 @@ pub fn sidecar_config(
         problems.push("system_interface_gso requires system_interface".into());
     }
     if options.ssh_server_enabled {
-        problems.push(
-            "ssh_server is unimplemented (upstream tsnet exposes no sing-box SSH server \
-             semantics: pty/sftp/forwarding toggles)"
-                .to_string(),
-        );
+        // SbTsnetSSH opens an outbound session. It cannot enforce
+        // tailssh host admission or the server-side restrictions.
+        let disabled = [
+            (options.ssh_disable_pty, "disable_pty"),
+            (options.ssh_disable_sftp, "disable_sftp"),
+            (options.ssh_disable_forwarding, "disable_forwarding"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect::<Vec<_>>();
+        let detail = if disabled.is_empty() {
+            String::new()
+        } else {
+            format!(" (cannot enforce {})", disabled.join(", "))
+        };
+        problems.push(format!("tailscale.ssh_server: SSH server unavailable: tsnet has no tailssh server backend{detail}"));
     }
     if !options.taildrop_directory.is_empty() {
         problems.push(

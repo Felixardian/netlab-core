@@ -573,7 +573,10 @@ pub(super) async fn handle_connect_request(
 // QUIC edge connection
 // ----------------------------------------------------------------
 
+#[derive(Clone)]
 pub(super) struct ConnFailure {
+    pub(super) permanent: bool,
+    pub(super) quic_broken: bool,
     pub(super) message: String,
     pub(super) retry_after: Option<Duration>,
     /// True once registration succeeded (resets backoff and
@@ -582,9 +585,25 @@ pub(super) struct ConnFailure {
 }
 
 impl ConnFailure {
+    pub(super) fn registration(error: RegisterError) -> Self {
+        // control.go treats EDUPCONN as edge-local even when
+        // shouldRetry is false. retryAfter is a Go duration (ns).
+        if error.cause == "EDUPCONN" {
+            return Self::new("already connected to this edge server");
+        }
+        let mut failure = Self::new(format!("registration failed: {}", error.cause));
+        failure.permanent = !error.should_retry;
+        if error.should_retry && error.retry_after > 0 {
+            failure.retry_after = Some(Duration::from_nanos(error.retry_after as u64));
+        }
+        failure
+    }
+
     pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            permanent: false,
+            quic_broken: false,
             retry_after: None,
             registered: false,
         }
@@ -661,7 +680,13 @@ pub(super) async fn serve_quic_connection(
     let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
         .await
         .map_err(|_| ConnFailure::new(format!("quic handshake timeout to {edge_addr}")))?
-        .map_err(|e| ConnFailure::new(format!("quic handshake to {edge_addr}: {e:?}")))?;
+        .map_err(|e| {
+            let mut failure = ConnFailure::new(format!("quic handshake to {edge_addr}: {e:?}"));
+            failure.quic_broken = matches!(e, quinn::ConnectionError::TimedOut)
+                || matches!(e, quinn::ConnectionError::TransportError(_))
+                    && e.to_string().contains("operation not permitted");
+            failure
+        })?;
     let (mut control_send, mut control_recv) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.open_bi())
             .await
@@ -681,15 +706,7 @@ pub(super) async fn serve_quic_connection(
         &mut control_send,
     )
     .await
-    .map_err(|error| {
-        let mut failure = ConnFailure::new(format!("registration failed: {}", error.cause));
-        if error.retry_after > 0 {
-            failure.retry_after = Some(Duration::from_secs(error.retry_after as u64));
-        } else if !error.should_retry {
-            failure.retry_after = Some(Duration::from_secs(64));
-        }
-        failure
-    })?;
+    .map_err(ConnFailure::registration)?;
     shared.log(
         LogLevel::Info,
         format!(
@@ -760,7 +777,7 @@ pub(super) async fn serve_quic_connection(
     let result = loop {
         tokio::select! {
             _ = control_dead.notified() => {
-                break Err(ConnFailure {
+                break Err(ConnFailure { permanent:false,quic_broken:false,
                     message: "control stream closed".into(),
                     retry_after: None,
                     registered: true,
@@ -777,7 +794,7 @@ pub(super) async fn serve_quic_connection(
                         ));
                     }
                     Err(error) => {
-                        break Err(ConnFailure {
+                        break Err(ConnFailure { permanent:false,quic_broken:false,
                             message: format!("quic connection closed: {error}"),
                             retry_after: None,
                             registered: true,
@@ -963,18 +980,20 @@ pub(super) async fn serve_http2_connection(
         .map_err(|e| ConnFailure::new(format!("http2 handshake: {e}")))?;
     // Registration outcome shared with the control-stream
     // handler task.
-    let registration: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+    let registration: Arc<Mutex<Option<Result<(), ConnFailure>>>> = Arc::new(Mutex::new(None));
     let (control_dead_tx, mut control_dead_rx) = tokio::sync::watch::channel(false);
     let control_dead = Arc::new(control_dead_tx);
     let register_deadline = tokio::time::Instant::now() + REGISTER_TIMEOUT;
     loop {
         // Surface a failed registration promptly.
         if let Some(Err(error)) = registration.lock().unwrap().clone() {
-            return Err(ConnFailure::new(format!("registration failed: {error}")));
+            return Err(error);
         }
         if *control_dead_rx.borrow() {
             let registered = matches!(*registration.lock().unwrap(), Some(Ok(())));
             return Err(ConnFailure {
+                permanent: false,
+                quic_broken: false,
                 message: "http2 control stream closed".into(),
                 retry_after: None,
                 registered,
@@ -982,15 +1001,14 @@ pub(super) async fn serve_http2_connection(
         }
         let accepted = tokio::select! {
             _ = control_dead_rx.changed() => continue,
-            _ = tokio::time::sleep_until(register_deadline) => {
+            _ = tokio::time::sleep_until(register_deadline), if registration.lock().unwrap().is_none() => {
                 if registration.lock().unwrap().is_none() {
                     return Err(ConnFailure::new(
                         "http2 control stream did not register in time",
                     ));
                 }
-                // Registered by now; park this branch.
-                std::future::pending::<()>().await;
-                unreachable!()
+                // Registration raced the timer. Resume polling the h2 connection.
+                continue;
             }
             accepted = std::future::poll_fn(|cx| connection.poll_accept(cx)) => accepted,
         };
@@ -999,6 +1017,8 @@ pub(super) async fn serve_http2_connection(
             Some(Err(error)) => {
                 let registered = matches!(*registration.lock().unwrap(), Some(Ok(())));
                 return Err(ConnFailure {
+                    permanent: false,
+                    quic_broken: false,
                     message: format!("http2 connection error: {error}"),
                     retry_after: None,
                     registered,
@@ -1007,6 +1027,8 @@ pub(super) async fn serve_http2_connection(
             None => {
                 let registered = matches!(*registration.lock().unwrap(), Some(Ok(())));
                 return Err(ConnFailure {
+                    permanent: false,
+                    quic_broken: false,
                     message: "http2 connection closed by edge".into(),
                     retry_after: None,
                     registered,
@@ -1034,7 +1056,7 @@ pub(super) async fn handle_http2_stream(
     edge_addr: SocketAddr,
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    registration: Arc<Mutex<Option<Result<(), String>>>>,
+    registration: Arc<Mutex<Option<Result<(), ConnFailure>>>>,
     control_dead: Arc<tokio::sync::watch::Sender<bool>>,
 ) {
     let (parts, body) = request.into_parts();
@@ -1051,7 +1073,7 @@ pub(super) async fn handle_http2_stream(
             let send = match h2_response(200, Vec::new(), &mut respond) {
                 Ok(send) => send,
                 Err(error) => {
-                    *registration.lock().unwrap() = Some(Err(error));
+                    *registration.lock().unwrap() = Some(Err(ConnFailure::new(error)));
                     let _ = control_dead.send(true);
                     return;
                 }
@@ -1091,7 +1113,7 @@ pub(super) async fn handle_http2_stream(
                     drain_control_stream(shared, reader).await;
                 }
                 Err(error) => {
-                    *registration.lock().unwrap() = Some(Err(error.cause));
+                    *registration.lock().unwrap() = Some(Err(ConnFailure::registration(error)));
                 }
             }
             let _ = control_dead.send(true);

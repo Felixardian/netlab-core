@@ -419,7 +419,8 @@ impl MultiKeyChannel {
 
     pub(super) fn install(&self, channel: Arc<DataChannel>) {
         let key_id = channel.key_id;
-        self.keys.lock().unwrap().insert(key_id, channel);
+        let mut keys = self.keys.lock().unwrap();
+        keys.insert(key_id, channel);
         self.current.store(key_id, Ordering::SeqCst);
         self.bytes.store(0, Ordering::SeqCst);
         self.packets.store(0, Ordering::SeqCst);
@@ -429,7 +430,14 @@ impl MultiKeyChannel {
         self.current.load(Ordering::SeqCst)
     }
 
+    pub(super) fn nearing_wrap(&self) -> bool {
+        let keys = self.keys.lock().unwrap();
+        keys.get(&self.current_key_id())
+            .is_some_and(|active| active.packet_id.load(Ordering::SeqCst) >= 0xff00_0000)
+    }
+
     pub(super) fn counters(&self) -> (u64, u64) {
+        let _guard = self.keys.lock().unwrap();
         (
             self.bytes.load(Ordering::SeqCst),
             self.packets.load(Ordering::SeqCst),
@@ -437,9 +445,9 @@ impl MultiKeyChannel {
     }
 
     pub(super) fn encrypt(&self, payload: &[u8]) -> Vec<u8> {
+        let keys = self.keys.lock().unwrap();
         self.bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
         self.packets.fetch_add(1, Ordering::SeqCst);
-        let keys = self.keys.lock().unwrap();
         match keys.get(&self.current_key_id()) {
             Some(channel) => channel.encrypt(payload),
             None => Vec::new(),
@@ -450,8 +458,17 @@ impl MultiKeyChannel {
         let key_id = packet.first()? & 0x07;
         let channel = self.keys.lock().unwrap().get(&key_id).cloned()?;
         let payload = channel.decrypt(packet).await?;
-        self.bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
-        self.packets.fetch_add(1, Ordering::SeqCst);
+        // An overlap key remains valid for receiving, but does not
+        // consume the new key's renegotiation budget. Check identity
+        // as well as ID after the await (IDs are eventually reused).
+        let keys = self.keys.lock().unwrap();
+        if keys
+            .get(&self.current_key_id())
+            .is_some_and(|active| Arc::ptr_eq(active, &channel))
+        {
+            self.bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
+            self.packets.fetch_add(1, Ordering::SeqCst);
+        }
         Some(payload)
     }
 }

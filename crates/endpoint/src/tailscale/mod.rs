@@ -544,3 +544,17 @@ mod tests {
         assert_eq!(expand_env("$SB_TSNET_UNSET_VAR/state"), "/state");
     }
 }
+
+#[test]
+fn batch116_ssh_capability() {
+    let options = common::TailscaleOptions {
+        ssh_server_enabled: true,
+        ssh_disable_forwarding: true,
+        ..Default::default()
+    };
+    let err = sidecar_config(&options, None).unwrap_err().to_string();
+    assert!(
+        err.contains("SSH server unavailable") && err.contains("disable_forwarding"),
+        "{err}"
+    );
+}

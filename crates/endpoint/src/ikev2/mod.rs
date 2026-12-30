@@ -49,10 +49,9 @@
 //!
 //! IKE fragmentation (RFC 7383) is negotiated in
 //! IKE_SA_INIT (not over TCP encapsulation) and applied to
-//! SK-protected messages over the §2.5.1 thresholds
-//! (576-byte IPv4 / 1280-byte IPv6 datagrams), covering
-//! certificate IKE_AUTH and ML-KEM INTERMEDIATE; PMTU
-//! probing (§2.5.2, OPTIONAL) is not implemented.
+//! SK-protected messages over the sing-ikev2 1280-byte UDP
+//! path budget. ESP tunnel mode learns smaller datagram ceilings
+//! on EMSGSIZE. Active path probing remains unsupported.
 //! Deviations: ADDKE on IKE rekey (IKE_FOLLOWUP_KE) is not
 //! offered/selected (rekey selects NONE); additional Child
 //! SAs are refused with NO_ADDITIONAL_SAS; no additional
@@ -525,6 +524,23 @@ mod tests {
     // ---- Local rekey + MOBIKE loopback (two session cores
     // over real UDP sockets; wire-level interop of the two
     // roles, not a real strongSwan/official peer) ----
+
+    #[test]
+    fn batch116_mobike_coalesces_inflight_observations() {
+        let (mut client, _, _, _) = session_pair(true);
+        let now = Instant::now();
+        let next = "127.0.0.1:42001".parse().unwrap();
+        assert_eq!(client.note_local_address(next, now).len(), 1);
+        assert!(client.note_local_address(next, now).is_empty());
+        assert!(
+            client.queue.is_empty(),
+            "duplicate update scheduled while probing"
+        );
+        assert!(client
+            .note_local_address("127.0.0.1:42002".parse().unwrap(), now)
+            .is_empty());
+        assert_eq!(client.queue.len(), 1);
+    }
 
     fn session_pair(mobike: bool) -> (IkeSession, IkeSession, SocketAddr, SocketAddr) {
         // A = original initiator (client), B = responder.
@@ -1508,6 +1524,45 @@ mod tests {
         server.await.unwrap();
     }
     // ---- IKE fragmentation (RFC 7383) ----
+
+    #[test]
+    fn batch116_ike_udp_path_budget() {
+        let (mut client, _, _, dest) = session_pair(true);
+        client.fragmentation = true;
+        let keys = client.keys.clone();
+        let (_, wires) = client.request_wire(
+            EX_INFORMATIONAL,
+            &large_inner(),
+            client.spi_i,
+            client.spi_r,
+            &keys,
+            true,
+            dest,
+        );
+        // sing-ikev2/path.go fixes the datagram budget to 1280 on both families.
+        assert!(wires.iter().all(|wire| wire.len() + 28 <= 1280));
+        assert_eq!(wires.len(), 3);
+    }
+
+    #[test]
+    fn batch116_esp_plateau_moves_with_path() {
+        let (mut client, _, _, _) = session_pair(true);
+        assert_eq!(client.esp_udp_limit(), None);
+        client.note_packet_too_big(1472);
+        let mtu = client.esp_udp_limit().unwrap();
+        assert_eq!(mtu, 1430);
+        assert!(client.esp_encrypt(&vec![0; mtu]).1.len() + 28 <= 1492);
+        assert!(client.esp_encrypt(&vec![0; mtu + 1]).1.len() + 28 > 1492);
+        client.note_packet_too_big(1464);
+        assert_eq!(client.esp_udp_limit(), Some(1410));
+        client.note_packet_too_big(1472);
+        assert_eq!(client.esp_udp_limit(), Some(1410));
+        client.peer.set_port(4501);
+        assert_eq!(client.esp_udp_limit(), None);
+        client.peer = "[::1]:4500".parse().unwrap();
+        client.note_packet_too_big(1232);
+        assert_eq!(client.esp_udp_limit(), Some(1198));
+    }
 
     fn large_inner() -> Vec<IkePayload> {
         vec![

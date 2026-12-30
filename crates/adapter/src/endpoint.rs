@@ -111,6 +111,11 @@ pub trait Endpoint: Send + Sync {
     fn wait_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
     }
+    /// Completion of the current VPN packet pump. An orderly peer
+    /// termination returns an error to stop the reconnect supervisor.
+    fn wait_disconnected(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(std::future::pending())
+    }
     /// Graceful protocol teardown on engine shutdown
     /// (official endpoint Close): e.g. the IKEv2 client
     /// sends an INFORMATIONAL Delete for the current IKE SA
