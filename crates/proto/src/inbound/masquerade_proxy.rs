@@ -18,11 +18,9 @@
 //!   masquerade URL authority;
 //! - method, end-to-end headers and body are forwarded;
 //!   hop-by-hop headers (including headers named by
-//!   `Connection`) are dropped; inbound `X-Forwarded-For`
-//!   is stripped by default and only forwarded rebuilt
-//!   under the F-TR1 trusted-proxy policy (deviation from
-//!   the reference, which forwards it verbatim and never
-//!   calls `SetXForwarded`);
+//!   `Connection`) are dropped. ReverseProxy.Rewrite strips
+//!   Forwarded and X-Forwarded-{For,Host,Proto} before SetURL.
+//!   Only the explicit trusted-proxy extension rebuilds XFF.
 //! - upstream status, end-to-end headers and body are returned
 //!   verbatim (redirects are not followed);
 //! - any upstream failure (bad URL at request time, DNS, dial,
@@ -465,6 +463,9 @@ fn build_request_head(target: &Target, rewrite_host: bool, request: &ProxyReques
         if name.starts_with(':')
             || name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("x-forwarded-for")
+            || name.eq_ignore_ascii_case("forwarded")
+            || name.eq_ignore_ascii_case("x-forwarded-host")
+            || name.eq_ignore_ascii_case("x-forwarded-proto")
             || name.eq_ignore_ascii_case("content-length")
             || is_hop_by_hop(name, &named)
             || !valid_token(name)
@@ -832,6 +833,9 @@ mod tests {
             ("content-length".into(), "999".into()),
             ("content-type".into(), "text/plain".into()),
             ("x-forwarded-for".into(), "203.0.113.1".into()),
+            ("Forwarded".into(), "for=192.0.2.1".into()),
+            ("X-Forwarded-Host".into(), "test.invalid".into()),
+            ("x-forwarded-proto".into(), "http".into()),
         ];
         req.body = b"hello".to_vec();
 
@@ -843,7 +847,8 @@ mod tests {
         );
         assert!(head.contains("Host: probe.example:443\r\n"), "{head}");
         assert!(head.contains("content-type: text/plain\r\n"), "{head}");
-        // F-TR1: inbound X-Forwarded-For is stripped by
+        assert!(!head.to_ascii_lowercase().contains("forwarded"));
+        // ReverseProxy.Rewrite: inbound X-Forwarded-For is stripped by
         // default, never forwarded verbatim or generated.
         assert!(
             !head.to_ascii_lowercase().contains("x-forwarded-for"),

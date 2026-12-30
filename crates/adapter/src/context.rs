@@ -31,6 +31,10 @@ pub struct ResolvedHttpClient {
 }
 
 pub trait DialContext: Send + Sync {
+    fn forwarded_policy(&self) -> common::XForwardedForOptions {
+        common::XForwardedForOptions::default()
+    }
+
     /// route.default_domain_resolver as a narrow value
     /// (Phase 1b: replaces options()).
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {

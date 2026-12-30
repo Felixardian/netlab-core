@@ -11,6 +11,10 @@ impl adapter::ProviderMembers for Engine {
 }
 
 impl DialContext for Engine {
+    fn forwarded_policy(&self) -> common::XForwardedForOptions {
+        self.options.experimental.x_forwarded_for.clone()
+    }
+
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
         self.options.route.default_domain_resolver.clone()
     }
