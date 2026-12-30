@@ -95,7 +95,7 @@ foreign-types = "=0.5.0"
 # Temporary RustSec upgrades for transitive version constraints. See vendor/README.md.
 [patch.crates-io]
 # netlab-hooks, based on v/0.23.49. Keep a single rustls for tokio-rustls and Quinn.
-rustls = { git = "https://github.com/Felixardian/rustls.git", rev = "d351266af8f6ba24c8903bb615b461b38bc492bd" }
+rustls = { git = "https://github.com/Felixardian/rustls.git", rev = "e4e8247b3bb86a5e2239f73604aeb7cc752a71a1" }
 crypto_box = { path = "vendor/crypto_box" }
 x25519-dalek = { path = "vendor/x25519-dalek" }
 tor-keymgr = { path = "vendor/tor-keymgr" }

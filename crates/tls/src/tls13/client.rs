@@ -1572,7 +1572,6 @@ pub(crate) fn decompress_certificate(
     body: &[u8],
     advertised: &[u16],
 ) -> Result<Vec<u8>, CoreError> {
-    use std::io::Read as _;
     let mut r = Reader::new(body);
     let algorithm = r.u16()?;
     if !advertised.contains(&algorithm) {
@@ -1592,6 +1591,15 @@ pub(crate) fn decompress_certificate(
         ));
     }
     let compressed = r.vec24()?;
+    decompress_body(algorithm, compressed, uncompressed_len)
+}
+
+pub(crate) fn decompress_body(
+    algorithm: u16,
+    compressed: &[u8],
+    uncompressed_len: usize,
+) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read as _;
     let mut out = Vec::with_capacity(uncompressed_len);
     let read_result = match algorithm {
         1 => flate2::read::ZlibDecoder::new(compressed)

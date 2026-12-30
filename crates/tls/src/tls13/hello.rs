@@ -88,6 +88,32 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
+    pub(crate) fn extension_order(&self) -> Vec<ExtSpec> {
+        // Extension order: shuffle parrots shuffle every slot
+        // except GREASE / padding / pre_shared_key, which stay
+        // pinned at their catalogue positions (upstream
+        // ShuffleChromeTLSExtensions).
+        let mut extension_order = self.extensions.clone();
+        if self.shuffle_extensions {
+            let pinned = |ext: &ExtSpec| {
+                *ext == ExtSpec::Grease || matches!(ext.type_id(), Some(21) | Some(41))
+            };
+            let mut slots: Vec<ExtSpec> = extension_order
+                .iter()
+                .copied()
+                .filter(|ext| !pinned(ext))
+                .collect();
+            shuffle(&mut slots);
+            let mut slots = slots.into_iter();
+            for ext in &mut extension_order {
+                if !pinned(ext) {
+                    *ext = slots.next().unwrap();
+                }
+            }
+        }
+        extension_order
+    }
+
     /// Fixed REALITY presets bypass the ordinary utlsALPNWrapper. Generated
     /// profiles take NextProtos when the generator selected an ALPN slot.
     pub(crate) fn effective_alpn<'a>(&'a self, tls: &'a TlsOptions) -> &'a [String] {
@@ -108,7 +134,7 @@ impl Shape {
 
     // Only the ordinary wrapper filters the preset's ALPS protocols,
     // and only when NextProtos is nonempty. REALITY keeps both codepoints.
-    fn effective_alps(&self, tls: &TlsOptions) -> Vec<String> {
+    pub(crate) fn effective_alps(&self, tls: &TlsOptions) -> Vec<String> {
         let Some((_, protocols)) = &self.alps else {
             return Vec::new();
         };
@@ -1086,27 +1112,7 @@ pub(crate) fn build_client_hello_hrr(
         shares,
         grease,
     };
-    // Extension order: shuffle parrots shuffle every slot
-    // except GREASE / padding / pre_shared_key, which stay
-    // pinned at their catalogue positions (upstream
-    // ShuffleChromeTLSExtensions).
-    let mut extension_order = shape.extensions.clone();
-    if shape.shuffle_extensions {
-        let pinned =
-            |ext: &ExtSpec| *ext == ExtSpec::Grease || matches!(ext.type_id(), Some(21) | Some(41));
-        let mut slots: Vec<ExtSpec> = extension_order
-            .iter()
-            .copied()
-            .filter(|ext| !pinned(ext))
-            .collect();
-        shuffle(&mut slots);
-        let mut slots = slots.into_iter();
-        for ext in &mut extension_order {
-            if !pinned(ext) {
-                *ext = slots.next().unwrap();
-            }
-        }
-    }
+    let extension_order = shape.extension_order();
     // Build every extension except padding first; padding
     // (BoringSSL style) is emitted at its slot only when
     // the hello would otherwise be 256..512 bytes, padding

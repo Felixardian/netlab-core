@@ -6,8 +6,9 @@
 //! capability != handshake succeeds != behavior is compatible,
 //! and each layer is verified separately. The resolver picks
 //! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
-//! (chrome/edge, feature `boring-utls`), or hand-written
-//! TLS 1.3 (REALITY/Vision/other fingerprints) — and errors
+//! (chrome/edge, feature `boring-utls`), or CustomTls13
+//! (fork hooks for selected ordinary TCP profiles, hand-written
+//! for REALITY/Vision and the remaining profiles) — and errors
 //! pre-handshake
 //! on any combination that backend cannot honor (ECH+Vision,
 //! max_version 1.2 on the TLS-1.3-only path, min > max, ...).

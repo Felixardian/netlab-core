@@ -21,6 +21,7 @@ pub mod tls;
 pub mod tls13;
 pub mod tls_dispatch;
 pub mod tls_spoof;
+mod utls_fork;
 pub mod utls_matrix;
 #[cfg(test)]
 mod utls_structure;
