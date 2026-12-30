@@ -1844,13 +1844,6 @@ async fn run_stack(
                         Err(_) => break,
                     }
                 }
-                let size = batch_buffers.len();
-                stats.ingress_batch_sizes[(size.ilog2() as usize).min(6)].fetch_add(1, Ordering::Relaxed);
-                stats.packets_in.fetch_add(size as u64, Ordering::Relaxed);
-                stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .ingress_batch_packets
-                    .fetch_add(batch_buffers.len() as u64, Ordering::Relaxed);
                 last_ingress = Instant::now();
                 // Do not timestamp a fresh burst with the pre-sleep clock.
                 let elapsed = started.elapsed();
@@ -1858,7 +1851,20 @@ async fn run_stack(
                 for tcp in tcp_engines.iter_mut().flatten() {
                     tcp.set_pacing_clock(elapsed);
                 }
-                for packet in batch_buffers.drain(..) {
+                // The producer can publish more while we validate the
+                // first frames. Check once more before switching to
+                // service. A miss ends the turn, with no extra wait.
+                let mut size = batch_buffers.len();
+                let mut initial = batch_buffers.drain(..);
+                while let Some(packet) = initial.next().or_else(|| {
+                    if size >= profile_params.read_batch || batch_bytes >= burst_bytes {
+                        return None;
+                    }
+                    let more = ingress_rx.try_recv().ok()?;
+                    size += 1;
+                    batch_bytes += more.len();
+                    Some(more)
+                }) {
                     handle_packet(
                         &engine, &tag, packet, &hijack_addrs, &local_addrs,
                         &mut tcp_engines,
@@ -1868,6 +1874,12 @@ async fn run_stack(
                         &dispatcher, &judged_tx, &stack_runtime,
                     ).await;
                 }
+                stats.ingress_batch_sizes[(size.ilog2() as usize).min(6)].fetch_add(1, Ordering::Relaxed);
+                stats.packets_in.fetch_add(size as u64, Ordering::Relaxed);
+                stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .ingress_batch_packets
+                    .fetch_add(size as u64, Ordering::Relaxed);
             }
             outputs = judged_rx.recv() => {
                 if let Some(outputs) = outputs {
