@@ -1627,3 +1627,25 @@ async fn snell_psk_scopes_routes_by_authenticated_user() {
         }
     }
 }
+
+/// reF1nd defaults to per-user UserKey with one shared PSK. The
+/// existing PSK-per-user tests exercise the other authentication model.
+#[tokio::test]
+async fn batch116_snell_userkey_matrix() {
+    let echo = echo_server().await;
+    for (version, mode) in [(5, ""), (6, ""), (6, r#","mode":"unshaped""#)] {
+        let (_server,addrs)=start(&format!(r#"{{"inbounds":[{{"type":"snell","tag":"sn","listen":"127.0.0.1","listen_port":0,"version":{version}{mode},"psk":"synthetic-shared","users":[{{"name":"a","userkey":"synthetic-a"}},{{"name":"b","userkey":"synthetic-b"}}]}}],"outbounds":[{{"type":"direct","tag":"d"}}]}}"#)).await;
+        let port = addrs["sn"].port();
+        for user in ["a", "b", "unknown"] {
+            let (_client,proxy)=client(format!(r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},"version":{version}{mode},"psk":"synthetic-shared","userkey":"synthetic-{user}"}}"#)).await;
+            if user == "unknown" {
+                socks5_must_fail(proxy, echo).await;
+            } else {
+                assert_eq!(
+                    socks5_echo(proxy, echo, b"userkey matrix").await,
+                    b"userkey matrix"
+                );
+            }
+        }
+    }
+}
