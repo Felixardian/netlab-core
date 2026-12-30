@@ -197,6 +197,16 @@ pub trait DnsContext: Send + Sync {
     ) -> Option<(Vec<u8>, u64)> {
         None
     }
+    /// Evict only the exact persisted version that failed validation.
+    fn cache_delete_dns_entry(
+        &self,
+        _transport: &str,
+        _qname: &str,
+        _qtype: u16,
+        _expire: u64,
+        _wire: &[u8],
+    ) {
+    }
     /// Persistent cache file: lease one durable fakeip
     /// address (store_fakeip). `None` = no durable store
     /// configured, allocate ephemerally in memory.

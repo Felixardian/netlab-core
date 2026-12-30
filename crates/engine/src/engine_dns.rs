@@ -513,6 +513,19 @@ impl adapter::DnsContext for Engine {
         }
     }
 
+    fn cache_delete_dns_entry(
+        &self,
+        transport: &str,
+        qname: &str,
+        qtype: u16,
+        expire: u64,
+        wire: &[u8],
+    ) {
+        if let Some(cache) = self.cache_file().filter(|cache| cache.store_dns) {
+            cache.delete_dns_entry(transport, qname, qtype, expire, wire);
+        }
+    }
+
     fn cache_fakeip_mapping_epoch(&self) -> Option<u64> {
         self.cache_file()
             .filter(|cache| cache.store_fakeip)
