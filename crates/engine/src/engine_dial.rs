@@ -10,6 +10,32 @@ impl Engine {
         leaf: &str,
         target: &Target,
     ) -> Result<BoxStream, CoreError> {
+        // route/conn.go calls DialSerial for a resolved destination unless
+        // the outbound owns the address race (direct). Only the final target
+        // changes. Never pass the target IP list on to the proxy hop.
+        if !target.meta.destination_ips.is_empty()
+            && !matches!(self.kind_clone(leaf), Some(OutboundKind::Direct { .. }))
+        {
+            let mut candidate = target.clone();
+            candidate.meta.destination_ips.clear();
+            let mut failures = Vec::new();
+            for ip in &target.meta.destination_ips {
+                candidate.host = ip.to_string();
+                match self.dial_routed_candidate(leaf, &candidate).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => failures.push(format!("{ip}: {error}")),
+                }
+            }
+            return Err(msg(failures.join("; ")));
+        }
+        self.dial_routed_candidate(leaf, target).await
+    }
+
+    async fn dial_routed_candidate(
+        self: &Arc<Self>,
+        leaf: &str,
+        target: &Target,
+    ) -> Result<BoxStream, CoreError> {
         if !self.kind_clone(leaf).is_some_and(|k| k.detour().is_some()) {
             return self.dial_leaf(leaf, target, 0).await;
         }
@@ -337,34 +363,20 @@ impl Engine {
                 "route tls_spoof: TCP ClientHello injection only, not applicable to UDP",
             ));
         }
-        let dst = UdpAddr::new(target.host.clone(), target.port);
-        let conn = net::with_udp_connect(
-            target.meta.udp_connect,
-            net::with_route_dialer_override(
-                net::RouteDialerOverride {
-                    network_strategy: target.meta.route_network_strategy.clone(),
-                    fallback_delay: target.meta.route_fallback_delay,
-                },
-                self.listen_packet_leaf(leaf, &dst, &target.inbound, 0),
-            ),
-        )
-        .await
-        .map_err(|error| {
-            self.log_tagged(
-                common::LogLevel::Warn,
-                &self.outbound_log_tag(leaf),
-                format!(
-                    "udp listen {}:{} via {leaf} failed: {error}",
-                    target.host, target.port
-                ),
-            );
-            error
-        })?;
-        let conn = if target.meta.udp_connect {
-            adapter::ConnectedPacket::wrap(conn, dst)
-        } else {
-            conn
-        };
+        let conn = self
+            .listen_routed_leaf(leaf, target)
+            .await
+            .map_err(|error| {
+                self.log_tagged(
+                    common::LogLevel::Warn,
+                    &self.outbound_log_tag(leaf),
+                    format!(
+                        "udp listen {}:{} via {leaf} failed: {error}",
+                        target.host, target.port
+                    ),
+                );
+                error
+            })?;
         let conn = self.track_packet_connection(conn, target, leaf, matched_rule);
         Ok(self.wrap_group_packet(conn, groups, true))
     }

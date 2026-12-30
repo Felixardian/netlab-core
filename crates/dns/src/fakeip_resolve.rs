@@ -339,6 +339,19 @@ impl DnsRouter {
         resolver: &common::DomainResolver,
         inbound: &str,
     ) -> Result<Vec<IpAddr>, CoreError> {
+        self.resolve_dialer_server(domain, resolver, inbound, true)
+            .await
+    }
+
+    /// Keep resolver-specific cache, subnet and timeout settings for both
+    /// direct and detoured server lookups. The caller owns the fake-IP policy.
+    pub async fn resolve_dialer_server(
+        self: &Arc<Self>,
+        domain: &str,
+        resolver: &common::DomainResolver,
+        inbound: &str,
+        skip_fakeip: bool,
+    ) -> Result<Vec<IpAddr>, CoreError> {
         let tag = resolver
             .server_tag()
             .ok_or_else(|| msg("missing explicit domain resolver"))?;
@@ -362,7 +375,7 @@ impl DnsRouter {
             Some(tag),
             resolver.strategy.as_deref(),
             inbound,
-            true,
+            skip_fakeip,
             &mut Vec::new(),
             &options,
             timeout,

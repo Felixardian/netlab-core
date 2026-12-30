@@ -12,10 +12,18 @@ enum RunSignal {
 }
 
 fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal, String> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    // A legal nested dial polls several async protocol frames per hop.
+    // Debug frames are especially large. Match the 32-hop depth probe
+    // without changing the environment or thread count for other runs.
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if options.outbounds.iter().any(|o| o.kind.detour().is_some()) {
+        builder.thread_stack_size(if cfg!(debug_assertions) {
+            32 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        });
+    }
+    let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
     let global_owned = global.clone();
     let result = runtime.block_on(async move {
         // An inherited blocked SIGTERM survives exec and is inherited by

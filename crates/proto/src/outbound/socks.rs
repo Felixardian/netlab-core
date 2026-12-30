@@ -94,6 +94,13 @@ pub async fn socks5_client_handshake_cmd(
             return Err(msg("socks5: auth failed"));
         }
     }
+    // sing/protocol/socks/handshake.go: UDP ASSOCIATE carries a bind
+    // hint, never the final destination or its port.
+    let (host, port) = if command == 3 {
+        (associate_hint(host), 0)
+    } else {
+        (host, port)
+    };
     let mut req = vec![0x05, command, 0x00];
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         req.push(0x01);
@@ -188,5 +195,40 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+}
+
+fn associate_hint(host: &str) -> &'static str {
+    use std::net::IpAddr;
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) if ip.is_private() => "::1",
+        Ok(IpAddr::V6(ip)) if ip.is_unique_local() => "127.0.0.1",
+        Ok(IpAddr::V4(ip))
+            if !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()) =>
+        {
+            "0.0.0.0"
+        }
+        _ => "::",
+    }
+}
+
+#[cfg(test)]
+mod beta6_udp {
+    #[test]
+    fn association_uses_bind_hint() {
+        for (input, expected) in [
+            ("end.test", "::"),
+            ("127.0.0.1", "::"),
+            ("10.0.0.2", "::1"),
+            ("fd00::1", "127.0.0.1"),
+            ("192.0.2.1", "0.0.0.0"),
+            ("2001:db8::1", "::"),
+        ] {
+            assert_eq!(super::associate_hint(input), expected);
+        }
     }
 }

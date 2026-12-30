@@ -53,6 +53,49 @@ impl Engine {
             .await
     }
 
+    /// A dialer's explicit resolver wins. Otherwise inherit the route
+    /// default as a whole, including its deadline, before applying a legacy
+    /// strategy. A plain detour without a resolver skips this lookup.
+    pub(super) async fn resolve_dial_host(
+        self: &Arc<Self>,
+        host: &str,
+        resolver: Option<&common::DomainResolver>,
+        inbound: &str,
+        skip_fakeip: bool,
+    ) -> Result<Vec<IpAddr>, CoreError> {
+        if let Ok(ip) = host.parse() {
+            return Ok(vec![ip]);
+        }
+        let selected = resolver.filter(|r| r.explicit_for_detour()).or(self
+            .options
+            .route
+            .default_domain_resolver
+            .as_ref());
+        let strategy = resolver.and_then(|r| r.strategy.as_deref());
+        if let Some(mut effective) = selected.cloned() {
+            if effective.strategy.is_none() {
+                effective.strategy = strategy.map(str::to_owned);
+            }
+            if effective.server_tag().is_some() {
+                return self
+                    .dns
+                    .resolve_dialer_server(host, &effective, inbound, skip_fakeip)
+                    .await;
+            }
+            return self
+                .resolve_domain(
+                    host,
+                    None,
+                    effective.strategy.as_deref(),
+                    inbound,
+                    skip_fakeip,
+                )
+                .await;
+        }
+        self.resolve_domain(host, None, strategy, inbound, skip_fakeip)
+            .await
+    }
+
     pub(crate) async fn resolve_domain_with_options(
         self: &Arc<Self>,
         domain: &str,
@@ -99,7 +142,9 @@ impl Engine {
             return Ok(());
         }
         let missing = |tag: &str| {
-            msg(format!("outbound[{tag}]: missing route.default_domain_resolver or domain_resolver with multiple DNS servers"))
+            msg(format!(
+                "outbound[{tag}]: missing route.default_domain_resolver or domain_resolver with multiple DNS servers"
+            ))
         };
         if self.options.outbounds.is_empty() {
             return Err(missing("direct"));

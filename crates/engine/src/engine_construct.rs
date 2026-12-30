@@ -860,7 +860,7 @@ impl Engine {
         if dialer.fallback_network_type.is_empty() {
             dialer.fallback_network_type = route.default_fallback_network_type.clone();
         }
-        if dialer.fallback_delay.is_none() {
+        if dialer.fallback_delay.is_none_or(|d| d.is_zero()) && !dialer.fallback_immediate {
             dialer.fallback_delay = route.default_fallback_delay;
         }
         // Route-action network_strategy/fallback_delay
@@ -869,7 +869,8 @@ impl Engine {
         if route_override.network_strategy.is_some() {
             dialer.network_strategy = route_override.network_strategy;
         }
-        if route_override.fallback_delay.is_some() {
+        if route_override.fallback_delay.is_some_and(|d| !d.is_zero()) {
+            dialer.fallback_immediate = false;
             dialer.fallback_delay = route_override.fallback_delay;
         }
         dialer

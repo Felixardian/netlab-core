@@ -92,7 +92,12 @@ impl DialProgress {
         let ms = |v: Option<u128>| v.map_or_else(|| "-".into(), |v| v.to_string());
         format!(
             " connect_ok_ms={} hello_size={} hello_flush_ms={} peer_first_ms={} outer_hello_ms={} outer_hrr={}",
-            ms(s.connect_ok), size, ms(s.flush), ms(s.first), ms(s.server_hello), s.retry
+            ms(s.connect_ok),
+            size,
+            ms(s.flush),
+            ms(s.first),
+            ms(s.server_hello),
+            s.retry
         )
     }
 
@@ -240,6 +245,8 @@ pub struct DialerOptions {
     /// an unshare namespace only has a path after it is created.
     pub netns: Option<String>,
     pub connect_timeout: Option<Duration>,
+    /// A negative Go timeout is already expired, distinct from zero (default).
+    pub connect_timeout_expired: bool,
     pub tcp_fast_open: bool,
     pub tcp_multi_path: bool,
     pub disable_tcp_keep_alive: bool,
@@ -257,6 +264,8 @@ pub struct DialerOptions {
     pub network_type: Vec<String>,
     pub fallback_network_type: Vec<String>,
     pub fallback_delay: Option<Duration>,
+    /// A negative delay fires immediately, while zero selects the default.
+    pub fallback_immediate: bool,
 }
 
 impl DialerOptions {

@@ -241,7 +241,7 @@ impl Engine {
                                                 Ok(client) => {
                                                     return Ok(transport::xhttp::XHttpDialed::H3(
                                                         client,
-                                                    ))
+                                                    ));
                                                 }
                                                 Err(e) => last_err = e,
                                             }
@@ -604,16 +604,9 @@ impl Engine {
                 .await
                 .map_err(|e| msg(format!("detour {leaf} -> {server}:{server_port}: {e}")));
         }
-        let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
         DialStage::Resolve.mark();
         let ips = self
-            .resolve_domain(
-                server,
-                resolver.and_then(|r| r.server_tag()),
-                resolver.and_then(|r| r.strategy.as_deref()),
-                &target.inbound,
-                true,
-            )
+            .resolve_dial_host(server, domain_resolver, &target.inbound, true)
             .await?;
         let addrs: Vec<std::net::SocketAddr> = ips
             .iter()

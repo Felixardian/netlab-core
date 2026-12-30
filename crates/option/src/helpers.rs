@@ -280,7 +280,7 @@ pub(crate) fn parse_headers(
                 _ => {
                     return Err(invalid(format!(
                         "{what}: headers.{name} must be a string or list of strings"
-                    )))
+                    )));
                 }
             }
         }
@@ -572,6 +572,17 @@ pub fn parse_dialer_options(
         ("fallback_delay", &mut out.fallback_delay),
     ] {
         if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
+            if matches!(key, "connect_timeout" | "fallback_delay") {
+                if let Some((negative, value)) = common::parse_signed_timeout(&text) {
+                    if key == "connect_timeout" {
+                        out.connect_timeout_expired = negative;
+                    } else {
+                        out.fallback_immediate = negative;
+                    }
+                    *slot = (!negative && !value.is_zero()).then_some(value);
+                    continue;
+                }
+            }
             *slot = Some(
                 parse_duration(&text)
                     .ok_or_else(|| invalid(format!("{what}: invalid {key}: {text}")))?,
@@ -595,7 +606,7 @@ pub fn parse_dialer_options(
             other => {
                 return Err(invalid(format!(
                     "{what}: unknown network strategy: {other}"
-                )))
+                )));
             }
         }
     }

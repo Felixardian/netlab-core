@@ -285,3 +285,98 @@ impl DatagramTransport {
 }
 
 // ---- shadowsocks UDP codec ----
+
+/// Bidirectional address translation for route/conn.go's resolved UDP
+/// destination. Preserve unrelated peers on unconnected associations.
+pub struct ResolvedPacket {
+    inner: PacketConn,
+    original: UdpAddr,
+    peer: UdpAddr,
+    keep_ip: bool,
+}
+impl ResolvedPacket {
+    pub fn wrap(inner: PacketConn, original: UdpAddr, peer: UdpAddr, keep_ip: bool) -> PacketConn {
+        Arc::new(Self {
+            inner,
+            original,
+            peer,
+            keep_ip,
+        })
+    }
+    fn outgoing<'a>(&'a self, addr: &'a UdpAddr) -> &'a UdpAddr {
+        if addr.port == self.original.port && addr.host.eq_ignore_ascii_case(&self.original.host) {
+            &self.peer
+        } else {
+            addr
+        }
+    }
+    fn incoming(&self, packet: &mut (UdpAddr, Vec<u8>)) {
+        if !self.keep_ip && packet.0.port == self.peer.port && packet.0.ip() == self.peer.ip() {
+            packet.0 = self.original.clone();
+        }
+    }
+}
+impl PacketConnection for ResolvedPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_to(payload, self.outgoing(dst))
+    }
+    fn recv_from(&self) -> BoxFuture<'_, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let mut packet = self.inner.recv_from().await?;
+            self.incoming(&mut packet);
+            Ok(packet)
+        })
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.try_recv_from().map(|r| {
+            r.map(|mut p| {
+                self.incoming(&mut p);
+                p
+            })
+        })
+    }
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            let mut packets = self.inner.recv_batch(max).await?;
+            for packet in &mut packets {
+                self.incoming(packet);
+            }
+            Ok(packets)
+        })
+    }
+}
+
+#[cfg(test)]
+mod beta6_udp {
+    use super::*;
+    #[tokio::test]
+    async fn resolved_address_mapping_is_per_peer_and_reversible() {
+        for keep in [false, true] {
+            let (inner, tx, mut rx) = channel_pair();
+            let original = UdpAddr::new("end.test", 81);
+            let peer = UdpAddr::new("127.0.0.1", 81);
+            let other = UdpAddr::new("127.0.0.1", 82);
+            let mapped = ResolvedPacket::wrap(inner, original.clone(), peer.clone(), keep);
+            mapped
+                .send_batch(&[(original.clone(), vec![1]), (other.clone(), vec![2])])
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().0, peer);
+            assert_eq!(rx.recv().await.unwrap().0, other);
+            let expected = if keep { &peer } else { &original };
+            tx.send((peer.clone(), vec![1])).await.unwrap();
+            assert_eq!(&mapped.recv_from().await.unwrap().0, expected);
+            tx.send((peer.clone(), vec![2])).await.unwrap();
+            assert_eq!(&mapped.try_recv_from().unwrap().unwrap().0, expected);
+            tx.send((peer.clone(), vec![3])).await.unwrap();
+            tx.send((other.clone(), vec![4])).await.unwrap();
+            let batch = mapped.recv_batch(2).await.unwrap();
+            assert_eq!(&batch[0].0, expected);
+            assert_eq!(batch[1].0, other);
+        }
+    }
+}
