@@ -2,6 +2,7 @@
 //! `protocol/http/inbound.go`; split from `server.rs`,
 //! layout batch 3, pure move).
 
+mod limit;
 use super::naive::naive_h2_request;
 use adapter::DialContext;
 use common::msg;
@@ -18,6 +19,25 @@ pub async fn handle_http_h2(
     users: &[common::User],
 ) -> Result<(), CoreError> {
     handle_connect_h2(engine, stream, tag, source, users, false).await
+}
+
+/// Options parsed for HTTP/2 share the receive-window/idle fields of
+/// HTTP/3. Apply them to the negotiated version only.
+pub async fn handle_http_h2_options(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[common::User],
+    options: &common::QuicOptions,
+) -> Result<(), CoreError> {
+    let idle = options
+        .idle_timeout
+        .as_deref()
+        .and_then(common::parse_duration)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(std::time::Duration::from_secs(60));
+    handle_connect_h2_config(engine, stream, tag, source, users, false, idle, options).await
 }
 
 pub(crate) async fn handle_connect_h2(
@@ -50,15 +70,61 @@ async fn handle_connect_h2_with_idle(
     padding: bool,
     idle_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
+    handle_connect_h2_config(
+        engine,
+        stream,
+        tag,
+        source,
+        users,
+        padding,
+        idle_timeout,
+        &common::QuicOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connect_h2_config(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[common::User],
+    padding: bool,
+    idle_timeout: std::time::Duration,
+    options: &common::QuicOptions,
+) -> Result<(), CoreError> {
     // Concurrent-stream cap: the bare h2 handshake defaults
     // to unlimited streams, each spawning a dial+relay task
     // (common::H2_SERVER_MAX_CONCURRENT_STREAMS).
     let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
-    let mut connection = builder
-        .handshake(stream)
-        .await
-        .map_err(|e| msg(format!("naive h2 handshake: {e}")))?;
+    // transport/http/server.go NewServer: zero selects the HTTP/2
+    // default. The library enforces the limit before spawning a handler.
+    let cap = u32::try_from(options.max_concurrent_streams)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
+    builder.max_concurrent_streams(cap);
+    let stream = if options.max_concurrent_streams > 0 {
+        limit::configured_stream(stream)
+    } else {
+        stream
+    };
+    if let Some(n) = options.stream_receive_window.filter(|n| *n > 0) {
+        builder.initial_window_size(n.min(i32::MAX as u64) as u32);
+    }
+    if let Some(n) = options.connection_receive_window.filter(|n| *n > 0) {
+        builder.initial_connection_window_size(n.min(i32::MAX as u64) as u32);
+    }
+    // x/net/http2: an accepted stream that never sends the preface
+    // must not hold an accept permit indefinitely.
+    let mut connection = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        builder.handshake(stream),
+    )
+    .await
+    .map_err(|_| msg("h2: preface timeout"))?
+    .map_err(|e| msg(format!("naive h2 handshake: {e}")))?;
     // Idle close: no active CONNECT streams and no new
     // stream for the timeout ends the connection
     // (common::H2_SERVER_IDLE_TIMEOUT).
@@ -74,6 +140,13 @@ async fn handle_connect_h2_with_idle(
                 if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                     idle_since = std::time::Instant::now();
                 } else if idle_since.elapsed() >= idle_timeout {
+                    connection.graceful_shutdown();
+                    // Flush GOAWAY and retain the one-second close grace.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        connection.accept(),
+                    )
+                    .await;
                     return Ok(());
                 }
                 continue;

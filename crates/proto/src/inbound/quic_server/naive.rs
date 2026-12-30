@@ -74,8 +74,13 @@ pub(super) async fn naive_h3_request(
         .resolve_request()
         .await
         .map_err(|e| msg(format!("naive h3 resolve: {e}")))?;
-    if request.method() != http::Method::CONNECT {
-        let response = http::Response::builder().status(405).body(()).unwrap();
+    let rejection = if padding {
+        super::super::naive::naive_reject(request.method(), request.headers())
+    } else {
+        (request.method() != http::Method::CONNECT).then_some(405)
+    };
+    if let Some(code) = rejection {
+        let response = http::Response::builder().status(code).body(()).unwrap();
         let _ = stream.send_response(response).await;
         let _ = stream.finish().await;
         return Err(msg("naive h3: only CONNECT"));

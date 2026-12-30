@@ -39,12 +39,18 @@ pub async fn handle_mixed(
     domain_resolver: Option<&common::DomainResolver>,
     listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
-    let stream = prefixed(first.to_vec(), stream);
-    if first[0] == 0x04 {
-        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
-    } else if first[0] == 0x05 {
+    let mut page = vec![0; 4096];
+    let n = stream.read(&mut page).await?;
+    if n == 0 {
+        common::stream::reset_tcp_on_drop(&stream);
+        return Err(msg("empty handshake"));
+    }
+    page.truncate(n);
+    let first = page[0];
+    let stream = prefixed(page, stream);
+    if first == 0x04 {
+        handle_socks4(engine, stream, inbound_tag, users, source, domain_resolver).await
+    } else if first == 0x05 {
         handle_socks5(
             engine,
             stream,
@@ -58,7 +64,16 @@ pub async fn handle_mixed(
         )
         .await
     } else {
-        handle_http(engine, stream, inbound_tag, users, source, domain_resolver).await
+        handle_http(
+            engine,
+            stream,
+            inbound_tag,
+            users,
+            source,
+            domain_resolver,
+            n,
+        )
+        .await
     }
 }
 
@@ -77,11 +92,17 @@ pub async fn handle_socks(
     domain_resolver: Option<&common::DomainResolver>,
     listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
-    let stream = prefixed(first.to_vec(), stream);
-    if first[0] == 0x04 {
-        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
+    let mut page = vec![0; 4096];
+    let n = stream.read(&mut page).await?;
+    if n == 0 {
+        common::stream::reset_tcp_on_drop(&stream);
+        return Err(msg("empty handshake"));
+    }
+    page.truncate(n);
+    let first = page[0];
+    let stream = prefixed(page, stream);
+    if first == 0x04 {
+        handle_socks4(engine, stream, inbound_tag, users, source, domain_resolver).await
     } else {
         handle_socks5(
             engine,
@@ -98,42 +119,64 @@ pub async fn handle_socks(
     }
 }
 
+// sing/protocol/socks/socks4/protocol.go: the length excludes the NUL.
+// Reject the 256th non-NUL octet without waiting for more input.
+async fn socks4_field(stream: &mut BoxStream) -> Result<Vec<u8>, CoreError> {
+    let mut field = Vec::new();
+    loop {
+        match stream.read_u8().await? {
+            0 => return Ok(field),
+            _ if field.len() == 255 => return Err(msg("socks4 inbound: field too long")),
+            byte => field.push(byte),
+        }
+    }
+}
+
+// WriteResponse serializes the zero port but no IPv4 bytes for an unset
+// Destination. A pre-routing rejection resets TCP, a lazy dial failure does not.
+const SOCKS4_REJECT: &[u8] = &[0, 0x5b, 0, 0];
+
+async fn read_socks4_request(
+    stream: &mut BoxStream,
+    users: &[common::User],
+) -> Result<(String, u16, Option<String>), CoreError> {
+    let mut head = [0; 8];
+    stream.read_exact(&mut head).await?;
+    let user = socks4_field(stream).await?;
+    let host = if head[4..7] == [0, 0, 0] && head[7] != 0 {
+        String::from_utf8(socks4_field(stream).await?)
+            .map_err(|_| msg("socks4 inbound: invalid hostname"))?
+    } else {
+        std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]).to_string()
+    };
+    let matched = users
+        .iter()
+        .find(|u| u.username.as_bytes() == user && u.password.is_empty());
+    if head[1] != 1 || (!users.is_empty() && matched.is_none()) {
+        stream.write_all(SOCKS4_REJECT).await?;
+        return Err(msg(
+            "socks4 inbound: unsupported command or authentication failed",
+        ));
+    }
+    Ok((
+        host,
+        u16::from_be_bytes([head[2], head[3]]),
+        matched.map(|u| u.username.clone()),
+    ))
+}
+
 async fn handle_socks4(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
+    users: &[common::User],
     source: SocketAddr,
     domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
-    let mut head = [0u8; 8];
-    stream.read_exact(&mut head).await?;
-    if head[1] != 0x01 {
-        stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
-        return Err(msg("socks4 inbound: only CONNECT"));
-    }
-    let port = u16::from_be_bytes([head[2], head[3]]);
-    // userid null-terminated, then optional 4a domain.
-    let mut byte = [0u8; 1];
-    loop {
-        stream.read_exact(&mut byte).await?;
-        if byte[0] == 0 {
-            break;
-        }
-    }
-    let host = if head[4] == 0 && head[5] == 0 && head[6] == 0 && head[7] != 0 {
-        let mut name = Vec::new();
-        loop {
-            stream.read_exact(&mut byte).await?;
-            if byte[0] == 0 {
-                break;
-            }
-            name.push(byte[0]);
-        }
-        String::from_utf8_lossy(&name).into_owned()
-    } else {
-        std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]).to_string()
-    };
-    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
+    let (host, port, user) = read_socks4_request(&mut stream, users)
+        .await
+        .inspect_err(|_| common::stream::reset_tcp_on_drop(&stream))?;
+    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), user);
     set_domain_resolver(&mut target, domain_resolver);
     relay_routed_full(
         engine,
@@ -145,12 +188,42 @@ async fn handle_socks4(
             Ok(s)
         },
         |mut s| async move {
-            // Keep the same complete response as the unsupported-command path.
-            s.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+            s.write_all(SOCKS4_REJECT).await?;
             Ok(s)
         },
     )
     .await
+}
+
+/// HTTP/2 detection uses the first buffered page. Only those bytes
+/// are outside the per-request socket budget (transport/http/reader.go).
+pub async fn handle_http_versions(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    users: &[common::User],
+    source: SocketAddr,
+    resolver: Option<&common::DomainResolver>,
+    options: &common::QuicOptions,
+) -> Result<(), CoreError> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut page = vec![0; 4096];
+    let mut n = 0;
+    while n < 3 || (page[..3] == PREFACE[..3] && n < PREFACE.len()) {
+        let count = stream.read(&mut page[n..]).await?;
+        if count == 0 {
+            return Err(msg("http: incomplete preface"));
+        }
+        n += count;
+    }
+    page.truncate(n);
+    let h2 = page.starts_with(PREFACE);
+    let stream = prefixed(page, stream);
+    if h2 {
+        super::http::handle_http_h2_options(engine, stream, tag, source, users, options).await
+    } else {
+        handle_http(engine, stream, tag, users, source, resolver, n).await
+    }
 }
 
 /// HTTP inbound (`protocol/http/inbound.go`).
@@ -162,7 +235,16 @@ pub async fn handle_http_inbound(
     source: SocketAddr,
     domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
-    handle_http(engine, stream, inbound_tag, users, source, domain_resolver).await
+    handle_http(
+        engine,
+        stream,
+        inbound_tag,
+        users,
+        source,
+        domain_resolver,
+        0,
+    )
+    .await
 }
 
 fn set_domain_resolver(target: &mut Target, resolver: Option<&common::DomainResolver>) {
@@ -202,11 +284,8 @@ async fn read_socks5_request(
     stream.read_exact(&mut methods).await?;
     let mut auth_user: Option<String> = None;
     if users.is_empty() {
-        // D-13: only select no-auth when the client offered it.
-        if !methods.contains(&0x00) {
-            stream.write_all(&[0x05, 0xFF]).await?;
-            return Err(msg("socks5 inbound: no acceptable auth method"));
-        }
+        // sing/protocol/socks/handshake.go selects 0 unconditionally
+        // when the listener has no authenticator.
         stream.write_all(&[0x05, 0x00]).await?;
     } else {
         if !methods.contains(&0x02) {
@@ -214,12 +293,10 @@ async fn read_socks5_request(
             return Err(msg("socks5 inbound: auth required"));
         }
         stream.write_all(&[0x05, 0x02]).await?;
-        let mut auth_head = [0u8; 2];
-        stream.read_exact(&mut auth_head).await?;
-        if auth_head[0] != 0x01 {
+        if stream.read_u8().await? != 0x01 {
             return Err(msg("socks5 inbound: bad auth version"));
         }
-        let mut user = vec![0u8; auth_head[1] as usize];
+        let mut user = vec![0u8; stream.read_u8().await? as usize];
         stream.read_exact(&mut user).await?;
         let mut plen = [0u8; 1];
         stream.read_exact(&mut plen).await?;
@@ -236,21 +313,14 @@ async fn read_socks5_request(
         };
         auth_user = (!matched.username.is_empty()).then(|| matched.username.clone());
     }
-    let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await?;
-    // sing/socks5.ReadRequest consumes RSV without inspecting it.
-    // Match UDP ASSOCIATE while keeping the existing CONNECT checks.
-    if req[0] != 0x05 || (req[1] != 0x03 && req[2] != 0x00) {
-        return Err(msg("socks5 inbound: bad request version/reserved"));
+    // ReadRequest validates the version immediately and consumes the
+    // entire address (including port) before dispatching the command.
+    if stream.read_u8().await? != 5 {
+        return Err(msg("socks5 inbound: bad request version"));
     }
-    if req[1] != 0x01 && req[1] != 0x03 {
-        stream
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        return Err(msg("socks5 inbound: only CONNECT/UDP ASSOCIATE supported"));
-    }
-    let command = req[1];
-    let host = match req[3] {
+    let command = stream.read_u8().await?;
+    let _reserved = stream.read_u8().await?;
+    let host = match stream.read_u8().await? {
         0x01 => {
             let mut ip = [0u8; 4];
             stream.read_exact(&mut ip).await?;
@@ -272,6 +342,10 @@ async fn read_socks5_request(
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
+    if !matches!(command, 1 | 3) {
+        stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Err(msg("socks5 inbound: only CONNECT/UDP ASSOCIATE supported"));
+    }
     Ok((command, host, port, auth_user))
 }
 
@@ -393,15 +467,15 @@ async fn handle_socks5_udp_associate(
             let mut recv_batch = net::UdpRecvBatch::new();
             let mut datagrams: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
             let mut association_src = None;
+            let mut expires = tokio::time::Instant::now() + udp_timeout;
             loop {
                 datagrams.clear();
                 let recv = recv_batch.recv_batch(&socket, 64, &mut datagrams);
-                if association_src.is_none() {
-                    match tokio::time::timeout(udp_timeout, recv).await {
-                        Ok(Ok(_)) => {}
-                        _ => return,
+                if udp_timeout.is_zero() {
+                    if recv.await.is_err() {
+                        return;
                     }
-                } else if recv.await.is_err() {
+                } else if !matches!(tokio::time::timeout_at(expires, recv).await, Ok(Ok(_))) {
                     return;
                 }
                 // Keep one routing/NAT key across source changes. As in
@@ -419,6 +493,7 @@ async fn handle_socks5_udp_associate(
                 let (Some(src), Some(client)) = (association_src, reply_to) else {
                     continue;
                 };
+                expires = tokio::time::Instant::now() + udp_timeout;
                 let mut failed = false;
                 let mut batch: Vec<(common::UdpAddr, Vec<u8>)> = Vec::new();
                 for (dst, payload) in packets {
@@ -498,20 +573,180 @@ async fn handle_socks5_udp_associate(
     Ok(())
 }
 
-// transport/http/server_conn.go writeReject. This reader handles one
-// request per connection, so make the close explicit even on HTTP/1.1.
-async fn http_reject(stream: &mut BoxStream, version: &str, status: http::StatusCode, head: bool) {
+// transport/http/reader.go: limit socket reads per request. Bytes already
+// buffered by Peek or the preceding request do not count towards the limit.
+const HTTP_HEAD_LIMIT: usize = 1 << 20;
+pub(super) async fn read_http_request(
+    stream: &mut BoxStream,
+    buffered: usize,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    use std::io::{Error, ErrorKind};
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let budget = buffered + limit;
+    let mut line_start = 0;
+    loop {
+        if buf.len() == budget {
+            // net/textproto rejects an incomplete final CRLF as a bad line.
+            let kind = if buf.ends_with(b"\n\r") {
+                ErrorKind::InvalidData
+            } else {
+                ErrorKind::FileTooLarge
+            };
+            return Err(Error::from(kind));
+        }
+        let size = (budget - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..size]).await?;
+        if n == 0 {
+            return Err(Error::from(if buf.is_empty() {
+                ErrorKind::UnexpectedEof
+            } else {
+                ErrorKind::InvalidData
+            }));
+        }
+        let old = buf.len();
+        buf.extend_from_slice(&chunk[..n]);
+        for (idx, &byte) in chunk[..n].iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+            let end = old + idx;
+            let line = &buf[line_start..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line_start == 0 {
+                if request_line(line).is_none() {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            } else if line.is_empty() {
+                return Ok((buf, end + 1));
+            } else if !line.contains(&b':') || line.iter().any(|&b| b == 127 || (b < 32 && b != 9))
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            line_start = end + 1;
+        }
+    }
+}
+
+pub(super) fn request_line(line: &[u8]) -> Option<(&str, &str, &str)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let (method, rest) = line.split_once(' ')?;
+    let (uri, version) = rest.split_once(' ')?;
+    http::Method::from_bytes(method.as_bytes()).ok()?;
+    if uri.is_empty()
+        || uri.bytes().any(|b| b <= 32 || b == 127)
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
+        return None;
+    }
+    if method == "CONNECT" && !uri.starts_with('/') {
+        let authority = uri.parse::<http::uri::Authority>().ok()?;
+        if uri.contains('@')
+            || (uri
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !p.contains(']') && !p.is_empty())
+                && authority.port_u16().is_none())
+        {
+            return None;
+        }
+    } else if uri != "*"
+        && !uri.starts_with('/')
+        && uri.parse::<http::Uri>().ok()?.scheme().is_none()
+    {
+        return None;
+    }
+    Some((method, uri, version))
+}
+
+#[derive(Default)]
+struct RequestFields<'a> {
+    host: Option<&'a str>,
+    auth: Option<&'a str>,
+    length: Option<&'a str>,
+    chunked: bool,
+    keep: bool,
+}
+fn request_fields<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    version: &str,
+) -> Option<RequestFields<'a>> {
+    let mut fields = RequestFields {
+        keep: version == "HTTP/1.1",
+        ..Default::default()
+    };
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b == b' ' || http::HeaderName::from_bytes(&[b]).is_ok())
+        {
+            return None;
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("host") {
+            if fields.host.replace(value).is_some() {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("proxy-authorization") {
+            fields.auth.get_or_insert(value);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if fields.length.replace(value).is_some_and(|old| old != value)
+                || !value.bytes().all(|b| b.is_ascii_digit())
+                || value.parse::<i64>().is_err()
+            {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") && version == "HTTP/1.1" {
+            if fields.chunked || !value.eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            fields.chunked = true;
+        } else if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-connection")
+        {
+            for token in value.split(',').map(str::trim) {
+                if version == "HTTP/1.1" && token.eq_ignore_ascii_case("close") {
+                    fields.keep = false;
+                }
+                if version == "HTTP/1.0" && token.eq_ignore_ascii_case("keep-alive") {
+                    fields.keep = true;
+                }
+            }
+        }
+    }
+    Some(fields)
+}
+
+// transport/http/server_conn.go writeReject: errors from the parser have
+// no request and use HTTP/1.1. A parsed HEAD still carries Content-Length.
+async fn http_reject(
+    stream: &mut BoxStream,
+    version: &str,
+    status: http::StatusCode,
+    head: bool,
+    keep: bool,
+) -> Result<(), CoreError> {
     let reason = status.canonical_reason().unwrap_or_default();
     let body = if head {
         String::new()
     } else {
         format!("{reason}\n")
     };
-    let reply = format!(
-        "{version} {status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
-        reason.len() + 1,
-    );
-    let _ = stream.write_all(reply.as_bytes()).await;
+    let connection = match (keep, version) {
+        (false, _) => "Connection: close\r\n",
+        (true, "HTTP/1.0") => "Connection: keep-alive\r\nProxy-Connection: keep-alive\r\n",
+        _ => "",
+    };
+    let challenge = if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        "Proxy-Authenticate: Basic realm=\"sing-box\", charset=\"UTF-8\"\r\n"
+    } else {
+        ""
+    };
+    let reply=format!("{version} {status}\r\n{connection}Content-Length: {}\r\nContent-Type: text/plain; charset=utf-8\r\n{challenge}\r\n{body}",reason.len()+1);
+    stream.write_all(reply.as_bytes()).await?;
+    Ok(())
 }
 
 async fn handle_http(
@@ -521,167 +756,143 @@ async fn handle_http(
     users: &[common::User],
     source: SocketAddr,
     domain_resolver: Option<&common::DomainResolver>,
+    mut buffered: usize,
 ) -> Result<(), CoreError> {
-    // Read request head (until CRLFCRLF), bounded.
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    let head_end = loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(msg("http inbound: empty request"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        // Only rescan the possible overlap with the preceding read.
-        let start = (buf.len() - n).saturating_sub(3);
-        if let Some(pos) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
-            if start + pos + 4 <= 64 * 1024 {
-                break start + pos + 4;
+    use http::StatusCode;
+    use std::io::ErrorKind;
+    loop {
+        // transport/http/server_conn.go sets one deadline per request
+        // (not per read), then clears it before the CONNECT handoff.
+        let head = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_http_request(&mut stream, buffered, HTTP_HEAD_LIMIT),
+        )
+        .await
+        .map_err(|_| msg("http inbound: request timeout"))?;
+        let (buf, head_end) = match head {
+            Ok(head) => head,
+            Err(err) => {
+                let status = match err.kind() {
+                    ErrorKind::FileTooLarge => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
+                    _ => return Err(err.into()),
+                };
+                http_reject(&mut stream, "HTTP/1.1", status, false, false).await?;
+                return Err(err.into());
             }
-        }
-        if buf.len() >= 64 * 1024 {
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let mut lines = head.lines();
+        let (method, uri, version) = request_line(lines.next().unwrap_or_default().as_bytes())
+            .ok_or_else(|| msg("http inbound: invalid request line"))?;
+        let Some(fields) = request_fields(lines, version) else {
             http_reject(
                 &mut stream,
                 "HTTP/1.1",
-                http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                StatusCode::BAD_REQUEST,
+                false,
                 false,
             )
-            .await;
-            return Err(msg("http inbound: head too large"));
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let mut lines = head.lines();
-    let request_line = lines
-        .next()
-        .ok_or_else(|| msg("http inbound: no request line"))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let uri = parts.next().unwrap_or("");
-    let version = match parts.next() {
-        Some(v @ ("HTTP/1.0" | "HTTP/1.1")) if !uri.is_empty() && parts.next().is_none() => v,
-        _ => {
-            http_reject(
-                &mut stream,
-                "HTTP/1.1",
-                http::StatusCode::BAD_REQUEST,
-                false,
-            )
-            .await;
-            return Err(msg("http inbound: invalid request line"));
-        }
-    };
-    let head_only = method == "HEAD";
-    let mut auth_user: Option<String> = None;
-    if !users.is_empty() {
-        let ok = lines.any(|line| {
-            let Some((name, value)) = line.split_once(':') else {
-                return false;
-            };
-            if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
-                return false;
-            }
-            match basic_auth_user(value.trim(), users) {
-                Some(matched) => {
-                    auth_user = matched;
-                    true
-                }
-                None => false,
-            }
-        });
-        if !ok {
-            stream
-                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            return Err(msg("http inbound: auth required"));
-        }
-    }
-    let connect = method.eq_ignore_ascii_case("CONNECT");
-    let (host, port, leftover) = if connect {
-        let Ok(authority) = uri.parse::<http::uri::Authority>() else {
-            http_reject(&mut stream, version, http::StatusCode::BAD_REQUEST, false).await;
-            return Err(msg("http inbound: invalid CONNECT target"));
-        };
-        if authority.host().is_empty()
-            || uri.contains('@')
-            || (uri
-                .rsplit_once(':')
-                .is_some_and(|(_, port)| !port.contains(']') && !port.is_empty())
-                && authority.port_u16().is_none())
-        {
-            http_reject(&mut stream, version, http::StatusCode::BAD_REQUEST, false).await;
-            return Err(msg("http inbound: invalid CONNECT authority"));
-        }
-        let (h, p) = split_host_port(uri, 443);
-        (h, if p == 0 { 443 } else { p }, Vec::new())
-    } else {
-        // absolute-form: http://host[:port]/path -> origin-form rewrite
-        let Some(rest) = uri
-            .strip_prefix("http://")
-            .filter(|s| !s.is_empty() && !s.starts_with('/'))
-        else {
-            http_reject(
-                &mut stream,
-                version,
-                http::StatusCode::BAD_REQUEST,
-                head_only,
-            )
-            .await;
-            return Err(msg("http inbound: expected absolute-form or CONNECT"));
-        };
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let (h, p) = split_host_port(authority, 80);
-        let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
-        for line in head.lines().skip(1) {
-            if line.to_ascii_lowercase().starts_with("proxy-") {
-                continue;
-            }
-            rewritten.push_str(line);
-            rewritten.push_str("\r\n");
-        }
-        rewritten.push_str("\r\n");
-        (h, p, rewritten.into_bytes())
-    };
-    let source = match super::accept::forwarded_source_from_head(
-        &head,
-        source,
-        &engine.forwarded_policy(),
-    ) {
-        Some(addr) if addr.port() == 0 => SocketAddr::new(addr.ip(), source.port()),
-        Some(addr) => addr,
-        None => source,
-    };
-    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), auth_user);
-    set_domain_resolver(&mut target, domain_resolver);
-    let mut prefix = leftover;
-    if buf.len() > head_end {
-        prefix.extend_from_slice(&buf[head_end..]);
-    }
-    if connect {
-        // transport/http/server_conn.go serveConnect acknowledges the tunnel
-        // before routing. Later failures close it without an HTTP error body.
-        stream
-            .write_all(format!("{version} 200 Connection established\r\n\r\n").as_bytes())
             .await?;
-    }
-    relay_with_failure(
-        engine,
-        stream,
-        target,
-        prefix,
-        |s| async move { Ok(s) },
-        move |mut s, _, _| async move {
-            if connect {
-                common::stream::reset_tcp_on_drop(&s);
-            } else {
-                http_reject(&mut s, version, http::StatusCode::BAD_GATEWAY, head_only).await;
+            return Err(msg("http inbound: invalid headers"));
+        };
+        let head_only = method == "HEAD";
+        let auth = fields.auth.and_then(|v| basic_auth_user(v, users));
+        let connect = method == "CONNECT";
+        let missing_target = if connect {
+            uri.starts_with(':') || uri.starts_with('/')
+        } else {
+            !uri.strip_prefix("http://")
+                .or_else(|| uri.strip_prefix("ws://"))
+                .is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
+        };
+        let status = if !users.is_empty() && auth.is_none() {
+            Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        } else if missing_target {
+            Some(StatusCode::BAD_REQUEST)
+        } else {
+            None
+        };
+        if let Some(status) = status {
+            let keep = fields.keep && !fields.chunked && fields.length.is_none_or(|v| v == "0");
+            http_reject(&mut stream, version, status, head_only, keep).await?;
+            if !keep {
+                return Err(msg("http inbound: request rejected"));
             }
-            Ok(s)
-        },
-    )
-    .await
+            buffered = buf.len() - head_end;
+            stream = prefixed(buf[head_end..].to_vec(), stream);
+            continue;
+        }
+        let auth_user = auth.flatten();
+        let (host, port, leftover) = if connect {
+            let (h, p) = split_host_port(uri, 443);
+            (h, if p == 0 { 443 } else { p }, Vec::new())
+        } else {
+            let rest = uri
+                .split_once("://")
+                .ok_or_else(|| msg("http inbound: no authority"))?
+                .1;
+            let (authority, path) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, "/"),
+            };
+            let (h, p) = split_host_port(authority, 80);
+            let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
+            for line in head.lines().skip(1).take_while(|line| !line.is_empty()) {
+                if !line.to_ascii_lowercase().starts_with("proxy-") {
+                    rewritten.push_str(line);
+                    rewritten.push_str("\r\n");
+                }
+            }
+            rewritten.push_str("\r\n");
+            (h, p, rewritten.into_bytes())
+        };
+        let source = match super::accept::forwarded_source_from_head(
+            &head,
+            source,
+            &engine.forwarded_policy(),
+        ) {
+            Some(addr) if addr.port() == 0 => SocketAddr::new(addr.ip(), source.port()),
+            Some(addr) => addr,
+            None => source,
+        };
+        let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), auth_user);
+        set_domain_resolver(&mut target, domain_resolver);
+        let mut prefix = leftover;
+        if buf.len() > head_end {
+            prefix.extend_from_slice(&buf[head_end..]);
+        }
+        if connect {
+            // transport/http/server_conn.go serveConnect acknowledges the tunnel
+            // before routing. Later failures close it without an HTTP error body.
+            stream
+                .write_all(format!("{version} 200 Connection established\r\n\r\n").as_bytes())
+                .await?;
+        }
+        return relay_with_failure(
+            engine,
+            stream,
+            target,
+            prefix,
+            |s| async move { Ok(s) },
+            move |mut s, _, _| async move {
+                if connect {
+                    common::stream::reset_tcp_on_drop(&s);
+                } else {
+                    http_reject(
+                        &mut s,
+                        version,
+                        http::StatusCode::BAD_GATEWAY,
+                        head_only,
+                        false,
+                    )
+                    .await?;
+                }
+                Ok(s)
+            },
+        )
+        .await;
+    }
 }
 
 pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {

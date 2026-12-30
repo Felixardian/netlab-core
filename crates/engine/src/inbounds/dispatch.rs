@@ -128,6 +128,7 @@ impl Engine {
                     tls,
                     domain_resolver,
                     versions,
+                    quic,
                     ..
                 } => {
                     let has_tls = tls.as_ref().is_some_and(|t| t.enabled);
@@ -145,7 +146,10 @@ impl Engine {
                         )
                         .await?;
                         if negotiated.as_deref() == Some("h2") {
-                            server::handle_http_h2(engine, stream, &tag, source, users).await
+                            proto::inbound::http::handle_http_h2_options(
+                                engine, stream, &tag, source, users, quic,
+                            )
+                            .await
                         } else {
                             mixed::handle_http_inbound(
                                 engine,
@@ -159,10 +163,23 @@ impl Engine {
                         }
                     } else if versions.contains(&2) && !versions.contains(&1) {
                         // h2c prior knowledge.
-                        server::handle_http_h2(engine, stream, &tag, source, users).await
+                        proto::inbound::http::handle_http_h2_options(
+                            engine, stream, &tag, source, users, quic,
+                        )
+                        .await
                     } else {
-                        // Plaintext [1,2]: h2c upgrade is not
-                        // implemented; HTTP/1.1 only (deviation).
+                        if versions.contains(&2) {
+                            return mixed::handle_http_versions(
+                                engine,
+                                stream,
+                                &tag,
+                                users,
+                                source,
+                                domain_resolver.as_ref(),
+                                quic,
+                            )
+                            .await;
+                        }
                         mixed::handle_http_inbound(
                             engine,
                             stream,
@@ -480,12 +497,15 @@ impl Engine {
                     let (stream, alpn) = server::accept_tls_alpn(
                         stream,
                         tls.as_ref().map(|t| &t.inner),
-                        &["h2"],
+                        &["h2", "http/1.1"],
                         "naive inbound",
                     )
                     .await?;
                     if alpn.as_deref() != Some("h2") {
-                        return Err(msg("naive inbound: h2 ALPN required"));
+                        return proto::inbound::naive::handle_naive_h1(
+                            engine, stream, &tag, source, users,
+                        )
+                        .await;
                     }
                     server::handle_naive_h2(engine, stream, &tag, source, users).await
                 }

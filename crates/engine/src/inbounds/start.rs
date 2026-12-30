@@ -1181,6 +1181,9 @@ impl Engine {
                     drop(stream);
                     continue;
                 };
+                // Go TCPListener accepts with TCP_NODELAY. Do not leave the
+                // second SOCKS reply queued when the handshake resets TCP.
+                let _ = stream.set_nodelay(true);
                 // redirect: SO_ORIGINAL_DST; tproxy: local addr
                 // is the original destination (protocol/redirect).
                 let local = match &inbound.kind {

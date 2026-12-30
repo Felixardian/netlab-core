@@ -192,7 +192,9 @@ pub(super) async fn hy2_connection_raw(
                 };
                 let Ok((session_id, message)) = crate::outbound::quic::hy2_udp_unpack(&datagram)
                 else {
-                    continue;
+                    // sing-quic/hysteria2/service_packet.go loopMessages.
+                    conn.close(quinn::VarInt::from_u32(0), b"");
+                    return;
                 };
                 let Some(message) = fragments.feed(session_id, message) else {
                     continue;
@@ -743,55 +745,63 @@ pub(super) async fn hy2_h3_request(
         .find(|(n, _)| n == ":method")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    if method == "POST" && path == "/auth" {
-        let presented = headers
+    // sing-quic/hysteria2/service.go ServeHTTP. Invalid credentials,
+    // authority or a disallowed bandwidth mode use the configured decoy.
+    let field = |key: &str| {
+        headers
             .iter()
-            .find(|(n, _)| n == "hysteria-auth")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        let matched = users.iter().find(|u| u.password == presented);
-        match matched {
-            Some(user) => {
-                *auth.lock().await = Some((!user.name.is_empty()).then(|| user.name.clone()));
-                // Bandwidth negotiation (sing-quic
-                // hysteria2/server.go): switch this
-                // connection's sender to Brutal at the
-                // negotiated rate (brutal_debug logs through
-                // the inbound logger), advertise our receive
-                // rate back. Set before the 233 response so
-                // proxied traffic already rides Brutal.
-                let (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug) = bandwidth;
-                let client_cc_rx = headers
-                    .iter()
-                    .find(|(n, _)| n == "hysteria-cc-rx")
-                    .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                if let Some(bps) =
-                    hy2_server_brutal_bps(up_mbps, client_cc_rx, ignore_client_bandwidth)
-                {
-                    brutal.set_brutal(bps, brutal_debug);
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let (up, down, ignore, debug) = bandwidth;
+    let rx = field("hysteria-cc-rx").parse::<u64>().unwrap_or(0);
+    let auth_request = method == "POST"
+        && path.split('?').next() == Some("/auth")
+        && field(":authority") == "hysteria";
+    let mut auto = down == 0 && ignore;
+    let accepted = if auth_request {
+        let mut state = auth.lock().await;
+        if state.is_some() {
+            true
+        } else if let Some(user) = users.iter().find(|u| u.password == field("hysteria-auth")) {
+            if down > 0 && ignore && rx == 0 {
+                false
+            } else {
+                *state = Some((!user.name.is_empty()).then(|| user.name.clone()));
+                if !auto && rx > 0 {
+                    if let Some(bps) = hy2_server_brutal_bps(up, rx, false) {
+                        brutal.set_brutal(bps, debug);
+                    }
+                } else {
+                    auto = true;
                 }
-                let cc_rx = hy2_server_cc_rx(down_mbps).to_string();
-                let response = h3_response(
-                    233,
-                    &[
-                        ("hysteria-udp", "true"),
-                        ("hysteria-cc-rx", &cc_rx),
-                        ("hysteria-padding", "padding"),
-                    ],
-                    b"",
-                );
-                send.write_all(&response)
-                    .await
-                    .map_err(|e| msg(format!("quic stream write: {e}")))?;
+                true
             }
-            None => {
-                let response = h3_response(404, &[("content-length", "0")], b"");
-                send.write_all(&response)
-                    .await
-                    .map_err(|e| msg(format!("quic stream write: {e}")))?;
-            }
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if accepted {
+        let cc_rx = if auto {
+            "auto".to_owned()
+        } else {
+            hy2_server_cc_rx(down).to_string()
+        };
+        let response = h3_response(
+            233,
+            &[
+                ("hysteria-udp", "true"),
+                ("hysteria-cc-rx", &cc_rx),
+                ("hysteria-padding", "padding"),
+            ],
+            b"",
+        );
+        send.write_all(&response)
+            .await
+            .map_err(|e| msg(format!("quic stream write: {e}")))?;
     } else if let Some(masquerade) = masquerade {
         // option/hysteria2.go masquerade: string serves
         // status_code/headers/content, file serves directory,

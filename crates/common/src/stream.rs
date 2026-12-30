@@ -181,6 +181,7 @@ where
 /// deliberate, behaviour-preserving widening (counting
 /// stays per-chunk live, force-close stays an error).
 pub struct TransparentStream {
+    pending_handshake: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     inner: BoxStream,
     prefix: std::collections::VecDeque<u8>,
     /// Counters incremented per byte read (download).
@@ -199,6 +200,7 @@ pub struct TransparentStream {
 impl TransparentStream {
     fn new(inner: BoxStream) -> Self {
         TransparentStream {
+            pending_handshake: None,
             inner,
             prefix: std::collections::VecDeque::new(),
             read_counters: Vec::new(),
@@ -251,8 +253,32 @@ impl TransparentStream {
     }
 }
 
+/// sing/common/network.CloseOnHandshakeFailure. The decoder may consume
+/// the stream even on error, so arm the reset before transferring ownership.
+/// Call the returned closure on handoff. Never set linger on a shared underlay.
+#[must_use = "invoke the completion closure when the handshake is handed off"]
+pub fn pending_handshake(inner: BoxStream) -> (BoxStream, impl FnOnce()) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let pending = Arc::new(AtomicBool::new(true));
+    let mut stream = TransparentStream::new(inner);
+    stream.pending_handshake = Some(pending.clone());
+    (Box::pin(stream), move || {
+        pending.store(false, Ordering::Release)
+    })
+}
+
 impl Drop for TransparentStream {
     fn drop(&mut self) {
+        if self
+            .pending_handshake
+            .as_ref()
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire))
+        {
+            reset_tcp_on_drop(&self.inner);
+        }
         if let Some(on_drop) = self.on_drop.take() {
             on_drop();
         }

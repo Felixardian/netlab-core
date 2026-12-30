@@ -51,7 +51,9 @@ async fn socks_route_and_block_have_distinct_failure_replies() {
                 .unwrap();
             let mut response = Vec::new();
             client.read_to_end(&mut response).await.unwrap();
-            assert_eq!(response, [0, 91, 0, 0, 0, 0, 0, 0]);
+            // sing/socks4.WriteResponse omits the invalid address slice.
+            assert_eq!(response.len(), 4);
+            assert_eq!(response, [0, 91, 0, 0]);
         }
     })
     .await
@@ -134,4 +136,81 @@ fn default_handshake_and_tor_options_are_checked() {
     assert!(option::parse(r#"{"inbounds":[{"type":"shadowtls","version":1,"handshake":{"server":"127.0.0.1","server_port":7}}]}"#).is_ok());
     assert!(option::parse(r#"{"outbounds":[{"type":"tor","network":"udp"}]}"#).is_err());
     assert!(option::parse(r#"{"outbounds":[{"type":"tor"}]}"#).is_ok());
+}
+
+/// Compare exact payload and the TCP terminal event independently.
+async fn exchange(addr: SocketAddr, request: &[u8], reset: bool) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        let end = client.read_to_end(&mut response).await;
+        if reset {
+            assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        } else {
+            end.unwrap();
+        }
+        response
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn socks4_boundaries_and_early_failure() {
+    let (_engine, addr) = start("").await;
+    for domain in [false, true] {
+        let mut request = if domain {
+            vec![4, 1, 0, 7, 0, 0, 0, 1, 0]
+        } else {
+            vec![4, 1, 0, 7, 127, 0, 0, 1]
+        };
+        request.extend([b'x'; 255]);
+        request.push(0);
+        assert_eq!(exchange(addr, &request, false).await, [0, 91, 0, 0]);
+        *request.last_mut().unwrap() = b'x';
+        assert!(exchange(addr, &request, true).await.is_empty());
+    }
+    assert_eq!(
+        exchange(addr, &[4, 2, 0, 7, 127, 0, 0, 1, 0], true).await,
+        [0, 91, 0, 0]
+    );
+}
+
+#[tokio::test]
+async fn socks5_method_and_request_order() {
+    let (_engine, addr) = start("").await;
+    for greeting in [vec![5, 0], vec![5, 1, 1], vec![5, 1, 2], vec![5, 1, 128]] {
+        let req = [greeting, vec![5, 1, 77, 1, 127, 0, 0, 1, 0, 7]].concat();
+        assert_eq!(
+            exchange(addr, &req, false).await,
+            [5, 0, 5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+        );
+    }
+    assert_eq!(exchange(addr, &[5, 1, 0, 5, 2, 0, 9], true).await, [5, 0]);
+    assert_eq!(
+        exchange(addr, &[5, 1, 0, 5, 2, 0, 1, 127, 0, 0, 1, 0, 7], true).await,
+        [5, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+#[tokio::test]
+async fn http_large_headers_and_parser_errors() {
+    let (_engine, addr) = start("").await;
+    let mut input = b"CONNECT 127.0.0.1:7 HTTP/1.1\r\nX: ".to_vec();
+    input.resize(1 << 20, b'x');
+    input.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(
+        exchange(addr, &input, true).await,
+        b"HTTP/1.1 200 Connection established\r\n\r\n"
+    );
+    for header in [
+        "missing-colon",
+        "Host: a\r\nHost: b",
+        "Content-Length: x",
+        "X: bad\x00value",
+    ] {
+        let wire = format!("CONNECT 127.0.0.1:7 HTTP/1.1\r\n{header}\r\n\r\n");
+        assert_eq!(exchange(addr,wire.as_bytes(),false).await,b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Request\n");
+    }
 }

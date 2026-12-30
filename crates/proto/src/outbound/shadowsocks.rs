@@ -1455,7 +1455,7 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
                 let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
                 let now = runtime::unix_now_secs();
                 if now.abs_diff(epoch) > 30 {
-                    continue;
+                    return Err(msg("shadowsocks 2022: bad timestamp"));
                 }
                 let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
                 found = Some((index, dec, offset + 11 + 16, {
@@ -1505,23 +1505,11 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
     let initial_payload = variable[used + 2 + padding_len..].to_vec();
     let leftover_cipher = buffered[consumed..].to_vec();
 
-    // Response: salt + fixed(type1, ts, request salt, varlen=0)
-    // + variable(empty) chunks, then app data.
+    // shadowaead_2022/service.go writeResponse is lazy. A failed dial
+    // or a silent upstream must not generate a synthetic empty response.
     let (_, psk_list, _) = ss2022_psk_list(method, &passwords[index])?;
     let last_psk = psk_list.last().unwrap().clone();
-    let resp_salt = random_bytes(key_len);
-    let enc = ss2022_cipher(method, &ss2022_session_key(&last_psk, &resp_salt, key_len));
-    let now = runtime::unix_now_secs();
-    let mut fixed = vec![1u8];
-    fixed.extend_from_slice(&now.to_be_bytes());
-    fixed.extend_from_slice(&salt);
-    fixed.extend_from_slice(&0u16.to_be_bytes());
-    let mut response = resp_salt.clone();
-    response.extend_from_slice(&enc.encrypt(&nonce(0, 12), &fixed));
-    response.extend_from_slice(&enc.encrypt(&nonce(1, 12), &[]));
-    let mut counter = 2u64;
-    stream.write_all(&response).await?;
-
+    let method = method.to_owned();
     let stream = prepend(leftover_cipher, stream);
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -1542,7 +1530,25 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
         let _ = app_wr.shutdown().await;
     });
     runtime::spawn_scoped(async move {
-        let mut buf = [0u8; 0x3FFF];
+        let mut first = vec![0; 0x3fff];
+        let Ok(n @ 1..) = app_rd.read(&mut first).await else {
+            let _ = wr.shutdown().await;
+            return;
+        };
+        let mut response = random_bytes(key_len);
+        let enc = ss2022_cipher(&method, &ss2022_session_key(&last_psk, &response, key_len));
+        let mut fixed = vec![1u8];
+        fixed.extend_from_slice(&runtime::unix_now_secs().to_be_bytes());
+        fixed.extend_from_slice(&salt);
+        fixed.extend_from_slice(&(n as u16).to_be_bytes());
+        response.extend_from_slice(&enc.encrypt(&nonce(0, 12), &fixed));
+        response.extend_from_slice(&enc.encrypt(&nonce(1, 12), &first[..n]));
+        if wr.write_all(&response).await.is_err() {
+            return;
+        }
+        let mut counter = 2u64;
+        let mut buf = first;
+
         loop {
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,

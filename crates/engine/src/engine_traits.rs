@@ -15,6 +15,9 @@ impl DialContext for Engine {
         self.options.experimental.x_forwarded_for.clone()
     }
 
+    fn inbound_replay(&self) -> Option<&adapter::InboundReplay> {
+        Some(&self.proto_cache.inbound_replay)
+    }
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
         self.options.route.default_domain_resolver.clone()
     }
