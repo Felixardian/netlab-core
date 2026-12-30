@@ -994,6 +994,13 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     "shadowtls inbound: unknown wildcard_sni: {wildcard_sni}"
                 )));
             }
+            // protocol/shadowtls/inbound.go creates a service with a default
+            // handshake. An SNI map alone cannot serve unmatched names.
+            if matches!(wildcard_sni.as_str(), "" | "off")
+                && handshake.as_ref().is_none_or(|(host, _)| host.is_empty())
+            {
+                return Err(invalid("shadowtls inbound: missing default handshake"));
+            }
             InboundKind::ShadowTls {
                 listen: parse_listen(obj, "shadowtls inbound")?,
                 version,

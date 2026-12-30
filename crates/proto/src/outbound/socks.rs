@@ -123,9 +123,6 @@ pub async fn socks5_client_handshake_cmd(
     if head[0] != 0x05 || head[2] != 0x00 {
         return Err(msg("socks5: bad reply version/reserved"));
     }
-    if head[1] != 0x00 {
-        return Err(msg(format!("socks5: connect reply {}", head[1])));
-    }
     let bind_host = match head[3] {
         0x01 => {
             let mut ip = [0u8; 4];
@@ -147,7 +144,12 @@ pub async fn socks5_client_handshake_cmd(
         _ => return Err(msg("socks5: bad address type in reply")),
     };
     let mut bind_port = [0u8; 2];
+    // sing protocol/socks/handshake.go consumes the entire response first.
+    // Leaving BND.ADDR and BND.PORT unread can reset a rejecting peer.
     stream.read_exact(&mut bind_port).await?;
+    if head[1] != 0x00 {
+        return Err(msg(format!("socks5: connect reply {}", head[1])));
+    }
     Ok(UdpAddr::new(bind_host, u16::from_be_bytes(bind_port)))
 }
 
@@ -169,6 +171,16 @@ mod tests {
             socks5_client_handshake_cmd(&mut stream, None, None, "example.com", 443, 0x01).await;
         task.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn socks5_refusal_consumes_the_bind_address() {
+        let full = scripted(vec![5, 0, 5, 5, 0, 1, 127, 0, 0, 1, 0, 0]).await;
+        assert!(matches!(full, Err(CoreError::Msg(message)) if message.ends_with("reply 5")));
+        let short = scripted(vec![5, 0, 5, 5, 0, 1, 127]).await;
+        assert!(
+            matches!(short, Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
     }
 
     #[tokio::test]

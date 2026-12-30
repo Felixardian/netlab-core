@@ -358,6 +358,23 @@ pub fn prefixed_stream(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
     Box::pin(stream)
 }
 
+/// Match sing common/network/handshake.go on a failed handshake without a
+/// protocol failure reporter. Only reset the accepted TCP stream itself.
+/// A transport or logical stream may share its underlying socket.
+pub fn reset_tcp_on_drop(mut stream: &BoxStream) {
+    loop {
+        let inner = stream.as_ref().get_ref().as_any();
+        if let Some(tcp) = inner.downcast_ref::<tokio::net::TcpStream>() {
+            let _ = tcp.set_zero_linger();
+            return;
+        }
+        let Some(wrapper) = inner.downcast_ref::<TransparentStream>() else {
+            return;
+        };
+        stream = &wrapper.inner;
+    }
+}
+
 /// Traffic-counting + force-close wrapper the relay can
 /// splice through (official trafficcontrol tracker).
 /// `upload` counters count bytes written to the stream,

@@ -1362,7 +1362,6 @@ fn parse_outbound_kind(
                 "extra_args",
                 "data_directory",
                 "torrc",
-                "network",
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "tor outbound")?;

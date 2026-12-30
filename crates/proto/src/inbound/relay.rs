@@ -132,10 +132,41 @@ where
     .await
 }
 
-/// Like `relay_routed`, with a protocol failure reply written
-/// on route reject / dial failure (socks 0x05, http 502, hy2
-/// status 1).
+/// Send at most one success or failure reply, including during sniffing.
 pub async fn relay_routed_full<F, Fut, G, Gut>(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    target: Target,
+    prefix: Vec<u8>,
+    reply_ok: F,
+    reply_err: G,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(BoxStream) -> Fut,
+    Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+    G: FnOnce(BoxStream) -> Gut,
+    Gut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+{
+    relay_with_failure(
+        engine,
+        stream,
+        target,
+        prefix,
+        reply_ok,
+        |s, _, sent| async move {
+            if sent {
+                Ok(s)
+            } else {
+                reply_err(s).await
+            }
+        },
+    )
+    .await
+}
+
+/// The error hook sees the original cause and whether the early reply ran.
+/// After sniffing it may still close a tunnel, but must not write another frame.
+pub(super) async fn relay_with_failure<F, Fut, G, Gut>(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     mut target: Target,
@@ -146,7 +177,7 @@ pub async fn relay_routed_full<F, Fut, G, Gut>(
 where
     F: FnOnce(BoxStream) -> Fut,
     Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
-    G: FnOnce(BoxStream) -> Gut,
+    G: FnOnce(BoxStream, &CoreError, bool) -> Gut,
     Gut: std::future::Future<Output = Result<BoxStream, CoreError>>,
 {
     // UDP-over-TCP magic destination (sing common/uot
@@ -213,6 +244,20 @@ where
     }
     // Inbound detour injection is handled by the caller before
     // protocol parsing; here target.inbound is already final.
+    let mut reply_ok = Some(reply_ok);
+    // Return the original failure even when the peer already disconnected.
+    // The stream and the FnOnce are consumed only on a terminating branch.
+    macro_rules! handshake {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = reply_err(stream, &error, reply_ok.is_none()).await;
+                    return Err(error);
+                }
+            }
+        };
+    }
     if target.meta.sniffed_domain.is_none() {
         if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
             target.meta.sniffed_domain = engine.reverse_domain(ip);
@@ -227,7 +272,7 @@ where
             // per-hop timeouts. dns_hijack_timeout() is the
             // configured worst-case exchange bound (same one
             // the TUN hijack outer timeout uses).
-            let ips = tokio::time::timeout(
+            let ips = handshake!(tokio::time::timeout(
                 engine.dns_hijack_timeout(),
                 engine.resolve_domain(
                     &target.host,
@@ -238,7 +283,8 @@ where
                 ),
             )
             .await
-            .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
+            .map_err(|_| msg(format!("resolve {}: timeout", target.host)))
+            .and_then(|result| result));
             if let Some(ip) = ips.first() {
                 if target.meta.sniffed_domain.is_none() {
                     target.meta.sniffed_domain = Some(target.host.clone());
@@ -249,22 +295,19 @@ where
     }
     let mut from = 0usize;
     let mut prefix = prefix;
-    let mut reply_ok = Some(reply_ok);
-    let mut reply_err = Some(reply_err);
     let plan = loop {
-        let plan = engine.route_plan(&target, from, true)?;
+        let plan = handshake!(engine.route_plan(&target, from, true));
         // Destination override persists into later rules.
         plan.apply_override(&mut target);
         if let Some(req) = &plan.resolve {
             // Share the router's timeout, query options and address bookkeeping.
-            engine.apply_route_resolve(&mut target, req).await?;
+            handshake!(engine.apply_route_resolve(&mut target, req).await);
             from = req.rule_index + 1;
             continue;
         }
         if let Some(sniff) = &plan.sniff {
-            // Official socks/http reply success before routing;
-            // clients only send payload (to sniff) after the
-            // reply. Reply first when nothing is buffered yet.
+            // Reading a lazy SOCKS stream can commit success before dial.
+            // Clients may wait for this reply before sending their payload.
             // Deviation: vision-wrapped streams sniff padded
             // bytes and simply do not match.
             if prefix.is_empty() {
@@ -304,23 +347,11 @@ where
             .handle_hijack_dns_for_flow(prefixed(prefix, stream), &target)
             .await;
     }
-    if decision.is_reject() {
-        if let Some(reply) = reply_err.take() {
-            let _ = reply(stream).await;
-        }
-        return Err(msg("connection rejected by route rule"));
-    }
-    // Dial first, then protocol success reply (official: dial
-    // result decides the reply).
-    let mut upstream = match engine.dial_planned(&target, plan).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            if let Some(reply) = reply_err.take() {
-                let _ = reply(stream).await;
-            }
-            return Err(error);
-        }
-    };
+    let mut upstream = handshake!(if decision.is_reject() {
+        Err(msg("connection rejected by route rule"))
+    } else {
+        engine.dial_planned(&target, plan).await
+    });
     let stream = match reply_ok.take() {
         Some(reply) => reply(stream).await?,
         None => stream,
