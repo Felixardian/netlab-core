@@ -1222,6 +1222,12 @@ impl DeviceInput {
             current: Vec::new().into_iter(),
         }
     }
+    fn queued(&self) -> bool {
+        match &self.bursts {
+            Some(rx) => self.current.len() != 0 || !rx.is_empty(),
+            None => !self.single.is_empty(),
+        }
+    }
     async fn recv(&mut self) -> Option<Vec<u8>> {
         let Some(rx) = &mut self.bursts else {
             return self.single.recv().await;
@@ -1582,9 +1588,10 @@ async fn run_stack(
                 }
             }
             service_cursor = service_start + serviced;
+            let queued = ingress_rx.queued();
             for queue in 0..queue_count {
                 if let Some(engine_tcp) = tcp_engines[queue].as_mut() {
-                    engine_tcp.poll(now_ms);
+                    engine_tcp.poll_with_ingress(now_ms, queued);
                     stats.merge_tcp(&mut last_engine_stats[queue], engine_tcp.stats());
                 }
                 drain_engine(&mut tcp_engines[queue], &host_txs[queue], &stats);

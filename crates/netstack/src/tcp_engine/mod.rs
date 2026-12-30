@@ -2449,6 +2449,12 @@ impl TcpEngine {
     /// Drive timers: SYN/SYN-ACK retransmit, RTO, delayed
     /// ACK, persist probe, TLP, keepalive, state expiry.
     pub fn poll(&mut self, now_ms: u64) {
+        self.poll_with_ingress(now_ms, false);
+    }
+
+    /// A nonempty ingress queue can cover another turn in the same
+    /// clock tick. Never wait for more input or move an ACK deadline.
+    pub fn poll_with_ingress(&mut self, now_ms: u64, queued: bool) {
         self.retry_emit = false;
         // Snapshot before running timers that can remove a connection.
         let mut ids = std::mem::take(&mut self.poll_ids);
@@ -2505,6 +2511,25 @@ impl TcpEngine {
                     continue;
                 }
             }
+            // Only an in-order upload with ample credit can use a ready
+            // batch after forward progress. Leave both the timer and credit armed. An empty
+            // queue, a tick boundary or a quarter window ends the run.
+            let combine = queued
+                && self.burst_acks
+                && conn.ack_deadline_ms == Some(now_ms)
+                && conn.ack_pending >= ack_threshold(conn)
+                && conn.ack_pending < (conn.receive_capacity / 4).min(256 * 1024) as usize
+                && conn.rcv_nxt - conn.ack_pending as i64 >= ACK_RAMP_BYTES
+                && conn.ws_enabled
+                && conn.advertised_window() > conn.receive_capacity / 2
+                && conn.rx_ready_len < conn.ack_pending
+                && conn.rx_ooo.is_empty()
+                && conn.state == TcpState::Established
+                && !conn.force_ack
+                && !conn.ece_pending
+                && conn.peer_fin.is_none()
+                && !conn.fin_queued
+                && conn.tx.is_empty();
             // Delayed ACK. When data is queued, defer to
             // the emit at the end of this poll pass so the
             // segment piggybacks the ACK instead of a pure
@@ -2514,7 +2539,7 @@ impl TcpEngine {
             if let Some(deadline) = conn.ack_deadline_ms {
                 let piggyback_possible =
                     conn.tx.len() > conn.tx_sent || (conn.fin_queued && !conn.fin_sent);
-                if now_ms >= deadline && !piggyback_possible {
+                if !combine && now_ms >= deadline && !piggyback_possible {
                     self.send_ack(id, now_ms);
                 }
             }
@@ -2640,10 +2665,11 @@ impl TcpEngine {
             // Deferred delayed ACK: emit piggybacked it
             // (state cleared) or was blocked, in which
             // case the expired deadline fires a pure ACK.
-            if self
-                .conns
-                .get(&id)
-                .is_some_and(|c| c.ack_deadline_ms.is_some_and(|d| now_ms >= d))
+            if !combine
+                && self
+                    .conns
+                    .get(&id)
+                    .is_some_and(|c| c.ack_deadline_ms.is_some_and(|d| now_ms >= d))
             {
                 self.send_ack(id, now_ms);
             }
@@ -3010,6 +3036,54 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_ack_only_spans_ready_drained_turns_in_one_tick() {
+        for (next_ms, queued, drain, expected) in [
+            (20, false, true, 1),
+            (21, true, true, 1),
+            (20, true, false, 1),
+            (20, true, true, 0),
+        ] {
+            let (mut e, id, isn) = tun_established();
+            e.set_read_buffer(id, 1024 * 1024);
+            let mut seq = 1001;
+            let ack = isn.wrapping_add(1);
+            for _ in 0..8 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[7; 32768], 0),
+                    19,
+                );
+                seq += 32768;
+            }
+            assert_eq!(e.read(id, 262144, 19).len(), 262144);
+            e.poll_with_ingress(19, true);
+            assert_eq!(e.take_output().len(), 1);
+            e.input_owned(
+                client_packet(seq, ack, FLAG_ACK, 65535, &[], &[1; 4096], 0),
+                20,
+            );
+            if drain {
+                assert_eq!(e.read(id, 4096, 20).len(), 4096);
+            }
+            e.poll_with_ingress(next_ms, queued);
+            assert_eq!(e.output_len(), expected);
+            if expected == 0 {
+                assert_eq!(e.next_deadline_ms(), Some(20));
+                e.input_owned(
+                    client_packet(seq + 4096, ack, FLAG_ACK, 65535, &[], &[2; 4096], 0),
+                    20,
+                );
+                assert_eq!(e.read(id, 4096, 20).len(), 4096);
+                e.poll(20);
+                seq += 4096;
+            }
+            let out = e.take_output();
+            assert_eq!(out.len(), 1);
+            assert_eq!(parse_segment(&out[0]).unwrap().ack, seq + 4096);
+            assert_eq!(e.next_deadline_ms(), None);
+        }
     }
 
     #[test]
