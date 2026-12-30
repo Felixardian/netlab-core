@@ -612,6 +612,16 @@ impl RouteManager {
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<(), CoreError> {
+        // Unknown tags must not allocate permanent per-tag locks.
+        if !self
+            .options
+            .route
+            .rule_sets
+            .iter()
+            .any(|set| set.tags.iter().any(|t| t == tag))
+        {
+            return Err(msg(format!("unknown rule-set: {tag}")));
+        }
         let gate = self
             .rule_sets_fetch_locks
             .lock()
@@ -712,6 +722,12 @@ impl RouteManager {
         if status != 200 {
             return Err(msg(format!("fetch rule-set {tag}: {status} {reason}")));
         }
+        // route/rule/rule_set_remote.go only replaces a nonempty validator.
+        let response_etag = if response_etag.is_empty() {
+            etag
+        } else {
+            response_etag
+        };
         let rules = self.parse_rule_set_content(&format, &body)?;
         // Reject metadata that would flip DNS legacy mode
         // before persisting or installing it
@@ -723,7 +739,8 @@ impl RouteManager {
             // Atomic cache write (temp + rename in the same
             // directory): a crash mid-write must not leave a
             // truncated cache the next start seeds from.
-            // Failures are logged, not swallowed.
+            // The disk cache is part of the update transaction. Publish
+            // neither rules nor validator if the primary write failed.
             let write_atomic = |target: &str, bytes: &[u8]| -> std::io::Result<()> {
                 if let Some(parent) = std::path::Path::new(target).parent() {
                     if !parent.as_os_str().is_empty() {
@@ -731,16 +748,16 @@ impl RouteManager {
                     }
                 }
                 let tmp = format!("{target}.tmp-{}", std::process::id());
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(&tmp, target)
+                let result =
+                    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, target));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                result
             };
-            if let Err(error) = write_atomic(&cache, &body) {
-                self.log_tagged(
-                    common::LogLevel::Warn,
-                    "router",
-                    format!("rule-set {tag} cache write failed: {error}"),
-                );
-            } else if !response_etag.is_empty() {
+            write_atomic(&cache, &body)
+                .map_err(|e| msg(format!("save rule-set {tag} cache file: {e}")))?;
+            if !response_etag.is_empty() {
                 if let Err(error) = write_atomic(&format!("{cache}.etag"), response_etag.as_bytes())
                 {
                     self.log_tagged(
