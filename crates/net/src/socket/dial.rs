@@ -114,8 +114,9 @@ where
 
 /// Generic staggered address race behind [`connect_tcp_any`],
 /// split out so the timing/cancellation semantics are testable
-/// without real sockets. Duplicate addresses are attempted
-/// once, first occurrence wins (input order is preserved).
+/// without real sockets. As in sing/common/network/multi.go, start one
+/// attempt per candidate, even when the resolver repeats an address.
+/// Independent callers must never share a TCP connection.
 /// On success the losing attempts are aborted *and awaited*,
 /// so no socket/future outlives the call; dropping this
 /// future likewise aborts every in-flight attempt (JoinSet
@@ -132,13 +133,7 @@ where
     F: FnMut(SocketAddr) -> Fut,
     Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
 {
-    let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
-    for addr in &addrs {
-        if !unique.contains(addr) {
-            unique.push(*addr);
-        }
-    }
-    if unique.is_empty() {
+    if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no addresses to connect to",
@@ -149,7 +144,7 @@ where
     let mut next = 0usize;
     macro_rules! spawn_next {
         () => {{
-            let addr = unique[next];
+            let addr = addrs[next];
             let index = next;
             next += 1;
             let fut = attempt(addr);
@@ -167,7 +162,7 @@ where
             // spawns the next one below, so this is terminal).
             break;
         }
-        let joined = if next < unique.len() {
+        let joined = if next < addrs.len() {
             tokio::select! {
                 joined = set.join_next() => joined,
                 _ = tokio::time::sleep_until(deadline) => {
@@ -193,7 +188,7 @@ where
                 // A failed attempt frees its slot at once: do
                 // not make the next address wait out the
                 // stagger behind an already-dead attempt.
-                if next < unique.len() {
+                if next < addrs.len() {
                     spawn_next!();
                     deadline = tokio::time::Instant::now() + delay;
                 }
@@ -204,7 +199,7 @@ where
             // wedge the race.
             Some(Err(_)) => {
                 panicked += 1;
-                if next < unique.len() {
+                if next < addrs.len() {
                     spawn_next!();
                     deadline = tokio::time::Instant::now() + delay;
                 }
@@ -213,6 +208,9 @@ where
         }
     }
     failures.sort_by_key(|(index, _, _)| *index);
+    // Repeated attempts must not duplicate the same diagnostic.
+    let mut seen = std::collections::HashSet::new();
+    failures.retain(|(_, addr, error)| seen.insert((*addr, error.to_string())));
     address_errors(failures, panicked)
 }
 
@@ -847,5 +845,34 @@ mod beta6 {
         .unwrap();
         assert_eq!(result, "b");
         assert_eq!(t.elapsed(), Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod batch112 {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn batch112_duplicate_targets_are_independent() {
+        let addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let run = || async {
+            let mut times = vec![];
+            let clock = tokio::time::Instant::now();
+            let result = race_connect(vec![addr, addr], Duration::from_millis(25), |_| {
+                times.push(clock.elapsed().as_millis());
+                let number = times.len();
+                async move {
+                    if number == 1 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        return Err(io::Error::other("slow"));
+                    }
+                    Ok(number)
+                }
+            })
+            .await;
+            assert_eq!(times, [0, 25]);
+            assert_eq!(result.unwrap(), 2);
+        };
+        tokio::join!(run(), run());
     }
 }
