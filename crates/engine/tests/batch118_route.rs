@@ -162,3 +162,39 @@ fn nonterminal_resume_and_default() {
     assert_eq!(ip.decision, Some(RouteDecision::Outbound("first".into())));
     assert!(ip.sniff.is_none() && ip.resolve.is_none());
 }
+
+fn error(config: Value) -> String {
+    option::parse(&config.to_string()).unwrap_err().to_string()
+}
+
+#[test]
+fn nested_leaves_require_conditions_even_under_inversion() {
+    for leaf in [
+        json!({}),
+        json!({"invert":true}),
+        json!({"ip_version":0}),
+        json!({"domain_match_strategy":"as_is"}),
+        json!({"domain":[]}),
+        json!({"network_is_expensive":false}),
+    ] {
+        let config = json!({"route":{"rules":[{"type":"logical","mode":"and","action":"reject",
+ "rules":[{"network":"tcp"},{"type":"logical","mode":"or","rules":[leaf]}]}]}});
+        let message = error(config);
+        assert!(
+            message.contains("missing conditions"),
+            "{leaf} => {message}"
+        );
+    }
+    for sub in [
+        json!({"port":1,"action":""}),
+        json!({"port":1,"outbound":null}),
+        json!({"port":1,"no_drop":false}),
+    ] {
+        let config = json!({"route":{"rules":[{"type":"logical","mode":"and","action":"reject","rules":[sub]}]}});
+        assert!(error(config).contains("not supported in nested rules"));
+    }
+    // Top-level action-only rules and port zero remain valid.
+    engine(
+        json!({"route":{"rules":[{"action":"sniff"},{"type":"logical","mode":"and","rules":[{"port":0}],"action":"reject"}]}}),
+    );
+}

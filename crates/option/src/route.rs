@@ -581,15 +581,10 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             } else {
                 parse_action(obj)?
             };
-            // Official DefaultRule.IsValid compares the whole
-            // rule incl. action: action-only rules (sniff,
-            // route-options) are valid.
-            if conditions.is_empty()
-                && !nested
-                && action == RuleAction::default()
-                && get_str(obj, "action").is_none()
-            {
-                return Err(invalid("empty route rule"));
+            // option/rule.go DefaultRule.IsValid ignores invert. An action
+            // makes a top-level rule valid, but children are match-only.
+            if nested && conditions.is_empty() {
+                return Err(invalid("nested route rule: missing conditions"));
             }
             Ok(Rule::Default {
                 conditions: Box::new(conditions),

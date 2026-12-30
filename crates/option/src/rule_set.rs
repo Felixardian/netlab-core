@@ -153,10 +153,9 @@ pub(crate) fn parse_conditions(
             unmatchable.join(", ")
         )));
     }
-    // SBR domain_match_strategy: sniffing is not wired, so only the
-    // strategies equivalent to current behavior (host as-is / FQDN)
-    // are accepted; sniffhost strategies error explicitly.
-    let domain_match_strategy = get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty());
+    // option/types.go: explicit as_is is the zero value, like omission.
+    let domain_match_strategy =
+        get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty() && v != "as_is");
     if let Some(strategy) = &domain_match_strategy {
         if !matches!(
             strategy.as_str(),
