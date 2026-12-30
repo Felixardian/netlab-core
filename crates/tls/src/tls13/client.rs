@@ -137,8 +137,11 @@ pub async fn dial_tls13(
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
 ) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
     let use_ech = tls.ech.as_ref().is_some_and(|e| e.enabled);
-    let chrome_ech = if use_ech || tls.reality.as_ref().is_some_and(|r| r.enabled) {
-        let (_, prepared) = crate::tls_dispatch::resolve_for_handshake(
+    let chrome_ech = if use_ech
+        || tls.reality.as_ref().is_some_and(|r| r.enabled)
+        || tls.utls.as_ref().is_some_and(|u| u.enabled)
+    {
+        let (resolved, prepared) = crate::tls_dispatch::resolve_for_handshake(
             tls,
             server,
             &crate::tls_dispatch::ResolveContext::tcp(common::current_vision_splice().is_some()),
@@ -146,6 +149,7 @@ pub async fn dial_tls13(
         if use_ech && prepared.is_none() {
             return Err(msg("tls ech: wrong backend"));
         }
+        resolved.warn_if_remapped();
         prepared
     } else {
         None
@@ -256,6 +260,20 @@ pub(crate) async fn dial_tls13_inner(
     let mut session_id_arr = [0u8; 32];
     session_id_arr.copy_from_slice(&rand_bytes(32));
     let mut ech = if let Some(config) = chrome_ech {
+        // 360_11_0 has no GREASE ECH. Keep its final GREASE/padding
+        // pair in place and let seal() fill the new slot before any write.
+        if tls
+            .utls
+            .as_ref()
+            .is_some_and(|u| u.enabled && u.fingerprint == "360")
+        {
+            let pos = shape
+                .extensions
+                .iter()
+                .rposition(|e| *e == ExtSpec::Grease)
+                .ok_or_else(|| msg("tls ech: missing 360 extension anchor"))?;
+            shape.extensions.insert(pos, ExtSpec::Type(0xfe0d));
+        }
         shape.grease_ech = None;
         Some(ChromeEch::new(config)?)
     } else {

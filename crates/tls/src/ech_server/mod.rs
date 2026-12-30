@@ -531,7 +531,7 @@ pub(crate) mod tests {
         let (key, pem, _) = ech_key_material();
         let server = ech_server_tls(key);
         let keys = parse_ech_keys(&server).unwrap();
-        for fp in ["chrome", ""] {
+        for fp in ["chrome", "", "android", "360"] {
             for alpn in [
                 vec![],
                 vec!["http/1.1".to_string()],
@@ -561,12 +561,14 @@ pub(crate) mod tests {
                 assert_eq!(hello_alpn(&outer).ok().unwrap(), expected);
                 assert_eq!(
                     ext_data(&outer, 17613).is_some(),
-                    expected.iter().any(|s| s == "h2")
+                    fp != "360" && expected.iter().any(|s| s == "h2")
                 );
-                assert_eq!(
-                    hello_u16_list(&outer, 13).ok().unwrap(),
-                    [0x403, 0x804, 0x401, 0x503, 0x805, 0x501, 0x806, 0x601]
-                );
+                assert_eq!(ext_data(&outer, 30032).is_some(), fp == "360");
+                let mut signatures = vec![0x403, 0x804, 0x401, 0x503, 0x805, 0x501, 0x806, 0x601];
+                if fp == "360" {
+                    signatures.push(0x0201);
+                }
+                assert_eq!(hello_u16_list(&outer, 13).ok().unwrap(), signatures);
                 assert_eq!(outer.cipher_suites[0] & 0x0f0f, 0x0a0a);
                 assert_eq!(
                     outer

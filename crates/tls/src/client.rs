@@ -363,6 +363,7 @@ async fn tls_wrap_alpn_inner(
         // version downgrade.
         let (stream, negotiated) = match resolved.backend {
             crate::tls_dispatch::TlsBackend::CustomTls13 => {
+                resolved.warn_if_remapped();
                 if let Some(shape) = resolved.fork_shape() {
                     crate::utls_fork::connect(stream, tls, server, &resolved, &shape).await?
                 } else {

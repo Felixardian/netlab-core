@@ -244,7 +244,7 @@ pub struct ResolvedTlsConfig {
     /// Effective ALPN offered (backend default applied).
     pub alpn: Vec<String>,
     pub fingerprint: Option<String>,
-    /// Catalogue parrot the fingerprint resolves to
+    /// Effective catalogue parrot the fingerprint resolves to
     /// (`random` = the process pick); `None` for
     /// `randomized`/no fingerprint.
     pub parrot: Option<&'static str>,
@@ -271,6 +271,26 @@ impl ResolvedTlsConfig {
                 .sni
                 .as_deref()
                 .is_none_or(|name| rustls::pki_types::DnsName::try_from(name).is_ok())
+    }
+
+    /// Called only by a dialer, never by parsing or capability checks.
+    pub(crate) fn warn_if_remapped(&self) {
+        use common::utls_catalog::{resolve_official, OfficialTarget};
+        let (Some(name), Some(actual)) = (self.fingerprint.as_deref(), self.parrot) else {
+            return;
+        };
+        let Some(OfficialTarget::Parrot(original)) = resolve_official(name) else {
+            return;
+        };
+        if original == actual {
+            return;
+        }
+        let scope = runtime::current_engine_scope();
+        if let Some(logger) = scope.as_ref().and_then(runtime::EngineScope::logger) {
+            logger.log_tagged_lazy(common::LogLevel::Warn, "tls", || {
+                format!("uTLS fingerprint {name} ({original}) is TLS 1.2-only, using {actual}")
+            });
+        }
     }
 
     /// A fixed catalogue ID only. Generated templates have no parrot.
@@ -435,11 +455,11 @@ pub(crate) fn client_name<'a>(tls: &'a TlsOptions, server: &'a str) -> &'a str {
     non_empty(&tls.server_name).unwrap_or(server)
 }
 
-/// Require a fixed profile with an actual ECH extension slot. Looking at
-/// the resolved template also covers aliases and the process-wide random pick.
+/// Verified ECH profiles. Chrome and Firefox have a GREASE slot. The
+/// 360 profile gets a dedicated slot only for an explicit static ECH offer.
 pub(crate) fn utls_ech_profile(fingerprint: &str) -> bool {
-    crate::tls13::official_parrot(fingerprint)
-        .is_some_and(|p| matches!(p.name, "chrome_133" | "firefox_148"))
+    crate::tls13::config_parrot(fingerprint)
+        .is_some_and(|p| matches!(p.name, "chrome_133" | "firefox_148" | "360_11_0"))
 }
 
 /// Resolve the wire name separately from the verification name, as in
@@ -615,14 +635,8 @@ pub(crate) fn resolve_for_handshake(
             }
         }
     }
-    // Batch 2: resolve the fingerprint to its catalogue
-    // parrot and capability-matrix conclusion. A parrot no
-    // backend fully expresses errors here, before any
-    // byte, listing the missing elements. Only Vision without
-    // REALITY still uses legacy shapes outside the catalogue.
-    let parrot = fingerprint
-        .as_deref()
-        .and_then(crate::tls13::official_parrot);
+    // Check the effective profile before writing any handshake bytes.
+    let parrot = fingerprint.as_deref().and_then(crate::tls13::config_parrot);
     let parrot_conclusion = parrot.map(|parrot| crate::utls_matrix::assess(parrot).conclusion);
     if let (Some(parrot), Some(crate::utls_matrix::Conclusion::NoneFullyExpressible)) =
         (parrot, parrot_conclusion)
@@ -754,7 +768,7 @@ pub(crate) fn resolve_for_handshake(
             || name.parse::<std::net::IpAddr>().is_ok()
         {
             problems.push(
-                "ech with utls fingerprint requires verified TCP chrome or firefox, static config and DNS SNI"
+                "ech with utls fingerprint requires verified TCP chrome, firefox or 360, static config and DNS SNI"
                     .into(),
             );
         } else if tls.alpn.iter().map(|s| s.len() + 1).sum::<usize>() > 12 * 1024 {
@@ -1018,31 +1032,39 @@ mod tests {
 
     #[test]
     fn none_parrot_fingerprints_error_listing_missing_elements() {
-        // Batch 2: official 360/android resolve to parrots
-        // no backend fully expresses; resolution errors
-        // pre-handshake listing the missing elements
-        // instead of sending an approximate shape.
+        // The original IDs still have the same fatal blockers. Both the
+        // config parser and direct dispatch must reject every raw ID.
+        use common::utls_catalog::{parrot, resolve_official, OfficialTarget};
         for fingerprint in ["360", "android"] {
-            let err = resolve_tcp(&utls(fingerprint)).unwrap_err().to_string();
+            let Some(OfficialTarget::Parrot(id)) = resolve_official(fingerprint) else {
+                panic!("{fingerprint}");
+            };
+            let raw = parrot(id).unwrap();
+            assert_eq!(
+                crate::utls_matrix::assess(raw).conclusion,
+                crate::utls_matrix::Conclusion::NoneFullyExpressible
+            );
+            let err = crate::utls_matrix::none_error(raw, fingerprint);
             assert!(
                 err.contains("cannot be fully expressed by any backend"),
                 "{fingerprint}: {err}"
             );
             assert!(err.contains("missing elements:"), "{fingerprint}: {err}");
+            if fingerprint == "360" {
+                assert!(err.contains("channel_id"), "{err}");
+            }
+            assert!(err.contains("TLS 1.2-only"), "{err}");
+            let err = resolve_tcp(&utls(id)).unwrap_err().to_string();
+            assert!(err.contains(id) && err.contains("TLS 1.2-only"), "{err}");
         }
-        let err = resolve_tcp(&utls("360")).unwrap_err().to_string();
-        assert!(err.contains("channel_id"), "{err}");
-        assert!(err.contains("TLS 1.2-only"), "{err}");
-        let err = resolve_tcp(&utls("android")).unwrap_err().to_string();
-        assert!(err.contains("TLS 1.2-only"), "{err}");
         // Neither REALITY nor a Vision transport can bypass a rejected ID.
-        let mut reality = utls("360");
+        let mut reality = utls("360_7_5");
         reality.reality = Some(RealityOptions {
             enabled: true,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             short_id: "0123456789abcdef".into(),
         });
-        for fingerprint in ["360", "android"] {
+        for fingerprint in ["360_7_5", "android_11_ok_http"] {
             reality.utls.as_mut().unwrap().fingerprint = fingerprint.into();
             for vision in [false, true] {
                 let error = resolve(&reality, "example.test", &ResolveContext::tcp(vision))
@@ -1051,7 +1073,7 @@ mod tests {
                 assert!(error.contains("TLS 1.2-only"), "{fingerprint}: {error}");
             }
         }
-        for fp in ["android", "360"] {
+        for fp in ["android_11_ok_http", "360_7_5"] {
             let err = resolve(&utls(fp), "example.com", &ResolveContext::tcp(true)).unwrap_err();
             assert!(err.to_string().contains("TLS 1.2-only"));
         }
@@ -1140,9 +1162,12 @@ mod tests {
             ("firefox", "firefox_148"),
             ("safari", "safari_26_3"),
             ("ios", "ios_14"),
+            ("360", "360_11_0"),
+            ("android", "chrome_133"),
         ] {
             let resolved = resolve_tcp(&utls(fingerprint))
                 .unwrap_or_else(|err| panic!("{fingerprint}: {err}"));
+            assert_eq!(resolved.fingerprint.as_deref(), Some(fingerprint));
             assert_eq!(resolved.parrot, Some(parrot), "{fingerprint}");
             let expected = TlsBackend::CustomTls13;
             assert_eq!(resolved.fork_profile().unwrap().name, parrot);
@@ -1326,6 +1351,8 @@ mod tests {
             "chrome_pq",
             "chrome_pq_psk",
             "firefox",
+            "360",
+            "android",
         ] {
             for alpn in [vec!["h2".to_string()], vec![]] {
                 let mut valid = options.clone();
@@ -1333,10 +1360,10 @@ mod tests {
                 valid.alpn = alpn.clone();
                 let resolved = resolve_tcp(&valid).unwrap();
                 assert_eq!(resolved.backend, TlsBackend::CustomTls13);
-                let template = if name == "firefox" {
-                    "firefox_148"
-                } else {
-                    "chrome_133"
+                let template = match name {
+                    "firefox" => "firefox_148",
+                    "360" => "360_11_0",
+                    _ => "chrome_133",
                 };
                 assert_eq!(resolved.parrot, Some(template));
                 assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
@@ -1358,9 +1385,12 @@ mod tests {
             |t: &mut TlsOptions| t.certificate_sha256.push("pin".into()),
             |t: &mut TlsOptions| t.kernel_tx = true,
         ] {
-            let mut invalid = options.clone();
-            change(&mut invalid);
-            assert!(resolve_tcp(&invalid).is_err());
+            for fp in ["chrome", "360", "android"] {
+                let mut invalid = options.clone();
+                invalid.utls.as_mut().unwrap().fingerprint = fp.into();
+                change(&mut invalid);
+                assert!(resolve_tcp(&invalid).is_err(), "{fp}");
+            }
         }
     }
 

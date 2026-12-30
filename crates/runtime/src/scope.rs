@@ -99,6 +99,7 @@ impl TimeOffsetState {
 struct EngineScopeInner {
     id: u64,
     time: TimeOffsetState,
+    logger: Option<Arc<common::Logger>>,
     cert_store: RwLock<Option<Arc<dyn CertRootsProvider>>>,
     /// Task registry + cancellation for the current engine
     /// generation; replaced on restart after a close.
@@ -143,8 +144,14 @@ impl Default for EngineScope {
 
 impl EngineScope {
     pub fn new() -> Self {
+        Self::with_logger(None)
+    }
+
+    /// Propagate the engine's own log policy to lower-level dialers.
+    pub fn with_logger(logger: Option<Arc<common::Logger>>) -> Self {
         Self {
             inner: Arc::new(EngineScopeInner {
+                logger,
                 id: {
                     static NEXT: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(1);
@@ -162,6 +169,10 @@ impl EngineScope {
                 runtime_handle: RwLock::new(None),
             }),
         }
+    }
+
+    pub fn logger(&self) -> Option<&common::Logger> {
+        self.inner.logger.as_deref()
     }
 
     /// Unique per-engine identity (registry isolation).

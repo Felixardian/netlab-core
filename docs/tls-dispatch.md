@@ -43,7 +43,7 @@ The resolver chooses a policy and determines the engine before I/O.
 | rustls | Standard TLS and ECH without a fingerprint | 1.2–1.3, ECH requires 1.3 |
 | CustomTls13 with rustls hooks | Eligible TCP profiles, including REALITY with Vision. 30 fixed IDs plus the process-wide `randomized` template | 1.3 only. Legacy offer fields do not enable another protocol. |
 | CustomTls13 with handwritten TLS | Verified static uTLS ECH, Vision without REALITY, kTLS, SNI outside rustls DNS syntax and the existing Firefox/Safari HTTP/1.1 dual-version offer | 1.3, plus the narrow dual-version exception in `handwritten_tls12` |
-| (none) | Eight TLS 1.2-only IDs including the `360` and `android` targets, and three 0x6399 IDs | Explicit configuration error. No substitution, including with Vision. |
+| (none) | Eight TLS 1.2-only IDs including `360_7_5` and `android_11_ok_http`, and three 0x6399 IDs | Raw IDs remain unsupported, including with Vision. |
 | (none) | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | TLS 1.0/1.1 support was removed (user decision): explicit resolver error on every entry (TCP, QUIC/DTLS config, server, ECH/uTLS/REALITY/Vision), minimum TLS 1.2; never silently raised to 1.2, never a downgrade retry |
 
 Version semantics: `min_version` is a floor and `max_version`
@@ -71,7 +71,7 @@ negotiated version; it is listed in the parity table as its
 own row.
 
 Known explicit-error combinations (previously silent):
-ECH+uTLS outside the verified Chrome and Firefox profiles, ECH+Vision, ECH with max < 1.3,
+ECH+uTLS outside the verified Chrome, Firefox and 360 profiles, ECH+Vision, ECH with max < 1.3,
 fingerprint/REALITY/Vision with max < 1.3, cipher_suites /
 curve_preferences on the fingerprint path, uTLS/fragment on
 the QUIC config path, disable_sni+reality, pin/root conflicts
@@ -94,10 +94,36 @@ docs/tls13-version-audit.md. Consistency matrix:
 docs/tls-parity.md.
 
 
+### Configuration aliases and upstream differences
+
+The accepted names follow sing-box `option/tls.go`. The original switch in
+`common/tls/utls_client.go::uTLSClientHelloID` and the Auto targets from
+uTLS `u_common.go` remain recorded in `common::utls_catalog::resolve_official`.
+The parser, provider overrides and dialer use `resolve_config` for two
+explicit exceptions. Both upstream profiles are limited to TLS 1.2.
+
+| Config name | Official target | Effective profile | Reason |
+|---|---|---|---|
+| `360` | `Hello360_Auto` → `360_7_5` | `360_11_0` | Same product family with a supported TLS 1.3 offer |
+| `android` | `HelloAndroid_11_OkHttp` → `android_11_ok_http` | `chrome_133` | No supported Android entry in the 41-profile catalogue. The default Chrome profile already supports ordinary TCP, REALITY and verified static ECH. |
+
+An enabled dial logs a TLS warning naming the requested alias, original ID
+and effective ID through the engine logger. Config checks stay quiet.
+`ResolvedTlsConfig.fingerprint` preserves the input and `parrot` records the
+effective ID. No failure triggers another profile or a weaker verification
+policy. The two old IDs and the other nine unsupported IDs remain blocked.
+Direct catalogue IDs are still outside the configuration enum. Plain Vision
+uses the effective templates for these two previously rejected names and keeps
+the existing transport rules.
+
 ### Static ECH with uTLS on TCP
 
-Both builds select the catalogue TLS 1.3 backend for verified Chrome 133
-and Firefox 148. All five Chrome aliases, an empty value and an omitted
+Verified Chrome 133 (including `android`), Firefox 148 and 360 11.0 use
+the handwritten TLS 1.3 path. Only a validated static ECH configuration
+adds an ECH slot to the 360 outer hello before its final GREASE and
+padding slots. The existing ECH implementation fills it before writing
+and checks acceptance. Ordinary 360 connections keep their original
+extension order without an ECH slot. All five Chrome aliases, an empty value and an omitted
 fingerprint map to Chrome Auto. A process-wide `random` pick is eligible
 only if it resolves to one of the supported profiles. The outer hello
 keeps the profile defaults when ALPN is omitted. The encrypted inner

@@ -154,7 +154,7 @@ impl Engine {
         // createPreStartedClient) already verify against this
         // engine's store. A construction error is deferred to
         // start_services (new is infallible, like logger_error).
-        let scope = runtime::EngineScope::new();
+        let scope = runtime::EngineScope::with_logger(Some(logger.clone()));
         let cert_store_error = {
             let logger = logger.clone();
             match tls::cert_store::CertificateStore::new(

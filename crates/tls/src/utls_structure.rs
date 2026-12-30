@@ -656,6 +656,16 @@ fn vision_without_reality_keeps_legacy_shapes() {
     ] {
         let legacy = shape_for(fingerprint);
         let selected = select_shape(&tls_with_fingerprint(fingerprint, false), true);
+        if matches!(fingerprint, "360" | "android") {
+            let id = if fingerprint == "360" {
+                "360_11_0"
+            } else {
+                "chrome_133"
+            };
+            let profile = common::utls_catalog::parrot(id).unwrap();
+            assert_eq!(selected.ciphers, profile.cipher_suites);
+            assert_eq!(selected.extensions, parrot_shape(profile).extensions);
+        }
         if fingerprint == "randomized" {
             // Generated shape shuffles per call; the
             // cipher/extension sets are the legacy ones.
@@ -727,8 +737,10 @@ fn batch99_reality_profiles_match_catalogue_even_with_vision() {
         "qq",
         "edge",
         "random",
+        "360",
+        "android",
     ] {
-        let parrot = crate::tls13::official_parrot(fp).unwrap();
+        let parrot = crate::tls13::config_parrot(fp).unwrap();
         let tls = tls_with_fingerprint(fp, true);
         for vision in [false, true] {
             let shape = select_shape(&tls, vision);

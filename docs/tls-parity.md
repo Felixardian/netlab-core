@@ -1,4 +1,4 @@
-> 第 75 批更新。下文早期批次的 ECH + 指纹拒绝结论仅作历史记录。当前边界见 [Chrome ECH on TCP](tls-dispatch.md#chrome-ech-on-tcp)。
+> 第 75 批更新。下文早期批次的 ECH + 指纹拒绝结论仅作历史记录。当前边界见 [Static ECH with uTLS on TCP](tls-dispatch.md#static-ech-with-utls-on-tcp)。
 
 # tls-parity consistency matrix
 
@@ -23,10 +23,10 @@ row below claims official interop. Rows marked "unit" are
 |---|---|---|---|---|
 | 普通 TCP | rustls | Resolver：min>max/未知版本/显式 1.0/1.1 报错（TLS 1.0/1.1 已删除，最低 1.2），offer = bounds ∩ {1.3,1.2} | Validator：协商版本/cipher/ALPN/验证结果 | unit `rustls_offered_versions_follow_bounds`；loopback 5 行 |
 | 固定 uTLS 与 randomized | CustomTls13 预检，合格 TCP 走 fork | 仅新建 TLS 1.3 连接。Firefox/Safari 的 HTTP/1.1 双版本路径见 `handwritten_tls12` | 版本、套件、ALPN 和验证结果 | `utls_fork::tests` |
-| 360 / android | 无 | 启用时配置层拒绝，直接传入 TlsOptions 也拒绝，含 Vision | 发包前失败 | `none_parrot_fingerprints_error_listing_missing_elements` |
+| 360 / android | 360_11_0 / chrome_133 | 保留原名，实际规格按 TLS 1.3 能力预检，拨号时告警 | 受信静态 ECH 走手写路径，普通 TCP 与 REALITY 可走 fork | `fixed_fingerprints_resolve_with_parrot`、`remap_warning_is_scoped_to_the_actual_dial` |
 | REALITY | Custom TLS1.3，含 Vision 时也用目录指纹 | 需要 uTLS 和可用的 TLS 1.3 指纹。禁用 SNI、ECH、证书固定冲突和版本上限不足均预检。保留原有认证参数检查 | 只接受 TLS 1.3 和 RealityVerified | `reality_requires_utls_and_valid_key`、`batch99_reality_profiles_match_catalogue_even_with_vision` |
-| Vision（无 REALITY） | Custom TLS1.3，保留旧指纹 | Vision 与 ECH 冲突，版本上限不足时报错，保留矩阵豁免 | Validator | `vision_without_reality_keeps_legacy_shapes` |
-| ECH (TCP) | 独立 ECH 用 rustls。静态 ECH + 已验证 Chrome 用 Custom TLS 1.3 | 禁止 Vision、其他指纹和 max<1.3。两种构建使用同一份 Chrome 目录 | 验证接受信号、内层 ALPN 和证书。拒绝时只认证外名和重试列表 | `chrome_ech_inner_alpn_and_signature_list`、`chrome_ech_slow_redial_obeys_caller_and_fresh_handshake_timeout` |
+| Vision（无 REALITY） | Custom TLS1.3，两个新别名使用实际规格，其他保留旧指纹 | Vision 与 ECH 冲突，版本上限不足时报错，保留矩阵豁免 | Validator | `vision_without_reality_keeps_legacy_shapes` |
+| ECH (TCP) | 独立 ECH 用 rustls。静态 ECH + 已验证 Chrome、Firefox、360 用 Custom TLS 1.3 | 禁止 Vision、其他指纹和 max<1.3。android 使用 Chrome 133 | 验证接受信号、内层 ALPN 和证书。拒绝时只认证外名和重试列表 | `chrome_ech_inner_alpn_and_signature_list`、`chrome_ech_slow_redial_obeys_caller_and_fresh_handshake_timeout` |
 | QUIC（v2rayquic/xhttp h3/DNS QUIC/MASQUE/hy2/tuic 等同步配置） | rustls config | Resolver（RustlsConfig 入口）：指纹/REALITY/Vision/fragment 报错；强制 1.3 与 bounds 求交，max=1.2 报错 | QUIC 定义上 TLS1.3，配置 offer 已限定；握手结果由 quinn/rustls 保证，无独立后验（残留，见下） | unit `quic_forced_13_conflicts_with_max_12`、`quic_path_rejects_fingerprint_instead_of_ignoring` |
 | ShadowTLS v1/v2 raw | rustls | 同上，v1 强制 1.2 与 bounds 求交（min=1.3 报错） | Validator（`tls_handshake_raw`） | unit 强制版本冲突行 |
 | ShadowTLS v3 camouflage | 自研 hello（proto） | 自有预检：min>max、1.0/1.1、offer12/offer13（既有） | 自有协商校验（既有） | proto 既有单测 |
@@ -61,7 +61,7 @@ row below claims official interop. Rows marked "unit" are
 | ECH | rustls | ech present；supported_versions=1.3 | 1.3（unit offer） | roots | 未跑 |
 | uTLS firefox | custom-tls13 | fingerprint=firefox；supported_versions=1.3；alpn=h2,http/1.1 | 1.3（unit offer） | roots | 未跑 |
 | uTLS max1.2 | — | 无字节写出（loopback 断言对端读不到） | 预检报错 | — | 未跑 |
-| 指纹+ECH | — | 无字节写出 | 预检报错 | — | 未跑 |
+| 不符合静态配置条件的指纹 + ECH | — | 无字节写出 | 预检报错 | — | 未跑 |
 | REALITY | custom-tls13 | fingerprint + reality；supported_versions=1.3 | 1.3（unit offer） | reality-auth | 未跑 |
 | Vision splice | custom-tls13 | vision present；supported_versions=1.3 | 1.3（unit offer） | roots | 未跑 |
 | max1.1 | — | 无字节写出 | 预检报错（TLS 1.0/1.1 已删除，最低 1.2） | — | 未跑 |
@@ -73,16 +73,28 @@ row below claims official interop. Rows marked "unit" are
   REALITY/Vision/uTLS 协商未验。证据层：unit + loopback。
 - QUIC 入口无握手后 Validator（quinn 不暴露协商版本；
   配置 offer 已限定为 1.3 且与 bounds 求交）。
-- TLS 1.0/1.1 仍然拒绝。带指纹的真实 ECH 仅保留已验证的静态 Chrome / Firefox 条件。
+- TLS 1.0/1.1 仍然拒绝。带指纹的真实 ECH 仅保留已验证的静态 Chrome / Firefox / 360 条件（含改指到 Chrome 的 android）。
 - CI 在默认和全特性下检查 CLI 与 FFI 的依赖树，禁止链接已退役的 TLS 库。
 
-## D4 当前状态
+## D4 后的指纹映射
 
 `crates/tls/src/utls_matrix.rs` 的 fork 列对应已启用的 WireProfile。
 普通 rustls 列只评估未装载 hooks 的配置。手写列保留参考编码能力。
 新增 chrome_70、chrome_155 和 360_11_0 后，41 项中 30 项走 fork，
 8 项仅 TLS 1.2、3 项使用 0x6399，均不支持。旧目录 ID 不新增为配置名。
-`360` 仍然映射到 360_7_5。`chrome` 仍然映射到 chrome_133。
+
+官方 `common/tls/utls_client.go::uTLSClientHelloID` 将 `360` 交给
+`Hello360_Auto`（`u_common.go` 中的 `360_7_5`），将 `android` 交给
+`HelloAndroid_11_OkHttp`（`android_11_ok_http`）。两者都只能协商 TLS 1.2。
+本实现保留官方映射供对照，按以下规则选择实际 ClientHello。
+
+- `360` 使用同系列且已启用的 `360_11_0`。仅有效静态 ECH 另加一个真实 ECH 扩展，保留 360 的顺序和空 Channel ID。
+- `android` 的唯一安卓目录项是旧 OkHttp，没有支持的安卓项，因此沿用 `chrome` 的 `chrome_133`，可复用现有 TCP、REALITY 和静态 ECH 路径。它不等同于 Android OkHttp 的首包。
+
+解析、provider 覆盖和拨号共用实际映射。拨号经引擎 WARN 记录原名、旧规格和实际规格，握手失败不会换指纹重试。
+原始 ID 仍拒绝。其余九项为 `chrome_58`、`chrome_62`、`firefox_55`、`firefox_56`、
+`ios_11_1`、`ios_12_1` 及 `chrome_115_pq`、`chrome_120_pq`、`chrome_115_pq_psk`。
+限制见[分派说明](tls-dispatch.md#configuration-aliases-and-upstream-differences)。
 
 30032 只允许空占位，0xca34 只接受有界的非空 ID 列表，两者均仅用于首包。
 它们不提供 Channel ID 签名或额外的证书信任。签名列表中的 GREASE 按连接生成。
