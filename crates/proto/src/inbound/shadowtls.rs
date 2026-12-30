@@ -29,6 +29,7 @@ pub async fn handle_shadowtls(
     } else if !password.is_empty() {
         passwords.push((String::new(), password.to_string()));
     }
+    let (stream, complete) = common::stream::pending_handshake(stream);
     let accepted = crate::outbound::shadowtls::shadowtls_accept(
         stream,
         version,
@@ -38,6 +39,7 @@ pub async fn handle_shadowtls(
         strict_mode,
     )
     .await?;
+    complete();
     let (stream, auth_user) = accepted;
     // Official: destination is the listener local address;
     // routing relies on detour (e.g. to a shadowsocks inbound)

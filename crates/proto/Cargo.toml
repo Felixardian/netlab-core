@@ -22,6 +22,7 @@ name = "proto"
 path = "src/lib.rs"
 
 [dependencies]
+httpdate = "1"
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
 net = { path = "../net", package = "sing-box-net" }

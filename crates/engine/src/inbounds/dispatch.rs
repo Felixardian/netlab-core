@@ -480,12 +480,15 @@ impl Engine {
                     let (stream, alpn) = server::accept_tls_alpn(
                         stream,
                         tls.as_ref().map(|t| &t.inner),
-                        &["h2"],
+                        &["h2", "http/1.1"],
                         "naive inbound",
                     )
                     .await?;
                     if alpn.as_deref() != Some("h2") {
-                        return Err(msg("naive inbound: h2 ALPN required"));
+                        return proto::inbound::naive::handle_naive_h1(
+                            engine, stream, &tag, source, users,
+                        )
+                        .await;
                     }
                     server::handle_naive_h2(engine, stream, &tag, source, users).await
                 }
