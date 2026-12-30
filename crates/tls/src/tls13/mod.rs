@@ -3,7 +3,7 @@
 //! `common/tls/reality_client.go`, which drive metacubex/utls).
 //!
 //! The default rustls configuration does not encode catalogue profiles.
-//! Selected plain TCP profiles use the opt-in fork in utls_fork. This
+//! Selected plain and REALITY TCP profiles use the opt-in fork in utls_fork. This
 //! module retains the original encoder and special transports, using the same
 //! approach already used for ShadowTLS v3
 //! (`crates/proto/src/outbound/shadowtls_v3.rs`), generalized here.
@@ -24,11 +24,11 @@
 //!   (only key_share/cookie/padding change), so GREASE values,
 //!   extension order and the GREASE ECH payload cannot drift
 //!   between the two hellos (illegalClientHelloChange). Under
-//!   REALITY the session-ID authentication is re-sealed over
+//!   REALITY this hand-written engine re-seals session authentication over
 //!   the second hello with the same auth key/plaintext and the
 //!   x25519 share is retained next to a non-x25519 selected
 //!   share, so a REALITY-aware server can still authenticate
-//!   (official uTLS keeps the first hello's sealed session ID
+//!   (the fork and official uTLS keep the first hello's sealed session ID
 //!   and fails verification after HRR; X2). A second
 //!   HelloRetryRequest aborts, as RFC 8446 requires. Chrome shapes
 //!   send a real X25519MLKEM768 key share (draft-ietf-tls-
@@ -89,6 +89,8 @@ pub use cert_verify::*;
 mod client;
 #[allow(unused_imports)]
 pub use client::*;
+mod reality_auth;
+pub(crate) use reality_auth::*;
 mod reality;
 #[allow(unused_imports)]
 pub use reality::*;

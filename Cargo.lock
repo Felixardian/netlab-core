@@ -4199,7 +4199,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.49"
-source = "git+https://github.com/Felixardian/rustls.git?rev=e4e8247b3bb86a5e2239f73604aeb7cc752a71a1#e4e8247b3bb86a5e2239f73604aeb7cc752a71a1"
+source = "git+https://github.com/Felixardian/rustls.git?rev=8a8a9605ed58f8bf973bd3cc52fd1d107f876e68#8a8a9605ed58f8bf973bd3cc52fd1d107f876e68"
 dependencies = [
  "aws-lc-rs",
  "log",

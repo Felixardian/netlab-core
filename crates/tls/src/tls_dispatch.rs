@@ -21,8 +21,8 @@
 //! (boring-conclusion parrots per utls_matrix, feature
 //! `boring-utls`), and CustomTls13 (REALITY/Vision/other fingerprints).
 //! Within CustomTls13, fork_profile selects one TLS engine before I/O.
-//! Ordinary allowlisted TCP profiles use rustls hooks. All other cases
-//! retain tls13, including REALITY and actual ECH. Batch 2
+//! Allowlisted TCP profiles use rustls hooks for plain TLS and REALITY.
+//! Plain Vision, kTLS, actual ECH and other profiles retain tls13. Batch 2
 //! fingerprint wiring: the selected backend must fully
 //! express the resolved catalogue parrot (registered
 //! deviations aside) or resolution errors before any byte
@@ -271,14 +271,14 @@ pub struct ResolvedTlsConfig {
 
 impl ResolvedTlsConfig {
     /// The three backends continue to define capability and policy. Only the
-    /// fresh, ordinary TLS 1.3 subset of CustomTls13 uses the fork engine.
+    /// fresh plain and REALITY TLS 1.3 subset of CustomTls13 uses the fork engine.
     /// This decision precedes any I/O and is never revisited after failure.
     pub fn fork_profile(&self) -> Option<&'static common::utls_catalog::Parrot> {
         if self.backend != TlsBackend::CustomTls13
             || self.offered_versions != [TlsVersion::V13]
-            || self.reality
+            || self.reality != (self.verify_policy == VerifyPolicy::RealityAuth)
             || self.ech
-            || self.vision_splice
+            || (self.vision_splice && !self.reality)
             || self.kernel_tx
             || self.kernel_rx
             || self
