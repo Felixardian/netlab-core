@@ -47,10 +47,10 @@ impl Engine {
                         meta.udp_disable_domain_unmapping,
                     ))
                 }
-                Err(error) => failures.push(format!("{ip}: {error}")),
+                Err(error) => failures.push(error),
             }
         }
-        Err(msg(failures.join("; ")))
+        Err(common::error::dial_errors(failures))
     }
 
     /// Open a routed UDP packet connection to `target`
@@ -185,7 +185,7 @@ impl Engine {
                 } else {
                     vec![server]
                 };
-                let mut last = msg("datagram detour: server did not resolve");
+                let mut errors = Vec::new();
                 for host in candidates {
                     let leaf = engine.resolve_group_network(detour, 0, "udp")?;
                     let addr = UdpAddr::new(host, server_port);
@@ -201,20 +201,18 @@ impl Engine {
                     .await
                     {
                         Ok(conn) => return Ok(adapter::DatagramTransport::Packet(conn, addr)),
-                        Err(error) => {
-                            last = msg(format!(
-                                "detour {leaf} -> {}:{server_port}: {error}",
-                                addr.host
-                            ))
-                        }
+                        Err(error) => errors.push(msg(format!(
+                            "detour {leaf} -> {}:{server_port}: {error}",
+                            addr.host
+                        ))),
                     }
                 }
-                return Err(last);
+                return Err(common::error::dial_errors(errors));
             }
             let ips = engine
                 .resolve_dial_host(&server, domain_resolver.as_ref(), &inbound, false)
                 .await?;
-            let mut last_err = msg("server did not resolve");
+            let mut errors = Vec::new();
             for ip in ips {
                 let local: std::net::SocketAddr = if ip.is_ipv6() {
                     "[::]:0".parse().unwrap()
@@ -224,12 +222,12 @@ impl Engine {
                 match net::bind_udp(local).await {
                     Ok(socket) => match socket.connect((ip, server_port)).await {
                         Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
-                        Err(e) => last_err = e.into(),
+                        Err(e) => errors.push(e.into()),
                     },
-                    Err(e) => last_err = e.into(),
+                    Err(e) => errors.push(e.into()),
                 }
             }
-            Err(last_err)
+            Err(common::error::dial_errors(errors))
         })
     }
 

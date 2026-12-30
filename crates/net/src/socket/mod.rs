@@ -234,22 +234,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn race_all_failures_aggregate_in_input_order() {
+    async fn race_all_failures_aggregate_in_completion_order() {
         let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        // b fails first (a is slow), but the aggregate must
-        // still list a before b, naming both addresses.
+        // b fails first. E.Errors keeps completion order and coalesces
+        // equal diagnostics from both attempts at a.
         let error = race_connect(
             vec![a, b, a],
             Duration::from_millis(30),
             move |addr| async move {
                 if addr == a {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    Err::<SocketAddr, _>(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))
+                    Err::<SocketAddr, _>(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{addr}: connect timeout"),
+                    ))
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
-                        "connection refused",
+                        format!("{addr}: connection refused"),
                     ))
                 }
             },
@@ -257,10 +260,13 @@ mod tests {
         .await
         .unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("all 2 addresses failed"), "{message}");
+        assert_eq!(
+            message,
+            format!("({b}: connection refused | {a}: connect timeout)")
+        );
         let a_pos = message.find("192.0.2.1:443").expect(&message);
         let b_pos = message.find("[2001:db8::1]:443").expect(&message);
-        assert!(a_pos < b_pos, "{message}");
+        assert!(b_pos < a_pos, "{message}");
         assert!(message.contains("connect timeout"), "{message}");
         assert!(message.contains("connection refused"), "{message}");
     }

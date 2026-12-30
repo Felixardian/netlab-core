@@ -270,3 +270,23 @@ async fn batch112_deep_detour_default_stack() {
         assert_eq!(error.matches("detour ").count(), 96);
     }
 }
+
+#[tokio::test]
+async fn batch112_selected_failure_does_not_try_siblings() {
+    let input =
+        json!({"outbounds":[{"type":"selector","tag":"choose","outbounds":["deny","other"]},
+        {"type":"block","tag":"deny"},{"type":"direct","tag":"other"}],"route":{"final":"choose"}})
+        .to_string();
+    let e = make_engine(&input);
+    let mut tcp = target("tcp");
+    tcp.meta.destination_ips = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+    assert_eq!(
+        e.dial(&tcp).await.err().unwrap().to_string(),
+        "blocked by block outbound"
+    );
+    tcp.network = "udp".into();
+    assert_eq!(
+        e.listen_packet(&tcp).await.err().unwrap().to_string(),
+        "blocked by block outbound"
+    );
+}

@@ -157,7 +157,7 @@ pub trait DialContext: Send + Sync {
             let ips = self
                 .resolve_server(&target.host, resolver, &target.inbound)
                 .await?;
-            let mut last = common::msg("server did not resolve");
+            let mut errors = Vec::new();
             for ip in ips {
                 let hop = Target {
                     host: ip.to_string(),
@@ -165,10 +165,10 @@ pub trait DialContext: Send + Sync {
                 };
                 match self.dial_detour(detour, &hop).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) => last = error,
+                    Err(error) => errors.push(error),
                 }
             }
-            Err(last)
+            Err(common::error::dial_errors(errors))
         })
     }
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;

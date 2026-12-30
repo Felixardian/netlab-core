@@ -72,7 +72,7 @@ pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::Tcp
     match addrs {
         [] => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         )),
         [only] => connect_tcp(*only).await,
         _ => {
@@ -103,13 +103,13 @@ where
     Fut: std::future::Future<Output = io::Result<T>>,
 {
     let mut errors = Vec::new();
-    for (i, addr) in addrs.into_iter().enumerate() {
+    for addr in addrs {
         match attempt(addr).await {
             Ok(value) => return Ok(value),
-            Err(error) => errors.push((i, addr, error)),
+            Err(error) => errors.push(error),
         }
     }
-    address_errors(errors, 0)
+    address_errors(errors)
 }
 
 /// Generic staggered address race behind [`connect_tcp_any`],
@@ -119,10 +119,8 @@ where
 /// Independent callers must never share a TCP connection.
 /// On success the losing attempts are aborted *and awaited*,
 /// so no socket/future outlives the call; dropping this
-/// future likewise aborts every in-flight attempt (JoinSet
-/// drop). If every attempt fails, the error names each
-/// address and its failure in input order (a single failure
-/// is returned unchanged, preserving its kind/OS error).
+/// future likewise aborts every in-flight attempt. Errors retain completion
+/// order, as received on the Go results channel.
 pub(crate) async fn race_connect<T, F, Fut>(
     addrs: Vec<SocketAddr>,
     delay: Duration,
@@ -136,25 +134,21 @@ where
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         ));
     }
-    let mut set: tokio::task::JoinSet<(usize, SocketAddr, io::Result<T>)> =
-        tokio::task::JoinSet::new();
+    let mut set: tokio::task::JoinSet<io::Result<T>> = tokio::task::JoinSet::new();
     let mut next = 0usize;
     macro_rules! spawn_next {
         () => {{
             let addr = addrs[next];
-            let index = next;
             next += 1;
-            let fut = attempt(addr);
-            set.spawn(async move { (index, addr, fut.await) });
+            set.spawn(attempt(addr));
         }};
     }
     spawn_next!();
     let mut deadline = tokio::time::Instant::now() + delay;
-    let mut failures: Vec<(usize, SocketAddr, io::Error)> = Vec::new();
-    let mut panicked = 0usize;
+    let mut failures = Vec::new();
     loop {
         if set.is_empty() {
             // Every started attempt failed and none are left
@@ -175,7 +169,7 @@ where
             set.join_next().await
         };
         match joined {
-            Some(Ok((_, _, Ok(value)))) => {
+            Some(Ok(Ok(value))) => {
                 // First success wins; cancel the rest and wait
                 // for their futures (and sockets) to drop so
                 // nothing races on in the background.
@@ -183,8 +177,8 @@ where
                 while set.join_next().await.is_some() {}
                 return Ok(value);
             }
-            Some(Ok((index, addr, Err(error)))) => {
-                failures.push((index, addr, error));
+            Some(Ok(Err(error))) => {
+                failures.push(error);
                 // A failed attempt frees its slot at once: do
                 // not make the next address wait out the
                 // stagger behind an already-dead attempt.
@@ -197,8 +191,8 @@ where
             // failure of that address only via the aggregate
             // below if nothing else succeeds; it must not
             // wedge the race.
-            Some(Err(_)) => {
-                panicked += 1;
+            Some(Err(e)) => {
+                failures.push(io::Error::other(e));
                 if next < addrs.len() {
                     spawn_next!();
                     deadline = tokio::time::Instant::now() + delay;
@@ -207,41 +201,31 @@ where
             None => break,
         }
     }
-    failures.sort_by_key(|(index, _, _)| *index);
-    // Repeated attempts must not duplicate the same diagnostic.
-    let mut seen = std::collections::HashSet::new();
-    failures.retain(|(_, addr, error)| seen.insert((*addr, error.to_string())));
-    address_errors(failures, panicked)
+    address_errors(failures)
 }
 
-fn address_errors<T>(
-    mut failures: Vec<(usize, SocketAddr, io::Error)>,
-    panicked: usize,
-) -> io::Result<T> {
-    match failures.len() {
-        0 if panicked > 0 => Err(io::Error::other(
-            "connect attempt task failed before completing",
-        )),
+/// sing/common/exceptions/multi.go Errors: first occurrence of each
+/// message wins. A single error keeps its original OS code and kind.
+fn address_errors<T>(mut errors: Vec<io::Error>) -> io::Result<T> {
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|e| seen.insert(e.to_string()));
+    match errors.len() {
         0 => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         )),
-        1 => Err(failures.pop().unwrap().2),
-        _ => {
-            let kind = failures[0].2.kind();
-            let detail = failures
-                .iter()
-                .map(|(_, addr, error)| format!("{addr}: {error}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            Err(io::Error::new(
-                kind,
-                format!(
-                    "connect to all {} addresses failed: {detail}",
-                    failures.len()
-                ),
-            ))
-        }
+        1 => Err(errors.remove(0)),
+        _ => Err(io::Error::new(
+            errors[0].kind(),
+            format!(
+                "({})",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+        )),
     }
 }
 
@@ -874,5 +858,37 @@ mod batch112 {
             assert_eq!(result.unwrap(), 2);
         };
         tokio::join!(run(), run());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn batch112_failure_order() {
+        let a: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let start = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        let e = race_connect(interleave(&[a, a, b]), Duration::from_millis(10), |addr| {
+            seen.push((addr, start.elapsed().as_millis()));
+            async move {
+                if addr == a {
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    Err::<(), _>(io::Error::other("slow"))
+                } else {
+                    Err(io::Error::other("fast"))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(seen, [(a, 0), (b, 10), (a, 10)]);
+        assert_eq!(e.to_string(), "(fast | slow)");
+        let e = serial_connect(vec![a, b, a], |addr| async move {
+            Err::<(), _>(io::Error::other(if addr == a { "slow" } else { "fast" }))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "(slow | fast)");
+        assert_eq!(
+            connect_tcp_any(&[]).await.unwrap_err().to_string(),
+            "network: no destination addresses"
+        );
     }
 }

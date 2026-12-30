@@ -23,10 +23,10 @@ impl Engine {
                 candidate.host = ip.to_string();
                 match self.dial_routed_candidate(leaf, &candidate).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) => failures.push(format!("{ip}: {error}")),
+                    Err(error) => failures.push(error),
                 }
             }
-            return Err(msg(failures.join("; ")));
+            return Err(common::error::dial_errors(failures));
         }
         self.dial_routed_candidate(leaf, target).await
     }
