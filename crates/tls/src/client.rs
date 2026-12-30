@@ -536,6 +536,19 @@ pub(crate) fn curve_kx_groups(
     Ok(groups)
 }
 
+/// Synchronous TCP users (raw handshake and service connectors) retain
+/// configuration-only validation. Do not share QUIC's ticket store.
+pub fn tls_tcp_client_config(
+    tls: &TlsOptions,
+    server: &str,
+    force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+) -> Result<rustls::ClientConfig, CoreError> {
+    let mut config = tls_client_config(tls, server, force_versions)?;
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
+}
+
+/// Config for QUIC and other callers which manage their own session policy.
 pub fn tls_client_config(
     tls: &TlsOptions,
     server: &str,
@@ -788,8 +801,8 @@ fn client_config_cache_key(
 /// config (crypto provider, verifier with its root pool,
 /// client certificate, ECH config) is built once per
 /// distinct options/server/scope instead of on every dial,
-/// and clones share the session-resumption store like a
-/// shared Go `tls.Config`. Callers may mutate their clone
+/// with resumption disabled for TCP. QUIC retains its ticket
+/// store. Callers may mutate their clone
 /// (ALPN, early data) without affecting the cached config.
 fn tls_client_config_entry(
     tls: &TlsOptions,
@@ -933,6 +946,11 @@ fn tls_client_config_build(
         }
         None => builder.with_no_client_auth(),
     };
+    // reF1nd common/tls/std_client.go leaves ClientSessionCache nil.
+    // Keep provider, verifier and root caching independent of TLS sessions.
+    if entry == crate::tls_dispatch::EntryKind::Tcp {
+        config.resumption = rustls::client::Resumption::disabled();
+    }
     config.alpn_protocols = tls.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     // X6: official disable_sni omits SNI while verification still
     // uses server_name (common/tls/std_client.go). rustls
@@ -1175,7 +1193,7 @@ where
     } else {
         rustls::DEFAULT_VERSIONS
     };
-    let config = tls_client_config(tls, server, Some(versions))?;
+    let config = tls_tcp_client_config(tls, server, Some(versions))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
     let tls_stream = connector
@@ -1618,3 +1636,7 @@ mod config_cache_tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "client_sessions.rs"]
+mod client_sessions;
