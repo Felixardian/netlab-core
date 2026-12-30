@@ -18,8 +18,9 @@ fn parse_err(json: &str) -> String {
 fn gen01_unknown_fields_strict_except_http() {
     // Official badjson decode is DisallowUnknownFields for
     // inbounds/outbounds generally (option/inbound.go,
-    // option/outbound.go); only the http inbound/outbound
-    // custom decoders (option/simple.go) ignore unknown keys.
+    // option/outbound.go). Batch106 deliberately keeps http
+    // unknown keys strict too (stricter than the official
+    // custom decoder, counted in its retained strict rows).
     let err = parse_err(
         r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":0,"bogus_field":123}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
@@ -32,15 +33,17 @@ fn gen01_unknown_fields_strict_except_http() {
     assert!(err.contains("unknown_thing"), "{err}");
     let err = parse_err(r#"{"outbounds":[{"type":"direct","tag":"direct","bogus_field":1}]}"#);
     assert!(err.contains("bogus_field"), "{err}");
-    // http in/out: unknown keys ignored like official.
-    let options = option::parse(
+    // http in/out: unknown keys strict since batch106.
+    let err = parse_err(
         r#"{"inbounds":[{"type":"http","tag":"in","listen_port":0,"bogus_field":123}],
-            "outbounds":[{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":1080,
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("bogus_field"), "{err}");
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":1080,
                           "unknown_thing":{"a":1}}]}"#,
-    )
-    .unwrap();
-    assert_eq!(options.inbounds.len(), 1);
-    assert_eq!(options.outbounds.len(), 1);
+    );
+    assert!(err.contains("unknown_thing"), "{err}");
 }
 
 #[test]
