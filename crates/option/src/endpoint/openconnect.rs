@@ -55,7 +55,6 @@ pub(crate) fn parse_openconnect(
             "http_keepalive_disabled",
             "xml_post_disabled",
             "pfs",
-            "reconnect_timeout",
             "trojan_interval",
             "queue_length",
             "allow_insecure_crypto",
@@ -84,6 +83,7 @@ pub(crate) fn parse_openconnect(
     };
     out.base_mtu = strict_u32(obj, "base_mtu", what, &mut problems);
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    out.reconnect_timeout = vpn_duration(obj, &mut problems, what, "reconnect_timeout");
     vpn_enum(
         &mut problems,
         what,

@@ -36,6 +36,31 @@ pub(super) async fn finish(
     finish_with_response(http, response, options, tag, engine, &url.host).await
 }
 
+// sing-openconnect/cstp_client.go and cstp_rekey.go. Even SSL
+// rekey requires a new tunnel, not renegotiation on the TLS stream.
+fn rekey_after(time: &str, method: &str) -> Result<Option<Duration>, CoreError> {
+    let time = time.trim();
+    let seconds = if time.is_empty()
+        || time.eq_ignore_ascii_case("none")
+        || time.eq_ignore_ascii_case("disabled")
+    {
+        0
+    } else {
+        time.parse::<u64>()
+            .map_err(|_| msg("openconnect: invalid X-CSTP-Rekey-Time"))?
+    };
+    if seconds > i64::MAX as u64 / 2_000_000_000 {
+        return Err(msg(
+            "openconnect: X-CSTP-Rekey-Time exceeds safe timer limit",
+        ));
+    }
+    match method.trim() {
+        "" | "none" => Ok(None),
+        "ssl" | "new-tunnel" => Ok((seconds != 0).then(|| Duration::from_secs(seconds))),
+        _ => Err(msg("openconnect: unknown negotiated rekey method")),
+    }
+}
+
 pub(super) async fn finish_with_response(
     http: HttpConn,
     response: HttpResponse,
@@ -44,6 +69,10 @@ pub(super) async fn finish_with_response(
     engine: &Arc<dyn DialContext>,
     server_host: &str,
 ) -> Result<Arc<StackHandle>, CoreError> {
+    let rekey = rekey_after(
+        response.header("x-cstp-rekey-time").unwrap_or_default(),
+        response.header("x-cstp-rekey-method").unwrap_or_default(),
+    )?;
     let mut addresses: Vec<(IpAddr, u8)> = Vec::new();
     if let Some(address) = response.header("x-cstp-address") {
         if let Ok(ip) = address.parse::<IpAddr>() {
@@ -159,10 +188,11 @@ pub(super) async fn finish_with_response(
     let HttpConn { stream, buffer, .. } = http;
     let mut initial = response.rest;
     initial.extend_from_slice(&buffer);
+    let peer_terminated = handle.peer_terminated.clone();
     let pump_engine = engine.clone();
     let pump_log_tag = common::instance_log_tag("endpoint", "openconnect", tag);
     runtime::spawn_scoped(async move {
-        if let Err(e) = tunnel_pump(
+        let pump = tunnel_pump(
             pump_engine.clone(),
             &pump_log_tag,
             stream,
@@ -174,9 +204,23 @@ pub(super) async fn finish_with_response(
             dtls_channel,
             dtls_dpd,
             dtls_keepalive,
-        )
-        .await
-        {
+            peer_terminated,
+        );
+        let result = match rekey {
+            Some(interval) => match tokio::time::timeout(interval, pump).await {
+                Ok(result) => result,
+                Err(_) => {
+                    pump_engine.log_tagged(
+                        common::LogLevel::Info,
+                        &pump_log_tag,
+                        "CSTP rekey requires a new tunnel".into(),
+                    );
+                    return;
+                }
+            },
+            None => pump.await,
+        };
+        if let Err(e) = result {
             pump_engine.log_tagged(
                 common::LogLevel::Warn,
                 &pump_log_tag,
@@ -253,6 +297,7 @@ pub(super) async fn tunnel_pump(
     mut dtls: Option<DtlsChannel>,
     dtls_dpd: Option<Duration>,
     dtls_keepalive: Option<Duration>,
+    peer_terminated: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), CoreError> {
     const TYPE_DATA: u8 = 0x00;
     const TYPE_DPD_REQ: u8 = 0x03;
@@ -311,7 +356,10 @@ pub(super) async fn tunnel_pump(
                         .map_err(|e| msg(format!("openconnect: write DPD response: {e}")))?;
                     last_outbound = tokio::time::Instant::now();
                 }
-                TYPE_DISCONNECT | TYPE_TERMINATE => return Ok(()),
+                TYPE_DISCONNECT | TYPE_TERMINATE => {
+                    peer_terminated.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(());
+                }
                 TYPE_COMPRESSED => {
                     return Err(msg(
                         "openconnect: compressed CSTP frame received but compression unimplemented",
@@ -440,7 +488,10 @@ pub(super) async fn tunnel_pump(
                                         dtls_last_outbound = tokio::time::Instant::now();
                                     }
                                 }
-                                TYPE_DISCONNECT | TYPE_TERMINATE => return Ok(()),
+                                TYPE_DISCONNECT | TYPE_TERMINATE => {
+                    peer_terminated.store(true,std::sync::atomic::Ordering::Release);
+                    return Ok(());
+                }
                                 TYPE_COMPRESSED => {
                                     return Err(msg(
                                         "openconnect: compressed DTLS frame received but compression unimplemented",
@@ -500,4 +551,21 @@ pub(super) async fn tunnel_pump(
             }
         }
     }
+}
+
+#[test]
+fn batch116_cstp_rekey_headers() {
+    for method in ["ssl", "new-tunnel"] {
+        assert_eq!(
+            rekey_after(" 12 ", method).unwrap(),
+            Some(Duration::from_secs(12))
+        );
+        for disabled in ["", "0", "None", "DISABLED"] {
+            assert_eq!(rekey_after(disabled, method).unwrap(), None);
+        }
+    }
+    assert!(rekey_after("0", "unknown").is_err());
+    assert!(rekey_after("-1", "ssl").is_err());
+    assert!(rekey_after("4611686019", "ssl").is_err());
+    assert_eq!(rekey_after("1", "none").unwrap(), None);
 }

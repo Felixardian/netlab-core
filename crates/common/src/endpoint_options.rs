@@ -813,6 +813,7 @@ pub struct OpenConnectOptions {
     pub tcp_keep_alive_enabled: bool,
     pub base_mtu: u32,
     pub dpd_interval: Option<String>,
+    pub reconnect_timeout: Option<String>,
     pub tls_insecure: bool,
     pub tls_server_name: String,
     pub tls_peer_fingerprint: Vec<String>,
