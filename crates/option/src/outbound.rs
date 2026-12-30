@@ -52,7 +52,17 @@ pub(crate) fn parse_outbound_tagged(
         }
     }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("outbound missing type"))?;
-    let (cleaned, problems) = crate::inout_validate::validate_inout(obj, &ty, false);
+    let (mut cleaned, problems) = crate::inout_validate::validate_inout(obj, &ty, false);
+    // beta.6 CLI merges an empty reference object away. Keep explicit
+    // empty tags, malformed references and other object fields strict.
+    if default_tag
+        && cleaned
+            .get("detour")
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.is_empty())
+    {
+        cleaned.remove("detour");
+    }
     // GEN-01: only http outbound ignores unknown fields
     // (option/simple.go custom decoder).
     let result = crate::with_inout_lenient_keys(ty == "http", || {
@@ -62,8 +72,8 @@ pub(crate) fn parse_outbound_tagged(
     // validate_inout normalizes negative durations to unset. A signed
     // domain_resolver timeout is a DNS deadline (dns/client.go), so an
     // already expired query must not acquire the default timeout.
-    if outbound.kind.detour().is_some()
-        && outbound
+    if matches!(outbound.kind, OutboundKind::Direct { .. })
+        || outbound
             .kind
             .server_endpoint()
             .is_some_and(|(server, _)| server.parse::<std::net::IpAddr>().is_err())

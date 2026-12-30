@@ -102,25 +102,12 @@ impl Engine {
                 // protocol/direct/outbound.go ListenPacket: bind an
                 // unconnected UDP socket (endpoint-independent
                 // replies from any peer reach the NAT filter).
-                let resolver = domain_resolver.as_ref().or(self
-                    .options
-                    .route
-                    .default_domain_resolver
-                    .as_ref());
-                // 141: route resolve result wins over
-                // re-resolving (TCP direct parity).
                 let routed_ips = net::current_route_destination_ips();
                 let ips = if !routed_ips.is_empty() {
-                    routed_ips.clone()
+                    routed_ips
                 } else {
-                    self.resolve_domain(
-                        &dst.host,
-                        resolver.and_then(|r| r.server_tag()),
-                        resolver.and_then(|r| r.strategy.as_deref()),
-                        inbound,
-                        false,
-                    )
-                    .await?
+                    self.resolve_dial_host(&dst.host, domain_resolver.as_ref(), inbound, false)
+                        .await?
                 };
                 let v6 = ips.first().is_some_and(|ip| ip.is_ipv6());
                 let local: std::net::SocketAddr = if v6 {
@@ -151,7 +138,7 @@ impl Engine {
                         resolver: domain_resolver,
                         connected,
                         resolved_host: dst.host.clone(),
-                        destination_ips: routed_ips,
+                        destination_ips: ips,
                         disable_gso: net::udp_gso_disabled(net::current_dialer_options().udp_gso),
                         recv_state: tokio::sync::Mutex::new(net::UdpRecvBatch::new()),
                     }),

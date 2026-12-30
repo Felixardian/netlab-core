@@ -1118,7 +1118,9 @@ fn validate_obj(
         if negative_duration
             && !matches!(
                 *key,
-                "hop_interval"
+                "connect_timeout"
+                    | "fallback_delay"
+                    | "hop_interval"
                     | "hop_interval_max"
                     | "sniff_timeout"
                     | "connection_rotation_interval"

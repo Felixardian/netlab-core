@@ -5,6 +5,54 @@
 use super::*;
 
 impl Engine {
+    /// Both routed and preselected flows carry the same final destination.
+    /// The route's addresses never replace a proxy's own server or relay.
+    pub(super) async fn listen_routed_leaf(
+        self: &Arc<Self>,
+        leaf: &str,
+        target: &Target,
+    ) -> Result<PacketConn, CoreError> {
+        let dst = UdpAddr::new(target.host.clone(), target.port);
+        let meta = &target.meta;
+        let open = |addr: UdpAddr| async move {
+            let conn = net::with_udp_connect(
+                meta.udp_connect,
+                net::with_route_dialer_override(
+                    net::RouteDialerOverride {
+                        network_strategy: meta.route_network_strategy.clone(),
+                        fallback_delay: meta.route_fallback_delay,
+                    },
+                    self.listen_packet_leaf(leaf, &addr, &target.inbound, 0),
+                ),
+            )
+            .await?;
+            Ok::<_, CoreError>(if meta.udp_connect {
+                adapter::ConnectedPacket::wrap(conn, addr)
+            } else {
+                conn
+            })
+        };
+        if meta.destination_ips.is_empty() {
+            return open(dst).await;
+        }
+        let mut failures = Vec::new();
+        for ip in &meta.destination_ips {
+            let peer = UdpAddr::new(ip.to_string(), dst.port);
+            match open(peer.clone()).await {
+                Ok(conn) => {
+                    return Ok(common::packet::ResolvedPacket::wrap(
+                        conn,
+                        dst,
+                        peer,
+                        meta.udp_disable_domain_unmapping,
+                    ))
+                }
+                Err(error) => failures.push(format!("{ip}: {error}")),
+            }
+        }
+        Err(msg(failures.join("; ")))
+    }
+
     /// Open a routed UDP packet connection to `target`
     /// (route/route.go routePacketConnection + outbound
     /// ListenPacket). Reject/hijack-dns route actions error here;
@@ -69,40 +117,20 @@ impl Engine {
             .ok_or_else(|| msg("route: no terminal decision"))?
         {
             RouteDecision::Outbound(leaf) => {
-                let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                let conn = net::with_route_destination_ips(
-                    udp_target.meta.destination_ips.clone(),
-                    net::with_udp_connect(
-                        udp_target.meta.udp_connect,
-                        net::with_route_dialer_override(
-                            net::RouteDialerOverride {
-                                network_strategy: udp_target.meta.route_network_strategy.clone(),
-                                fallback_delay: udp_target.meta.route_fallback_delay,
-                            },
-                            self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
-                        ),
-                    ),
-                )
-                .await
-                .map_err(|error| {
-                    self.log_tagged(
-                        common::LogLevel::Warn,
-                        &self.outbound_log_tag(&leaf),
-                        format!(
-                            "udp listen {}:{} via {leaf} failed: {error}",
-                            udp_target.host, udp_target.port
-                        ),
-                    );
-                    error
-                })?;
-                // udp_connect pins the packet conn to the
-                // destination (UnbindPacketConn); the direct
-                // leaf additionally connected its socket.
-                let conn = if udp_target.meta.udp_connect {
-                    adapter::ConnectedPacket::wrap(conn, dst)
-                } else {
-                    conn
-                };
+                let conn = self
+                    .listen_routed_leaf(&leaf, &udp_target)
+                    .await
+                    .map_err(|error| {
+                        self.log_tagged(
+                            common::LogLevel::Warn,
+                            &self.outbound_log_tag(&leaf),
+                            format!(
+                                "udp listen {}:{} via {leaf} failed: {error}",
+                                udp_target.host, udp_target.port
+                            ),
+                        );
+                        error
+                    })?;
                 let conn =
                     self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule);
                 Ok(Self::hold_packet(conn, fakeip_hold))
@@ -161,9 +189,16 @@ impl Engine {
                 for host in candidates {
                     let leaf = engine.resolve_group_network(detour, 0, "udp")?;
                     let addr = UdpAddr::new(host, server_port);
-                    match engine
-                        .listen_packet_leaf(&leaf, &addr, &inbound, depth + 1)
-                        .await
+                    // The relay is a separate destination. Neither the final
+                    // route's IP list nor a connected UDP association belongs here.
+                    match net::with_route_destination_ips(
+                        Vec::new(),
+                        net::with_udp_connect(
+                            false,
+                            engine.listen_packet_leaf(&leaf, &addr, &inbound, depth + 1),
+                        ),
+                    )
+                    .await
                     {
                         Ok(conn) => return Ok(adapter::DatagramTransport::Packet(conn, addr)),
                         Err(error) => {
@@ -176,18 +211,8 @@ impl Engine {
                 }
                 return Err(last);
             }
-            let resolver =
-                domain_resolver
-                    .as_ref()
-                    .or(engine.options.route.default_domain_resolver.as_ref());
             let ips = engine
-                .resolve_domain(
-                    &server,
-                    resolver.and_then(|r| r.server_tag()),
-                    resolver.and_then(|r| r.strategy.as_deref()),
-                    &inbound,
-                    false,
-                )
+                .resolve_dial_host(&server, domain_resolver.as_ref(), &inbound, false)
                 .await?;
             let mut last_err = msg("server did not resolve");
             for ip in ips {

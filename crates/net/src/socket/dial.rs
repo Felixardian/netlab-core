@@ -13,18 +13,46 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> 
     connect_tcp_with(addr, &options).await
 }
 
-/// Stagger between starting successive address attempts in
-/// [`connect_tcp_any`] (RFC 8305 Happy Eyeballs recommended
-/// connection-attempt delay). Address *order* is not changed:
-/// the resolver/`domain_strategy` ordering decides which
-/// address is attempted first, this only bounds how long a
-/// slow/blackholed attempt can block the next one.
-pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// sing/common/network/multi.go (v1.15.0-beta.6 dependency).
+pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(300);
+
+fn fallback_delay(options: &DialerOptions) -> Duration {
+    if options.fallback_immediate {
+        return Duration::ZERO;
+    }
+    options
+        .fallback_delay
+        .filter(|d| !d.is_zero())
+        .unwrap_or(HAPPY_EYEBALLS_DELAY)
+}
+
+fn connect_budget(options: &DialerOptions) -> Duration {
+    options
+        .connect_timeout
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_secs(5))
+}
+
+/// Alternate address families, preserving the order within each family.
+/// sing uses the first address for preference and groups mapped IPv4 with IPv4.
+fn interleave(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let prefer_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (primary, secondary): (Vec<_>, Vec<_>) = addrs
+        .iter()
+        .copied()
+        .partition(|a| a.ip().to_canonical().is_ipv6() == prefer_v6);
+    let mut ordered = Vec::with_capacity(addrs.len());
+    for i in 0..primary.len().max(secondary.len()) {
+        ordered.extend(primary.get(i).copied());
+        ordered.extend(secondary.get(i).copied());
+    }
+    ordered
+}
 
 /// Connect to the first reachable address, racing later
 /// addresses Happy-Eyeballs style: the first address starts
 /// immediately, each next address starts
-/// [`HAPPY_EYEBALLS_DELAY`] after the previous start — or
+/// after the configured fallback delay (default 300 ms), or
 /// immediately when an in-flight attempt fails — the first
 /// success wins and the remaining attempts are cancelled and
 /// awaited before returning. Trying addresses strictly
@@ -49,13 +77,39 @@ pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::Tcp
         [only] => connect_tcp(*only).await,
         _ => {
             let options = current_dialer_options();
-            race_connect(addrs.to_vec(), HAPPY_EYEBALLS_DELAY, move |addr| {
+            let delay = fallback_delay(&options);
+            let serial = options.tcp_fast_open;
+            let addresses = if serial {
+                addrs.to_vec()
+            } else {
+                interleave(addrs)
+            };
+            let attempt = move |addr| {
                 let options = options.clone();
                 async move { with_dialer_options(options, connect_tcp(addr)).await }
-            })
-            .await
+            };
+            if serial {
+                return serial_connect(addresses, attempt).await;
+            }
+            race_connect(addresses, delay, attempt).await
         }
     }
+}
+
+/// TFO follows the resolver's serial order. Failure starts the next address.
+async fn serial_connect<T, F, Fut>(addrs: Vec<SocketAddr>, mut attempt: F) -> io::Result<T>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let mut errors = Vec::new();
+    for (i, addr) in addrs.into_iter().enumerate() {
+        match attempt(addr).await {
+            Ok(value) => return Ok(value),
+            Err(error) => errors.push((i, addr, error)),
+        }
+    }
+    address_errors(errors, 0)
 }
 
 /// Generic staggered address race behind [`connect_tcp_any`],
@@ -159,6 +213,13 @@ where
         }
     }
     failures.sort_by_key(|(index, _, _)| *index);
+    address_errors(failures, panicked)
+}
+
+fn address_errors<T>(
+    mut failures: Vec<(usize, SocketAddr, io::Error)>,
+    panicked: usize,
+) -> io::Result<T> {
     match failures.len() {
         0 if panicked > 0 => Err(io::Error::other(
             "connect attempt task failed before completing",
@@ -301,49 +362,88 @@ pub(crate) async fn connect_tcp_network_types(
             ),
         ));
     }
-    let attempt = |interface: String| {
+    let delay = fallback_delay(options);
+    let mut primary = primary;
+    let mut fallback = fallback;
+    // Hybrid starts all selected primary interfaces at once. Only
+    // fallback strategy admits the second list.
+    if strategy != "fallback" {
+        fallback.clear();
+    }
+    let mut seen = std::collections::HashSet::new();
+    primary.retain(|name| seen.insert(name.clone()));
+    fallback.retain(|name| seen.insert(name.clone()));
+    let options = options.clone();
+    race_interfaces(primary, fallback, delay, move |interface| {
         let mut opts = options.clone();
         opts.bind_interface = Some(interface);
         opts.network_type.clear();
         opts.fallback_network_type.clear();
         async move { connect_tcp_with(addr, &opts).await }
-    };
-    match strategy {
-        "hybrid" if !primary.is_empty() && !fallback.is_empty() => {
-            tokio::select! {
-                result = attempt(primary[0].clone()) => result,
-                result = attempt(fallback[0].clone()) => result,
-            }
+    })
+    .await
+}
+
+/// Each interface owns exactly one in-flight connect. A timer or a primary
+/// failure releases the fallback group without restarting the primary.
+/// Wait for success or exhaustion, including when a fallback fails first.
+async fn race_interfaces<T, F, Fut>(
+    primary: Vec<String>,
+    fallback: Vec<String>,
+    delay: Duration,
+    mut attempt: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+{
+    if let ([name], []) | ([], [name]) = (primary.as_slice(), fallback.as_slice()) {
+        return attempt(name.clone()).await;
+    }
+    let mut running = tokio::task::JoinSet::new();
+    for name in primary {
+        running.spawn(attempt(name));
+    }
+    let mut pending = fallback.into_iter();
+    let timer = tokio::time::sleep(delay);
+    tokio::pin!(timer);
+    let mut errors = Vec::new();
+    loop {
+        if running.is_empty() && pending.len() == 0 {
+            break;
         }
-        "fallback" if !primary.is_empty() && !fallback.is_empty() => {
-            let delay = options.fallback_delay.unwrap_or(Duration::from_secs(1));
-            tokio::select! {
-                result = attempt(primary[0].clone()) => {
-                    match result {
-                        Ok(stream) => Ok(stream),
-                        Err(_) => attempt(fallback[0].clone()).await,
-                    }
-                }
-                _ = tokio::time::sleep(delay) => {
-                    tokio::select! {
-                        result = attempt(primary[0].clone()) => result,
-                        result = attempt(fallback[0].clone()) => result,
-                    }
-                }
+        let next = tokio::select! {
+            item = running.join_next(), if !running.is_empty() => item,
+            _ = &mut timer, if pending.len() > 0 => None,
+        };
+        match next {
+            Some(Ok(Ok(value))) => {
+                running.shutdown().await;
+                return Ok(value);
             }
+            Some(Ok(Err(error))) => errors.push(error),
+            Some(Err(error)) => errors.push(io::Error::other(error)),
+            None => {}
         }
-        _ => {
-            let mut last_err = None;
-            for interface in primary.iter().chain(fallback.iter()) {
-                match attempt(interface.clone()).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Err(last_err.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no network interface available")
-            }))
+        for name in pending.by_ref() {
+            running.spawn(attempt(name));
         }
+    }
+    match errors.len() {
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no available network interface",
+        )),
+        1 => Err(errors.remove(0)),
+        _ => Err(io::Error::new(
+            errors[0].kind(),
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )),
     }
 }
 
@@ -351,7 +451,10 @@ pub(crate) async fn connect_tcp_with(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<tokio::net::TcpStream> {
-    let timeout = options.connect_timeout.unwrap_or(Duration::from_secs(5));
+    if options.connect_timeout_expired {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
+    }
+    let timeout = connect_budget(options);
     let connect = async {
         if options.tcp_multi_path {
             return connect_mptcp(addr, options).await;
@@ -599,4 +702,150 @@ pub async fn connect_tcp_resolved(host: &str, port: u16) -> io::Result<tokio::ne
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     connect_tcp_any(&addrs).await
+}
+
+#[cfg(test)]
+mod beta6 {
+    use super::*;
+    use tokio::time::{sleep, Instant};
+
+    #[test]
+    fn defaults_and_overrides() {
+        let mut d = DialerOptions::default();
+        for v in [None, Some(Duration::ZERO)] {
+            d.connect_timeout = v;
+            d.fallback_delay = v;
+            assert_eq!(connect_budget(&d), Duration::from_secs(5));
+            assert_eq!(fallback_delay(&d), Duration::from_millis(300));
+        }
+        d.connect_timeout = Some(Duration::from_millis(60));
+        d.fallback_delay = Some(Duration::from_millis(25));
+        assert_eq!(connect_budget(&d), Duration::from_millis(60));
+        assert_eq!(fallback_delay(&d), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn alternate_families_stably() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let c: SocketAddr = "[::1]:1".parse().unwrap();
+        let d: SocketAddr = "[::1]:2".parse().unwrap();
+        let m: SocketAddr = "[::ffff:127.0.0.1]:3".parse().unwrap();
+        assert_eq!(interleave(&[a, b, c, d, m]), [a, c, b, d, m]);
+        assert_eq!(interleave(&[c, d, a, b]), [c, a, d, b]);
+        assert_eq!(interleave(&[a, m, b]), [a, m, b]);
+        assert!(interleave(&[]).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stagger_keeps_independent_connect_budgets() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let t = Instant::now();
+        let result = race_connect(
+            vec![a, b],
+            Duration::from_millis(30),
+            move |addr| async move {
+                let job = async move {
+                    sleep(Duration::from_millis(if addr == a { 120 } else { 50 })).await;
+                    addr
+                };
+                tokio::time::timeout(Duration::from_millis(60), job)
+                    .await
+                    .map_err(io::Error::other)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, b);
+        assert_eq!(t.elapsed(), Duration::from_millis(80));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tfo_serial_attempts_do_not_overlap() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "[::1]:1".parse().unwrap();
+        let t = Instant::now();
+        let winner = serial_connect(vec![a, b], |addr| async move {
+            sleep(Duration::from_secs(1)).await;
+            if addr == a {
+                Err(io::Error::other("unavailable"))
+            } else {
+                Ok(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, b);
+        assert_eq!(t.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_fallback_keeps_original_primary() {
+        let mut started = Vec::new();
+        let t = Instant::now();
+        let result = race_interfaces(
+            vec!["a".into()],
+            vec!["b".into()],
+            Duration::from_millis(25),
+            |name| {
+                started.push((name.clone(), t.elapsed().as_millis()));
+                async move {
+                    if name == "b" {
+                        return Err(io::Error::other("unavailable"));
+                    }
+                    sleep(Duration::from_millis(90)).await;
+                    Ok(name)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "a");
+        assert_eq!(started, [("a".into(), 0), ("b".into(), 25)]);
+        assert_eq!(t.elapsed(), Duration::from_millis(90));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn primary_error_releases_every_fallback_and_waits_for_success() {
+        let t = Instant::now();
+        let result = race_interfaces(
+            vec!["a".into()],
+            vec!["b".into(), "c".into()],
+            Duration::from_secs(1),
+            |name| async move {
+                sleep(Duration::from_millis(10)).await;
+                if name == "c" {
+                    Ok(name)
+                } else {
+                    Err(io::Error::other("unavailable"))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "c");
+        assert_eq!(t.elapsed(), Duration::from_millis(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hybrid_waits_for_a_winner_and_cancels_losers() {
+        let t = Instant::now();
+        let result = race_interfaces(
+            vec!["a".into(), "b".into(), "c".into()],
+            vec![],
+            Duration::ZERO,
+            |name| async move {
+                if name == "a" {
+                    return Err(io::Error::other("unavailable"));
+                }
+                sleep(Duration::from_millis(if name == "b" { 50 } else { 150 })).await;
+                Ok(name)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "b");
+        assert_eq!(t.elapsed(), Duration::from_millis(50));
+    }
 }

@@ -147,18 +147,12 @@ impl Engine {
                 }
                 // Domain targets resolve through the DNS layer
                 // (protocol/direct/outbound.go + domain_resolver).
-                let resolver = domain_resolver.as_ref().or(self
-                    .options
-                    .route
-                    .default_domain_resolver
-                    .as_ref());
                 let ips = if !target.meta.destination_ips.is_empty() {
                     target.meta.destination_ips.clone()
                 } else {
-                    self.resolve_domain(
+                    self.resolve_dial_host(
                         &target.host,
-                        resolver.and_then(|r| r.server_tag()),
-                        resolver.and_then(|r| r.strategy.as_deref()),
+                        domain_resolver.as_ref(),
                         &target.inbound,
                         true,
                     )
