@@ -55,3 +55,20 @@ pub use host::{
     SocketProtector, VpnLifecycle, VpnProtectState,
 };
 pub use neighbor::interface_name_by_index;
+
+// Compile the same pure Linux route planner on desktop test hosts.
+#[cfg(all(test, not(target_os = "linux")))]
+mod linux_rule_tests {
+    use common::{msg, CoreError, TunOptions};
+    use std::net::IpAddr;
+    const USER_END: u32 = 0xffff_fffe;
+    #[allow(dead_code)]
+    mod auto_redirect {
+        use super::*;
+        include!("auto_redirect/options.rs");
+    }
+    #[allow(dead_code)]
+    mod routes {
+        include!("linux_tun/routes.rs");
+    }
+}

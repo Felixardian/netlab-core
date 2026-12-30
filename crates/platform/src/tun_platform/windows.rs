@@ -241,8 +241,8 @@ impl TunPlatform for WindowsTunPlatform {
         let requested = options.interface_name.clone().unwrap_or_default();
         let device =
             WintunDevice::open(&requested).map_err(|e| msg(format!("tun inbound {tag}: {e}")))?;
-        let plan = windows_tun_plan(&device.name, options, None)?;
-        if let Err(error) = plan.apply(&format!("tun inbound {tag}")) {
+        let mut plan = windows_tun_plan(&device.name, options, None)?;
+        if let Err(error) = plan.apply_tun(&format!("tun inbound {tag}")) {
             device.close();
             return Err(error);
         }

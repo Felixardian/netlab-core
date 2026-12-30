@@ -675,11 +675,54 @@ pub fn bind_to_interface(fd: i32, name: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+// sing/common/control/bind_darwin.go chooses the option by socket family.
+#[cfg(target_vendor = "apple")]
+pub fn bind_to_interface(fd: i32, name: &str) -> io::Result<()> {
+    if fd < 0 || name.is_empty() {
+        return Ok(());
+    }
+    let index = interface_index(name);
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("network interface {name:?} not found"),
+        ));
+    }
+    // SAFETY: the zeroed storage has space for either socket address.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+    if unsafe { libc::getsockname(fd, std::ptr::addr_of_mut!(addr).cast(), &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (level, option) = match i32::from(addr.ss_family) {
+        libc::AF_INET => (libc::IPPROTO_IP, libc::IP_BOUND_IF),
+        libc::AF_INET6 => (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an IP socket",
+            ))
+        }
+    };
+    // SAFETY: index is a live unsigned interface index for this call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            std::ptr::addr_of!(index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub fn bind_to_interface(_fd: i32, _name: &str) -> io::Result<()> {
-    // No SO_BINDTODEVICE equivalent wired (IP_BOUND_IF on Apple
-    // platforms is not ported); the protector callback is the
-    // supported host control there.
     Ok(())
 }
 
@@ -1067,7 +1110,12 @@ mod tests {
         // No protector: bind to the host-pushed default interface.
         set_socket_protector(None);
         set_default_interface(DefaultInterface {
-            name: "lo".into(),
+            name: if cfg!(target_vendor = "apple") {
+                "lo0"
+            } else {
+                "lo"
+            }
+            .into(),
             index: 1,
         });
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1245,5 +1293,36 @@ mod tests {
                 protect_fd(0).unwrap();
             }),
         ));
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn batch115_apple_binds_the_actual_socket_family() {
+    use std::os::fd::AsRawFd;
+    for (bind, level, key) in [
+        ("127.0.0.1:0", libc::IPPROTO_IP, libc::IP_BOUND_IF),
+        ("[::1]:0", libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+    ] {
+        let socket = std::net::UdpSocket::bind(bind).unwrap();
+        bind_to_interface(socket.as_raw_fd(), "lo0").unwrap();
+        let mut index = 0u32;
+        let mut len = std::mem::size_of_val(&index) as libc::socklen_t;
+        // SAFETY: getsockopt writes the interface index into a u32.
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    level,
+                    key,
+                    std::ptr::addr_of_mut!(index).cast(),
+                    &mut len,
+                )
+            },
+            0
+        );
+        assert_ne!(index, 0);
+        assert_eq!(index, interface_index("lo0"));
+        assert!(bind_to_interface(socket.as_raw_fd(), "no-such-lab0").is_err());
     }
 }

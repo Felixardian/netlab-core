@@ -332,11 +332,15 @@ pub(crate) unsafe fn impl_update_default_interface(
                 name,
                 index: interface_index,
             });
-            if no_network {
-                inner.host_environment.network_type = None;
-                inner.host_environment.network_is_expensive = None;
-                inner.host_environment.network_is_constrained = None;
-            } else {
+            // A monitor push may precede enumeration. Never carry over the
+            // last network's socket owners, resolver addresses or Wi-Fi ID.
+            if no_network
+                || interface_changed
+                || previous_env.network_type.as_deref() != Some(network_type)
+            {
+                inner.host_environment.clear_network_fields();
+            }
+            if !no_network {
                 inner.host_environment.network_type = Some(network_type.to_string());
                 inner.host_environment.network_is_expensive = Some(is_expensive != 0);
                 inner.host_environment.network_is_constrained = Some(is_constrained != 0);

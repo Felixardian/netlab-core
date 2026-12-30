@@ -150,21 +150,23 @@ impl SystemProxyGuard {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn listener_host(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        // common/listener.Start uses this for either unspecified family.
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    }
+}
+
 /// Set the GNOME system proxy to a bound mixed/http listener.
 /// Unspecified listen addresses become loopback (official
 /// listener behaviour); a specific address is used as-is.
 pub fn apply(addr: SocketAddr, socks: bool) -> Result<SystemProxyGuard, CoreError> {
     #[cfg(target_os = "linux")]
     {
-        let host = if addr.ip().is_unspecified() {
-            if addr.is_ipv6() {
-                "::1".to_string()
-            } else {
-                "127.0.0.1".to_string()
-            }
-        } else {
-            addr.ip().to_string()
-        };
+        let host = listener_host(addr);
         apply_with(&gsettings, &host, addr.port(), socks)
     }
     #[cfg(not(target_os = "linux"))]
@@ -310,5 +312,17 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("only implemented on Linux"), "{error}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch115_listener_proxy_host() {
+    for (listen, host) in [
+        ("[::]:8080", "127.0.0.1"),
+        ("0.0.0.0:8080", "127.0.0.1"),
+        ("[2001:db8::1]:8080", "2001:db8::1"),
+    ] {
+        assert_eq!(listener_host(listen.parse().unwrap()), host);
     }
 }

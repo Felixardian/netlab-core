@@ -57,6 +57,49 @@ impl PlatformPlan {
         Ok(())
     }
 
+    /// TUN plans pair each address and route with one undo in reverse
+    /// order. A Windows MTU update has no undo on the disposable adapter.
+    /// Commit only successfully installed resources to the drop guard.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn apply_tun(&mut self, what: &str) -> Result<(), CoreError> {
+        self.apply_with(what, run_command)
+    }
+
+    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    fn apply_with(
+        &mut self,
+        what: &str,
+        mut run: impl FnMut(&CommandSpec) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let mut undo = self.teardown.iter().rev();
+        let mut installed = Vec::new();
+        for command in &self.setup {
+            let mtu = command.program == "netsh"
+                && command.args.get(3).is_some_and(|v| v == "subinterface");
+            let rollback = if mtu { None } else { undo.next() };
+            if let Err(error) = run(command) {
+                // Interface routes have no gateway. On Darwin EEXIST
+                // means another interface owns this entry.
+                if command.program == "route"
+                    && command.args.iter().any(|x| x == "-interface")
+                    && error.to_string().contains("File exists")
+                {
+                    continue;
+                }
+                for cmd in installed.iter().rev() {
+                    let _ = run(cmd);
+                }
+                return Err(msg(format!("{what}: {error}")));
+            }
+            if let Some(cmd) = rollback {
+                installed.push(cmd.clone());
+            }
+        }
+        installed.reverse();
+        self.teardown = installed;
+        Ok(())
+    }
+
     pub fn teardown_best_effort(&self) {
         for command in &self.teardown {
             let _ = run_command(command);
@@ -66,7 +109,11 @@ impl PlatformPlan {
 
 pub(super) fn run_command(command: &CommandSpec) -> Result<(), CoreError> {
     use std::io::Write;
-    let mut child = std::process::Command::new(&command.program)
+    let mut process = std::process::Command::new(&command.program);
+    if command.program == "route" {
+        process.env("LC_ALL", "C");
+    }
+    let mut child = process
         .args(&command.args)
         .stdin(if command.stdin.is_some() {
             std::process::Stdio::piped()
@@ -95,10 +142,12 @@ pub(super) fn run_command(command: &CommandSpec) -> Result<(), CoreError> {
         Ok(())
     } else {
         Err(msg(format!(
-            "`{} {}` failed: {} (administrator/root required)",
+            "`{} {}` failed ({}): {} {}",
             command.program,
             command.args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
         )))
     }
 }
@@ -391,4 +440,75 @@ pub fn windows_tun_plan(
     }
     plan.teardown.reverse();
     Ok(plan)
+}
+
+#[cfg(test)]
+mod batch115 {
+    use super::*;
+
+    #[test]
+    fn duplicate_darwin_route_is_not_owned_and_windows_errors_are_fatal() {
+        let t = TunOptions {
+            address: vec!["192.0.2.1/30".into()],
+            auto_route: true,
+            ..Default::default()
+        };
+        let mut mac = darwin_tun_plan("lab", &t, None).unwrap();
+        let skip = mac.setup[1].args[4].clone();
+        let count = mac.teardown.len();
+        mac.apply_with("lab", |c| {
+            if c.args.contains(&skip) {
+                Err(msg("File exists"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(mac.teardown.len(), count - 1);
+        assert!(!mac.teardown.iter().any(|c| c.args.contains(&skip)));
+        let mut windows = windows_tun_plan("lab", &t, None).unwrap();
+        let mut undone = Vec::new();
+        let result = windows.apply_with("lab", |c| {
+            if c.args.iter().any(|a| a == "prefix=0.0.0.0/1") {
+                return Err(msg("File exists"));
+            }
+            if c.args.iter().any(|a| a == "delete") {
+                undone.push(c.clone());
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(undone.len(), 2);
+        assert!(undone[0].args.contains(&"prefix=0.0.0.0/0".to_string()));
+        assert!(undone[1].args.contains(&"address".to_string()));
+    }
+
+    #[test]
+    fn failure_keeps_unowned_routes_out_of_rollback() {
+        let t = TunOptions {
+            address: vec!["192.0.2.1/30".into()],
+            auto_route: true,
+            ..Default::default()
+        };
+        for mut plan in [
+            darwin_tun_plan("lab", &t, None).unwrap(),
+            windows_tun_plan("lab", &t, None).unwrap(),
+        ] {
+            let mut calls = Vec::new();
+            let result = plan.apply_with("lab", |c| {
+                calls.push(c.clone());
+                if c.args.iter().any(|s| s == "add") {
+                    return Err(msg("synthetic collision"));
+                }
+                Ok(())
+            });
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic collision"));
+            assert!(calls.iter().all(|c| !(c.args.iter().any(|a| a == "delete")
+                && (c.program == "route" || c.args.iter().any(|a| a == "route")))));
+            assert_eq!(calls.last(), plan.teardown.last());
+        }
+    }
 }

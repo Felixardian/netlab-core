@@ -7,9 +7,8 @@
 //! `redirect_iptables.go` (iptables fallback chains),
 //! `nfqueue_linux.go` (pre-match packet parse, judging dedup,
 //! verdict mapping, iptables DNS destination rewrite and
-//! address filter), `redirect_route_linux.go` (fwmark policy
-//! rules; connected-route table approximated by the output-
-//! mark goto-nop rule in `linux_tun.rs`) and sing-box
+//! address filter), `tun_linux.go` (fwmark policy rules in
+//! `linux_tun/routes.rs`) and sing-box
 //! `protocol/tun/inbound.go` (DISABLE_NFTABLES env, mark-mode
 //! disable validation). Semantics compared, not copied;
 //! netfilter state is installed through the `nft` /
@@ -17,8 +16,10 @@
 //! the nfqueue itself is raw NFNL netlink.
 //!
 //! Deviations, stated explicitly:
-//! - Marks are exact-match (no output-mark mask algebra);
-//!   conntrack marks carry the verdict to later packets of a
+//! - The separate priority-1 connected route table of redirect_route_linux.go
+//!   is not implemented.
+//! - Netfilter still compares exact marks. Linux policy routing masks the output mark.
+//!   Conntrack marks carry the verdict to later packets of a
 //!   flow instead of re-queueing them.
 //! - DNS hijack DNAT (nft) covers UDP; TCP DNS is judged and
 //!   redirected, the L4 hijack-dns rule decides. The

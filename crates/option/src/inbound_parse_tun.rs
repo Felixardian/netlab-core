@@ -491,3 +491,28 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn batch115_tun_four_check_boundaries() {
+    // reF1nd option/tun.go exposes this flag as a regular bool.
+    for enabled in [false, true] {
+        let parsed = crate::parse(&format!(
+            r#"{{"inbounds":[{{"type":"tun","auto_redirect_disable_mark_mode":{enabled}}}]}}"#
+        ))
+        .unwrap();
+        let crate::InboundKind::Tun(tun) = &parsed.inbounds[0].kind else {
+            panic!("TUN required")
+        };
+        assert_eq!(tun.auto_redirect_disable_mark_mode, enabled);
+    }
+    // These two reF1nd check successes are intentionally rejected here:
+    // the runtime must not silently pick a different stack or DNS mode.
+    for (field, value) in [("dns_mode", "unknown"), ("stack", "invalid")] {
+        let err = crate::parse(&format!(
+            r#"{{"inbounds":[{{"type":"tun","{field}":"{value}"}}]}}"#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(field) && err.contains(value), "{err}");
+    }
+}

@@ -104,7 +104,22 @@ pub fn route_ranges(
     options: &TunOptions,
     target: RouteTarget,
 ) -> Result<Vec<(IpAddr, u8)>, CoreError> {
+    collect_ranges(options, target, false)
+}
+
+/// Native Linux installs the direct routes of both families before any
+/// synthetic DNS host route (sing-tun tun_linux.go Options.routes).
+pub fn linux_device_ranges(options: &TunOptions) -> Result<Vec<(IpAddr, u8)>, CoreError> {
+    collect_ranges(options, RouteTarget::Linux, true)
+}
+
+fn collect_ranges(
+    options: &TunOptions,
+    target: RouteTarget,
+    defer_dns: bool,
+) -> Result<Vec<(IpAddr, u8)>, CoreError> {
     let mut out = Vec::new();
+    let mut dns_routes = Vec::new();
     if target == RouteTarget::Windows && !options.auto_route {
         return Ok(out);
     }
@@ -128,6 +143,12 @@ pub fn route_ranges(
         } else if matches!(target, RouteTarget::Darwin | RouteTarget::AppleExtension) {
             include.extend(networks.into_iter().filter(|(start, end)| start != end));
         }
+        // Windows keeps /0 and adds both /1s to avoid a last-SYN
+        // retransmit escaping through an equal-prefix foreign interface.
+        // Any explicit include disables splitting for both families.
+        let split_windows = target == RouteTarget::Windows
+            && options.route_address.is_empty()
+            && exclude.is_empty();
         let mut result = difference(include, exclude);
         if target == RouteTarget::Linux {
             if v6 && !options.auto_route && default {
@@ -148,7 +169,11 @@ pub fn route_ranges(
                         IpAddr::V6(a) => u128::from(a),
                     };
                     if !result.iter().any(|&(lo, hi)| lo <= n && n <= hi) {
-                        result.push((n, n));
+                        if defer_dns {
+                            dns_routes.push((addr, width as u8));
+                        } else {
+                            result.push((n, n));
+                        }
                     }
                 }
             }
@@ -156,7 +181,13 @@ pub fn route_ranges(
         for span in result {
             to_prefixes(span, v6, &mut out);
         }
+        if split_windows {
+            let midpoint = 1u128 << (width - 1);
+            to_prefixes((0, midpoint - 1), v6, &mut out);
+            to_prefixes((midpoint, host_mask(width)), v6, &mut out);
+        }
     }
+    out.extend(dns_routes);
     Ok(out)
 }
 
@@ -229,5 +260,82 @@ mod tests {
             ranges(&options, RouteTarget::Linux),
             ["198.51.100.0/24", "::/0"]
         );
+    }
+}
+
+#[cfg(test)]
+mod batch115 {
+    use super::*;
+    #[test]
+    fn windows_split_only_on_unqualified_default_routes() {
+        let mut t = TunOptions {
+            auto_route: true,
+            address: vec!["192.0.2.1/30".into(), "2001:db8::1/126".into()],
+            ..Default::default()
+        };
+        let ranges = |t: &TunOptions| {
+            route_ranges(t, RouteTarget::Windows)
+                .unwrap()
+                .into_iter()
+                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranges(&t),
+            [
+                "0.0.0.0/0",
+                "0.0.0.0/1",
+                "128.0.0.0/1",
+                "::/0",
+                "::/1",
+                "8000::/1"
+            ]
+        );
+        t.route_exclude_address.push("0.0.0.0/0".into());
+        assert_eq!(ranges(&t), ["::/0", "::/1", "8000::/1"]);
+        t.route_address.push("198.51.100.0/24".into());
+        assert_eq!(ranges(&t), ["::/0"]);
+        t.auto_route = false;
+        assert!(ranges(&t).is_empty());
+    }
+    #[test]
+    fn linux_device_defers_extra_dns_routes() {
+        let t = TunOptions {
+            auto_route: true,
+            auto_redirect: true,
+            address: vec!["192.0.2.1/30".into(), "2001:db8::1/126".into()],
+            route_address: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            linux_device_ranges(&t).unwrap(),
+            [
+                ("198.51.100.0".parse().unwrap(), 24),
+                ("::".parse().unwrap(), 0),
+                ("192.0.2.2".parse().unwrap(), 32)
+            ]
+        );
+    }
+    #[test]
+    fn preserve_explicit_prefixes_without_subtraction() {
+        let t = TunOptions {
+            auto_route: true,
+            address: vec!["192.0.2.1/30".into()],
+            route_address: vec!["198.51.100.128/25".into(), "198.51.100.0/25".into()],
+            ..Default::default()
+        };
+        for target in [
+            RouteTarget::Windows,
+            RouteTarget::Linux,
+            RouteTarget::Android,
+        ] {
+            assert_eq!(
+                route_ranges(&t, target).unwrap(),
+                [
+                    ("198.51.100.128".parse().unwrap(), 25),
+                    ("198.51.100.0".parse().unwrap(), 25)
+                ]
+            );
+        }
     }
 }

@@ -309,7 +309,7 @@ impl Drop for Guard {
 
 pub(super) fn start(
     file: File,
-    plan: PlatformPlan,
+    mut plan: PlatformPlan,
     mtu: usize,
     tag: &str,
     bursts: Option<common::inbound::BurstTx>,
@@ -339,7 +339,7 @@ pub(super) fn start(
         .clone()
         .try_reserve_owned()
         .map_err(|_| msg("tun: cannot reserve shutdown slot"))?;
-    plan.apply(&format!("tun inbound {tag}"))?;
+    plan.apply_tun(&format!("tun inbound {tag}"))?;
     let mut guard = Guard {
         device: device.clone(),
         wake: stop,

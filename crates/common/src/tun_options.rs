@@ -160,6 +160,34 @@ impl TunOptions {
             .collect()
     }
 
+    /// reF1nd protocol/tun.NewInbound registers a host mark only
+    /// when the redirector operates in this network namespace.
+    pub fn host_redirect_mark(&self) -> Option<u32> {
+        if !self.auto_redirect
+            || self.auto_redirect_disable_mark_mode
+            || self.netns.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        Some(match self.auto_redirect_output_mark {
+            0 => 0x2024,
+            m => m,
+        })
+    }
+
+    pub fn redirect_conflict(&self, android: bool) -> Option<&'static str> {
+        if android && self.auto_redirect_disable_mark_mode {
+            return Some("`auto_redirect_disable_mark_mode` is not supported on Android");
+        }
+        if self.auto_redirect
+            && self.auto_redirect_disable_mark_mode
+            && (!self.route_address_set.is_empty() || !self.route_exclude_address_set.is_empty())
+        {
+            return Some("`auto_redirect` mark mode cannot be disabled with `route_address_set` or `route_exclude_address_set`");
+        }
+        None
+    }
+
     /// Stack as configured. Official built without gVisor
     /// falls back from gvisor/mixed to the default stack
     /// (protocol/tun); this kernel implements all four
@@ -215,4 +243,28 @@ mod tests {
         assert_eq!(tun.mtu_for_platform(true, false), 9000);
         assert_eq!(tun.mtu_for_platform(false, true), 4064);
     }
+}
+
+#[test]
+fn batch115_redirect_mark_and_platform_boundaries() {
+    let mut t = TunOptions {
+        auto_redirect_disable_mark_mode: true,
+        ..Default::default()
+    };
+    assert!(t.redirect_conflict(true).unwrap().contains("Android"));
+    assert!(t.redirect_conflict(false).is_none());
+    t.auto_redirect = true;
+    t.auto_route = true;
+    assert_eq!(t.host_redirect_mark(), None);
+    t.route_exclude_address_set.push("lab".into());
+    assert!(t.redirect_conflict(false).is_some());
+    t.auto_redirect_disable_mark_mode = false;
+    assert_eq!(t.host_redirect_mark(), Some(0x2024));
+    t.auto_redirect_output_mark = 31;
+    assert_eq!(t.host_redirect_mark(), Some(31));
+    t.netns = Some("lab".into());
+    assert_eq!(t.host_redirect_mark(), None);
+    t.netns = None;
+    t.auto_redirect = false;
+    assert_eq!(t.host_redirect_mark(), None);
 }

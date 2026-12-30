@@ -17,8 +17,6 @@ pub enum Backend {
 pub struct RedirectState {
     pub(crate) options: TunOptions,
     pub(crate) name: String,
-    pub(crate) table: i64,
-    pub(crate) rule_start: i64,
     pub(crate) backend: Backend,
     pub(crate) nfqueue: Mutex<Option<NfqueueHandler>>,
     pub(crate) addresses: Mutex<RouteAddresses>,
@@ -85,7 +83,6 @@ impl RedirectState {
                 }
             }
         }
-        remove_fwmark_rules(&self.options, self.table, self.rule_start);
         if let Some(mut handler) = self.nfqueue.lock().unwrap().take() {
             handler.close();
         }
@@ -98,103 +95,15 @@ impl Drop for RedirectState {
     }
 }
 
-pub(crate) fn fwmark_priorities(options: &TunOptions, rule_start: i64) -> (i64, i64) {
-    // (input, output-goto) priorities. The configured
-    // fallback index replaces the input rule priority
-    // (existing behavior); output goto sits just above it.
-    let input = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
-        options.auto_redirect_iproute2_fallback_rule_index
-    } else {
-        rule_start - 1
-    };
-    (input, input - 1)
-}
-
-pub(crate) fn install_fwmark_rules(
-    options: &TunOptions,
-    table: i64,
-    rule_start: i64,
-) -> Result<(), CoreError> {
-    let (input_mark, output_mark, _) = effective_marks(options);
-    let (input_priority, output_priority) = fwmark_priorities(options, rule_start);
-    let nop = rule_start + 10;
-    for family in ["-4", "-6"] {
-        // Bypass/output-marked traffic skips the tun rules
-        // entirely (true kernel bypass): goto the nop rule,
-        // then main-table routing decides.
-        run(
-            "ip",
-            &[
-                family,
-                "rule",
-                "add",
-                "priority",
-                &output_priority.to_string(),
-                "fwmark",
-                &format!("{output_mark:#x}"),
-                "goto",
-                &nop.to_string(),
-            ],
-            None,
-        )?;
-        run(
-            "ip",
-            &[
-                family,
-                "rule",
-                "add",
-                "priority",
-                &input_priority.to_string(),
-                "fwmark",
-                &format!("{input_mark:#x}"),
-                "table",
-                &table.to_string(),
-            ],
-            None,
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn remove_fwmark_rules(options: &TunOptions, table: i64, rule_start: i64) {
-    let (input_mark, output_mark, _) = effective_marks(options);
-    let (input_priority, output_priority) = fwmark_priorities(options, rule_start);
-    let nop = rule_start + 10;
-    for family in ["-4", "-6"] {
-        ip_best_effort(&[
-            family,
-            "rule",
-            "del",
-            "priority",
-            &output_priority.to_string(),
-            "fwmark",
-            &format!("{output_mark:#x}"),
-            "goto",
-            &nop.to_string(),
-        ]);
-        ip_best_effort(&[
-            family,
-            "rule",
-            "del",
-            "priority",
-            &input_priority.to_string(),
-            "fwmark",
-            &format!("{input_mark:#x}"),
-            "table",
-            &table.to_string(),
-        ]);
-    }
-}
-
 /// Install auto_redirect: nfqueue handler first (queue rules
-/// bypass until bound), then netfilter + fwmark rules.
+/// bypass until bound), then netfilter. Policy routing belongs to linux_tun.
 /// Backend: nftables unless DISABLE_NFTABLES or the nft
 /// probe fails and iptables exists (initializeBackend).
 pub fn install(
     options: &TunOptions,
     name: &str,
-    table: i64,
-    rule_start: i64,
+    _table: i64,
+    _rule_start: i64,
     port: u16,
     context: &AutoRedirectContext,
     tag: &str,
@@ -288,8 +197,6 @@ pub fn install(
     let state = Arc::new(RedirectState {
         options: options.clone(),
         name: name.to_string(),
-        table,
-        rule_start,
         backend,
         nfqueue: Mutex::new(Some(handler)),
         addresses: Mutex::new(addresses),
@@ -319,7 +226,8 @@ pub fn install(
                 }
             }
         }
-        install_fwmark_rules(options, table, rule_start)
+        // The device owns all policy rules, including cleanup on failure.
+        Ok(())
     })();
     if let Err(error) = setup {
         state.close();
