@@ -315,9 +315,12 @@ impl Conn {
     }
 
     fn backlogged_upload(&self) -> bool {
+        // With a small MSS even a full burst may be the whole
+        // flight. In that case use only the already-queued policy.
         self.ws_enabled
+            && self.mss >= 1024
             && self.rx_ready_len >= 256 * 1024
-            && self.ack_pending < (64 * self.mss).min(128 * 1024)
+            && self.ack_pending < 128 * 1024
             && self.rcv_nxt - self.ack_pending as i64 >= ACK_RAMP_BYTES
             && self.advertised_window() >= (2 * self.mss) as u64
             && self.rx_ooo.is_empty()
@@ -3137,6 +3140,36 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_backlog_bulk_can_cover_a_full_mtu_turn_but_never_two() {
+        let (mut e, id, isn) = tun_established();
+        e.set_read_buffer(id, 1024 * 1024);
+        let ack = isn.wrapping_add(1);
+        let mut seq = 1001;
+        for _ in 0..8 {
+            e.input_owned(
+                client_packet(seq, ack, FLAG_ACK, 65535, &[], &[3; 32768], 0),
+                19,
+            );
+            seq += 32768;
+        }
+        e.poll(19);
+        assert_eq!(e.take_output().len(), 1);
+        for turn in 0..2 {
+            for _ in 0..64 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[4; 1448], 0),
+                    20,
+                );
+                seq += 1448;
+            }
+            e.poll_with_ingress(20, true);
+            assert_eq!(e.output_len(), turn);
+        }
+        assert_eq!(parse_segment(&e.take_output()[0]).unwrap().ack, seq);
+        assert_eq!(e.next_deadline_ms(), None);
     }
 
     #[test]
