@@ -302,6 +302,7 @@ impl Conn {
                 // There is already a large receive queue for the bridge
                 // to drain. Combine a small run with its next credit,
                 // but never wait for an entire delayed-ACK interval.
+                self.backlog_ack = true;
                 now_ms.saturating_add(1)
             } else if burst_acks && (self.rcv_nxt < ACK_RAMP_BYTES || due) {
                 now_ms
@@ -316,7 +317,7 @@ impl Conn {
     fn backlogged_upload(&self) -> bool {
         self.ws_enabled
             && self.rx_ready_len >= 256 * 1024
-            && self.ack_pending < 128 * 1024
+            && self.ack_pending < (64 * self.mss).min(128 * 1024)
             && self.rcv_nxt - self.ack_pending as i64 >= ACK_RAMP_BYTES
             && self.advertised_window() >= (2 * self.mss) as u64
             && self.rx_ooo.is_empty()
@@ -330,12 +331,9 @@ impl Conn {
     fn can_combine_ack(&self) -> bool {
         let cap = (self.receive_capacity as usize / 4)
             .min(128 * 1024)
-            .min(if self.mss < 1024 {
-                64 * self.mss
-            } else {
-                usize::MAX
-            });
-        self.ack_pending >= ack_threshold(self)
+            .min(64 * self.mss);
+        !self.backlog_ack
+            && self.ack_pending >= ack_threshold(self)
             && self.ack_pending < cap
             && self.rcv_nxt - self.ack_pending as i64 >= ACK_RAMP_BYTES
             && self.ws_enabled
@@ -605,6 +603,7 @@ impl TcpEngine {
             rx_drained_since_ms: now_ms,
             published_edge: receive_capacity as i64,
             ack_pending: 0,
+            backlog_ack: false,
             ack_deadline_ms: None,
             force_ack: false,
             window_update_pending: false,
@@ -888,6 +887,7 @@ impl TcpEngine {
             // without spinning on an expired timer under backpressure.
             if let Some(c) = self.conns.get_mut(&id) {
                 c.ack_deadline_ms = Some(now_ms.saturating_add(DELAYED_ACK_MS));
+                c.backlog_ack = false;
                 c.force_ack = false;
             }
             return;
@@ -2353,6 +2353,11 @@ impl TcpEngine {
             }
             conn.rx_ready_len -= total;
             conn.rx_consumed += total as i64;
+            // Even a sender with a small flight can make progress
+            // as soon as the bridge accepts any of the backlog.
+            if conn.backlog_ack {
+                conn.schedule_ack(now_ms);
+            }
             // Dynamic receive capacity (moderateReceiveCapacity
             // shape): grow toward the profile/pressure limit
             // when the application drains a large share.
@@ -3132,6 +3137,44 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_backlog_small_mss_limit_and_bridge_release() {
+        for (mss, drain) in [(512, false), (1460, true), (1460, false)] {
+            let (mut e, id, isn) = tun_established();
+            e.set_read_buffer(id, 1024 * 1024);
+            e.conns.get_mut(&id).unwrap().mss = mss;
+            let ack = isn.wrapping_add(1);
+            let mut seq = 1001;
+            for _ in 0..8 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[3; 32768], 0),
+                    19,
+                );
+                seq += 32768;
+            }
+            e.poll(19);
+            assert_eq!(e.take_output().len(), 1);
+            for _ in 0..64 {
+                e.input_owned(
+                    client_packet(seq, ack, FLAG_ACK, 65535, &[], &[4; 512], 0),
+                    20,
+                );
+                seq += 512;
+            }
+            if drain {
+                assert_eq!(e.next_deadline_ms(), Some(21));
+                assert_eq!(e.read(id, 64 * 1024, 20).len(), 64 * 1024);
+            }
+            let due = if drain || mss == 512 { 20 } else { 21 };
+            assert_eq!(e.next_deadline_ms(), Some(due));
+            e.poll_with_ingress(due, true);
+            let out = e.take_output();
+            assert_eq!(out.len(), 1);
+            assert_eq!(parse_segment(&out[0]).unwrap().ack, seq);
+            assert!(!e.conns[&id].backlog_ack);
+        }
     }
 
     #[test]

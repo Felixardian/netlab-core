@@ -122,6 +122,8 @@ pub(crate) struct Conn {
     pub(crate) rx_drained_since_ms: u64,
     pub(crate) published_edge: i64, // rcv offset edge advertised
     pub(crate) ack_pending: usize,
+    // A bulk ACK can wait for one bridge drain or the next tick.
+    pub(crate) backlog_ack: bool,
     pub(crate) ack_deadline_ms: Option<u64>,
     pub(crate) force_ack: bool,
     pub(crate) window_update_pending: bool,
@@ -207,6 +209,7 @@ impl Conn {
         stats.window_update_acks += u64::from(self.window_update_pending);
         self.window_update_pending = false;
         self.ack_pending = 0;
+        self.backlog_ack = false;
         self.ack_deadline_ms = None;
         self.force_ack = false;
     }
