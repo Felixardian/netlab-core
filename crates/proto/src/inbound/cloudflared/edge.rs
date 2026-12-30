@@ -81,17 +81,17 @@ pub(super) async fn discover_region(
     filter_family(fallback_edge_ips(region_index), edge_ip_version)
 }
 
-/// Exponential reconnect backoff: 1,2,4,... capped at 64s
-/// (plus caller-added jitter).
+// Supervisor caps retry count at five. Keep the existing base
+// sequence separate from the randomized half-open interval.
 pub(super) fn backoff_delay(consecutive_failures: u32) -> Duration {
-    let shift = consecutive_failures.min(6);
-    Duration::from_secs(1u64 << shift)
+    Duration::from_secs(1u64 << consecutive_failures.min(6))
 }
 
-pub(super) fn jitter() -> Duration {
-    let mut byte = [0u8; 2];
-    let _ = getrandom::fill(&mut byte);
-    Duration::from_millis((u16::from_le_bytes(byte) % 1000) as u64)
+pub(super) fn retry_delay(retries: u8) -> Duration {
+    let half = backoff_delay(u32::from(retries)) / 2;
+    let mut bytes = [0; 8];
+    let _ = getrandom::fill(&mut bytes);
+    half + Duration::from_nanos(u64::from_ne_bytes(bytes) % half.as_nanos() as u64)
 }
 
 pub(super) fn random_uuid() -> [u8; 16] {
