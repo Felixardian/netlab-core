@@ -1228,6 +1228,20 @@ impl DeviceInput {
             None => !self.single.is_empty(),
         }
     }
+    /// Reserve one bounded receive for a run of single-frame channel
+    /// messages. A maximum-size IPv6 frame is 40 + 65535 bytes. Limit
+    /// the first drain even when hosts provide jumbo IP packets.
+    async fn begin_batch(&mut self, out: &mut Vec<Vec<u8>>, limit: usize, bytes: usize) -> usize {
+        if self.bursts.is_some() {
+            if let Some(packet) = self.recv().await {
+                out.push(packet);
+                return 1;
+            }
+            return 0;
+        }
+        let count = limit.min(bytes.div_ceil(65535 + 40).max(1));
+        self.single.recv_many(out, count).await
+    }
     async fn recv(&mut self) -> Option<Vec<u8>> {
         let Some(rx) = &mut self.bursts else {
             return self.single.recv().await;
@@ -1774,33 +1788,19 @@ async fn run_stack(
                 (a, b) => a.or(b),
             }
         };
+        // Keep the profile's byte and frame limits under pressure.
+        // Only the first receive can park. After that, empty ends a turn.
+        let burst_bytes = match current_pressure {
+            MemoryPressure::None => profile_params.engine_burst_bytes,
+            MemoryPressure::Warning => profile_params.engine_burst_bytes / 2,
+            MemoryPressure::Critical => 0,
+        };
+        batch_buffers.clear();
         tokio::select! {
             biased;
-            packet = ingress_rx.recv() => {
-                let Some(first) = packet else { break };
-                // Packet-IO batch (sing-tun readBurst /
-                // profile readBatch): drain up to read_batch
-                // already-queued packets and dispatch them
-                // before servicing engines again, instead of
-                // one select wakeup per packet.
-                batch_buffers.clear();
-                // Byte-bounded ingress batch, not just a
-                // packet count: read_batch jumbo packets
-                // would pin ~4MiB per turn. The profile
-                // engine burst budget (full 1MiB, compact
-                // 256KiB) caps the drain; memory pressure
-                // halves it at warning and reduces it to
-                // the first packet at critical. Packets
-                // stay queued in the channel (backpressure
-                // to the device reader), never dropped
-                // here.
-                let burst_bytes = match current_pressure {
-                    MemoryPressure::None => profile_params.engine_burst_bytes,
-                    MemoryPressure::Warning => profile_params.engine_burst_bytes / 2,
-                    MemoryPressure::Critical => 0,
-                };
-                let mut batch_bytes = first.len();
-                batch_buffers.push(first);
+            count = ingress_rx.begin_batch(&mut batch_buffers, profile_params.read_batch, burst_bytes) => {
+                if count == 0 { break; }
+                let mut batch_bytes: usize = batch_buffers.iter().map(Vec::len).sum();
                 while batch_buffers.len() < profile_params.read_batch
                     && batch_bytes < burst_bytes
                 {
@@ -3014,6 +3014,24 @@ mod bridge_pump_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn bounded_batch_preserves_pressure_order_and_shutdown() {
+        let (tx, rx) = mpsc::channel(8);
+        for i in 0..6 {
+            tx.try_send(vec![i]).unwrap();
+        }
+        drop(tx);
+        let mut input = super::DeviceInput::new(rx, None);
+        let mut batch = Vec::new();
+        assert_eq!(input.begin_batch(&mut batch, 64, 0).await, 1);
+        assert!(input.queued());
+        assert_eq!(input.begin_batch(&mut batch, 2, 1 << 20).await, 2);
+        assert_eq!(input.begin_batch(&mut batch, 64, 1 << 20).await, 3);
+        assert_eq!(input.begin_batch(&mut batch, 64, 1 << 20).await, 0);
+        assert_eq!(batch.concat(), [0, 1, 2, 3, 4, 5]);
+        assert!(!input.queued());
+    }
 
     #[tokio::test]
     async fn device_burst_retains_tail_across_yield_and_close() {
