@@ -267,19 +267,29 @@ oom-killer memory-pressure callback) and
   Recovery, FIN, negotiated CE and a window rounding down to zero
   can still force an immediate ACK. A whole window unit of renewed
   credit reopens a zero window immediately (128 bytes with shift 7).
-- The data ACK threshold stays unchanged across loads. The
-  busy multi-flow heuristic from sing-tun is omitted to avoid
-  delaying small congestion windows. With more than half the window
-  free and no pending data ACK, the standalone credit threshold is
-  max(usual update threshold, min(capacity/4, 256 KiB)). This
-  avoids a second ACK for small drains after a previous ACK.
+- After startup, a window-scaled in-order upload can combine an
+  ordinary due ACK with an already queued turn in the same millisecond.
+  It needs more than half the window free and either bridge progress
+  or at least 32 KiB of pending data. Flush at the end of a turn
+  reaching min(64 MSS, capacity/4, 128 KiB). With at least 256 KiB
+  unread, MSS >= 1024 and at least two MSS of credit, an ordinary
+  threshold ACK below 128 KiB may instead wait until the next clock
+  tick or the first bridge drain. Forced ACKs still take priority.
+  These local signals replace sing-tun's engine-wide busy heuristic.
+  Standalone window credit uses max(usual update threshold,
+  min(capacity/4, 256 KiB)) with over half the window free or
+  more than 128 KiB free on a scaled connection.
 - The own-engine bridge reserves space before reading. A flow queues
   at most four batches of 64 KiB and 64 chunks each, plus one batch
   being written. These are payload bounds, excluding packet headers,
   allocator overhead, engine buffers and any upstream buffering.
   An empty batch signals EOF after all readable bytes are handed off.
   A full queue keeps unread payload in the receive window. The writer
-  wakes a waiting stack when it consumes a batch.
+  wakes a waiting stack when it consumes a batch. Regular uploads
+  leave a packet straddling the 64 KiB limit for the next slot.
+  An exact turn cut and an oversized first chunk still split.
+  Download readers notify once per armed readiness scan. EOF,
+  abort and upload-space signals remain independent.
 - A rejected engine enqueue leaves ACK state pending. Pure ACKs retry
   on a timer. New data and FIN consume sequence space only on success.
   TCP output reserves host channel slots before draining. For borrowed
@@ -469,6 +479,17 @@ the data-plane cases loudly; control-plane and cleanup
 still run.
 
 ## Performance baseline harness
+
+For one direction at a time, use
+`cargo run --release -p sing-box-box --example tun_bulk -- up 1460 256 262144`.
+The arguments are direction (up/down), payload size, upload flight
+in segments and segment count. The client negotiates MSS and window
+scaling and checks checksums, sequence and byte delivery. CPU covers
+the entire process. On macOS, events are Unix calls, Mach calls and
+context switches. Build separately with `TUN_COUNT_ALLOC=1` for
+allocator diagnostics. The download client ACKs each data packet.
+These are packet-channel runs with a TCP peer on localhost.
+
 
 `crates/box/examples/tun_bench.rs`: in-memory packet channel +
 stack + direct outbound to a loopback echo server, raw-packet
