@@ -282,39 +282,9 @@ pub(crate) async fn dial_tls13_inner(
     let mut reality_auth_key: Option<Vec<u8>> = None;
     let mut reality_plain: Option<[u8; 16]> = None;
     if let Some(reality) = reality {
-        let public_key = crate::tls::base64_decode_url(reality.public_key.trim())
-            .ok_or_else(|| msg("reality: decode public_key"))?;
-        if public_key.len() != 32 {
-            return Err(msg("reality: invalid public_key"));
-        }
-        let short_id =
-            decode_hex(&reality.short_id).ok_or_else(|| msg("reality: decode short_id"))?;
-        if short_id.len() > 8 {
-            return Err(msg("reality: invalid short_id"));
-        }
-        // Session ID sits at offset 39 in the handshake message;
-        // AAD is the hello with the session ID zeroed (official
-        // copies the zeroed ID into hello.Raw before sealing).
-        let sid_offset = 39;
-        for b in &mut client_hello[sid_offset..sid_offset + 32] {
-            *b = 0;
-        }
-        let mut plain = [0u8; 16];
-        // ClientVer: Xray servers validate it against
-        // minClientVer/maxClientVer when configured and divert
-        // below-minimum clients to dest. sing-box writes
-        // 1.8.2; servers raising the minimum past that reject
-        // it, so send the version a current Xray client sends
-        // (meow-rs REALITY_CLIENT_VERSION principle; deviation
-        // from sing-box official, stated).
-        plain[0] = 26;
-        plain[1] = 10;
-        plain[2] = 31;
-        // REALITY auth timestamp: NTP-corrected clock
-        // (reality_client.go tlsConfig.Time = TimeFunc).
-        let now = runtime::unix_now_secs() as u32;
-        plain[4..8].copy_from_slice(&now.to_be_bytes());
-        plain[8..8 + short_id.len()].copy_from_slice(&short_id);
+        let auth = RealityAuth::new(reality)?;
+        let plain = auth.payload();
+        client_hello[39..71].fill(0);
         // reF1nd uses KeyShareKeys.Ecdhe, the standalone X25519 share.
         // Use the hybrid component only for a profile with no standalone X.
         let secret = shares
@@ -323,21 +293,8 @@ pub(crate) async fn dial_tls13_inner(
             .and_then(|s| s.x25519_secret())
             .or_else(|| shares.iter().find_map(|s| s.x25519_secret()))
             .ok_or_else(|| msg("reality: missing X25519 key share"))?;
-        let peer: [u8; 32] = public_key.as_slice().try_into().unwrap();
-        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
-        let auth_key = hkdf_sha256(shared.as_bytes(), &random[..20], b"REALITY", 32);
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).unwrap();
-        let sealed = cipher
-            .encrypt(
-                (&random[20..32]).into(),
-                Payload {
-                    msg: &plain,
-                    aad: &client_hello,
-                },
-            )
-            .map_err(|_| msg("reality: seal session id failed"))?;
-        client_hello[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
+        let (sealed, auth_key) = seal_reality_id(&auth.shared(secret), &client_hello, &plain)?;
+        client_hello[39..71].copy_from_slice(&sealed);
         reality_auth_key = Some(auth_key);
         reality_plain = Some(plain);
     }

@@ -17,9 +17,8 @@
 //! (or the key_share) on the wire desynchronizes BoringSSL's
 //! internal transcript/key schedule from the server's, so a
 //! live REALITY handshake cannot be completed that way;
-//! REALITY therefore stays on the hand-written tls13 path
-//! (Concord likewise keeps REALITY on its own handshake and
-//! uses boring only for non-REALITY uTLS). The hook is used
+//! the rustls fork instead binds the ID before transcript hashing.
+//! The record hook is used
 //! today to capture the exact ClientHello BoringSSL emitted.
 
 use std::io;
@@ -27,6 +26,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use common::dialer::DialStage;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const HEADER_LEN: usize = 5;
@@ -48,6 +48,53 @@ pub struct RecordIo<S> {
     hello_hook: Option<HelloHook>,
     hello_seen: bool,
     write_buf: Vec<u8>,
+    // Enabled only until the outer REALITY ServerHello. Diagnostic data
+    // never controls acceptance, decoding or bytes handed to rustls.
+    progress: Option<HelloProgress>,
+}
+
+#[derive(Default)]
+struct HelloProgress {
+    flushed: bool,
+    first: bool,
+    handshake: bool,
+    message: Vec<u8>,
+}
+
+impl HelloProgress {
+    fn observe(&mut self, pos: usize, data: &[u8], end: bool) -> bool {
+        use crate::tls13::{parse_server_hello, ServerHelloKind};
+        if !self.handshake {
+            return false;
+        }
+        let body = data
+            .get(HEADER_LEN.saturating_sub(pos)..)
+            .unwrap_or_default();
+        if self.message.len() + body.len() > 65540 {
+            return true;
+        }
+        self.message.extend_from_slice(body);
+        if !end {
+            return false;
+        }
+        let m = &self.message;
+        if m.len() < 4 || m.len() < 4 + u32::from_be_bytes([0, m[1], m[2], m[3]]) as usize {
+            DialStage::RealityFragment.mark();
+            return false;
+        }
+        match parse_server_hello(m) {
+            Ok((.., ServerHelloKind::HelloRetryRequest, _, _)) => {
+                DialStage::RealityRetry.mark();
+                self.message.clear();
+                false
+            }
+            Ok((.., ServerHelloKind::ServerHello, _, _)) => {
+                DialStage::RealityHandshake.mark();
+                true
+            }
+            Err(_) => true,
+        }
+    }
 }
 
 impl<S> RecordIo<S> {
@@ -61,7 +108,16 @@ impl<S> RecordIo<S> {
             hello_hook: None,
             hello_seen: false,
             write_buf: Vec::new(),
+            progress: None,
         }
+    }
+
+    pub(crate) fn reality(inner: S) -> Self {
+        let mut io = Self::new(inner);
+        // The fork already bound the ID. Never rewrite or buffer its writes.
+        io.hello_seen = true;
+        io.progress = Some(HelloProgress::default());
+        io
     }
 
     /// Install a one-shot hook run on the first handshake
@@ -82,6 +138,28 @@ impl<S> RecordIo<S> {
     /// direct splice) without losing buffered wire bytes.
     pub fn at_record_boundary(&self) -> bool {
         self.record_len == 0 && self.pending_pos >= self.pending.len()
+    }
+
+    /// Vision switches after the last complete outer record. The socket may
+    /// have supplied its tail and the next inner record in the same read.
+    pub(crate) fn poll_read_raw(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        if self.record_len != 0 {
+            return Poll::Ready(Err(invalid("vision: partial outer record")));
+        }
+        if self.pending_pos < self.pending.len() {
+            let n = buf.remaining().min(self.pending.len() - self.pending_pos);
+            buf.put_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 
     pub fn into_inner(self) -> S {
@@ -114,6 +192,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordIo<S> {
                         if body_len > MAX_RECORD_LEN {
                             return Poll::Ready(Err(invalid("tls record too large")));
                         }
+                        if let Some(progress) = &mut this.progress {
+                            DialStage::RealityBody.mark();
+                            progress.handshake = this.pending[start] == crate::tls13::HANDSHAKE;
+                        }
                         this.record_len = HEADER_LEN + body_len;
                         this.record_pos = 0;
                     }
@@ -123,7 +205,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordIo<S> {
                     let available = this.pending.len() - this.pending_pos;
                     let take = record_left.min(available).min(buf.remaining());
                     if take > 0 {
-                        buf.put_slice(&this.pending[this.pending_pos..this.pending_pos + take]);
+                        let data = &this.pending[this.pending_pos..this.pending_pos + take];
+                        if let Some(progress) = &mut this.progress {
+                            if progress.observe(this.record_pos, data, take == record_left) {
+                                this.progress = None;
+                            }
+                        }
+                        buf.put_slice(data);
                         this.pending_pos += take;
                         this.record_pos += take;
                         if this.record_pos >= this.record_len {
@@ -156,6 +244,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordIo<S> {
                             io::ErrorKind::UnexpectedEof,
                             "tls record truncated",
                         )));
+                    }
+                    if let Some(progress) = &mut this.progress {
+                        if !progress.first {
+                            DialStage::RealityHeader.mark();
+                            progress.first = true;
+                        }
                     }
                     this.pending.extend_from_slice(filled);
                 }
@@ -243,7 +337,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordIo<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        if let Some(progress) = &mut this.progress {
+            if !progress.flushed && matches!(result, Poll::Ready(Ok(()))) {
+                progress.flushed = true;
+                DialStage::RealityHello.mark();
+            }
+        }
+        result
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

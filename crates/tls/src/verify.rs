@@ -309,6 +309,12 @@ pub(crate) fn normalize_private_key_der(der: &[u8]) -> Result<Vec<u8>, CoreError
 
 #[derive(Debug)]
 pub(crate) enum VerifierMode {
+    Reality {
+        binding: Arc<crate::utls_fork::RealityBinding>,
+        roots_der: Arc<Vec<Vec<u8>>>,
+        verify_name: String,
+        insecure: bool,
+    },
     Insecure,
     Pinning {
         cert_pins: Vec<Vec<u8>>,
@@ -348,6 +354,12 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
         let mut certs = vec![ee.as_ref().to_vec()];
         certs.extend(intermediates.iter().map(|c| c.as_ref().to_vec()));
         let verify = || match &self.mode {
+            VerifierMode::Reality {
+                binding,
+                roots_der,
+                verify_name,
+                insecure,
+            } => binding.verify(&certs, roots_der, verify_name, *insecure),
             VerifierMode::Insecure => Ok(()),
             VerifierMode::Pinning {
                 cert_pins,

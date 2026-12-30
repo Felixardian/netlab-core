@@ -7,8 +7,8 @@
 //! and each layer is verified separately. The resolver picks
 //! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
 //! (chrome/edge, feature `boring-utls`), or CustomTls13
-//! (fork hooks for selected ordinary TCP profiles, hand-written
-//! for REALITY/Vision and the remaining profiles) — and errors
+//! (fork hooks for selected plain and REALITY TCP profiles, hand-written
+//! for plain Vision and the remaining profiles) — and errors
 //! pre-handshake
 //! on any combination that backend cannot honor (ECH+Vision,
 //! max_version 1.2 on the TLS-1.3-only path, min > max, ...).
@@ -233,7 +233,7 @@ mod dispatch_tests {
             backend(&TlsOptions::default(), true).unwrap(),
             TlsBackend::CustomTls13
         );
-        // REALITY: hand-written (stock boring cannot do it).
+        // REALITY: CustomTls13 policy (stock boring cannot do it).
         let mut tls = utls("chrome");
         tls.reality = Some(common::RealityOptions {
             enabled: true,

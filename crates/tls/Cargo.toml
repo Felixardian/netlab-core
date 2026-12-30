@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 # Phase0 spike: BoringSSL Chrome/Edge uTLS (no REALITY/Vision;
-# those stay on the hand-written tls13 path). Default off.
+# these use the CustomTls13 policy). Default off.
 boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys", "dep:foreign-types"]
 # TLS 1.0/1.1 support was removed (user decision): an explicit
 # min_version/max_version of 1.0/1.1 errors in the resolver;

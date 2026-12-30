@@ -799,19 +799,24 @@ pub(crate) fn gen_key_share_with_x25519(
     }
 }
 
+pub(crate) fn agree_x25519(
+    secret: &x25519_dalek::StaticSecret,
+    peer_public: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let peer: [u8; 32] = peer_public
+        .try_into()
+        .map_err(|_| msg("tls13: bad x25519 key share"))?;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+    if shared.as_bytes() == &[0u8; 32] {
+        return Err(msg("tls13: key agreement failed"));
+    }
+    Ok(shared.as_bytes().to_vec())
+}
+
 impl KeyShare {
     pub(crate) fn agree(self, peer_public: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.private {
-            SharePrivate::X25519(secret) => {
-                let peer: [u8; 32] = peer_public
-                    .try_into()
-                    .map_err(|_| msg("tls13: bad x25519 key share"))?;
-                let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
-                if shared.as_bytes() == &[0u8; 32] {
-                    return Err(msg("tls13: key agreement failed"));
-                }
-                Ok(shared.as_bytes().to_vec())
-            }
+            SharePrivate::X25519(secret) => agree_x25519(&secret, peer_public),
             SharePrivate::P256(private) => ring::agreement::agree_ephemeral(
                 private,
                 &ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, peer_public),

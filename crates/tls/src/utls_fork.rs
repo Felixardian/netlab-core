@@ -1,6 +1,9 @@
 //! One fresh TLS 1.3 configuration per dial. Official common/tls/utls_client.go
 //! chooses the ID and filters ALPS by ALPN. u_parrots.go supplies the slots.
 //! Rustls owns the key exchanges, transcript, verification and record layer.
+mod reality;
+mod vision;
+pub(crate) use reality::RealityBinding;
 use std::sync::Arc;
 
 use common::utls_catalog::{parrot, Parrot, GREASE_PLACEHOLDER as G};
@@ -203,17 +206,36 @@ fn config(
     resolved: &ResolvedTlsConfig,
     shape: &Shape,
 ) -> Result<ClientConfig, CoreError> {
-    let (provider, hooks) = plan(tls, resolved.sni.clone(), shape)?;
+    if resolved.reality != tls.reality.as_ref().is_some_and(|r| r.enabled) {
+        return Err(msg("tls: inconsistent REALITY policy"));
+    }
+    let (provider, mut hooks) = plan(tls, resolved.sni.clone(), shape)?;
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| msg(format!("tls: profile configuration: {e}")))?;
-    let mut config = crate::client::verified_client_config(
-        tls,
-        server,
-        resolved.verify_name.clone(),
-        None,
-        builder,
-    )?;
+    let mut config = if let Some(options) = tls.reality.as_ref().filter(|r| r.enabled) {
+        // REALITY replaces ordinary trust and pins, including in insecure mode.
+        // Retain the old syntax checks and client identity configuration.
+        tls13::decode_pins(&tls.certificate_sha256)?;
+        tls13::decode_pins(&tls.certificate_public_key_sha256)?;
+        let binding = Arc::new(RealityBinding::new(options, shape)?);
+        hooks.binding = Some(binding.clone());
+        let mode = crate::verify::VerifierMode::Reality {
+            binding,
+            roots_der: crate::verify::effective_roots(tls)?,
+            verify_name: resolved.verify_name.clone(),
+            insecure: tls.insecure,
+        };
+        crate::client::client_config_with_mode(tls, builder, mode)?
+    } else {
+        crate::client::verified_client_config(
+            tls,
+            server,
+            resolved.verify_name.clone(),
+            None,
+            builder,
+        )?
+    };
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_sni = resolved.sni.is_some();
     config.alpn_protocols = shape
@@ -243,7 +265,29 @@ pub(crate) async fn connect(
     let name = ServerName::try_from(resolved.sni.as_deref().unwrap_or("127.0.0.1"))
         .map_err(|_| msg("tls: invalid profile SNI"))?
         .to_owned();
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    if resolved.reality {
+        let stream = connector
+            .connect(name, crate::record_io::RecordIo::reality(stream))
+            .await
+            .map_err(reality::handshake_error)?;
+        let session = stream.get_ref().1;
+        let mut negotiated = crate::client::rustls_negotiated(session, tls)?;
+        // Keep the established REALITY suite label instead of rustls' Debug name.
+        let suite = session
+            .negotiated_cipher_suite()
+            .and_then(|s| tls13::Suite::from_id(s.suite().into()))
+            .ok_or_else(|| msg("reality: missing or unsupported negotiated suite"))?;
+        negotiated.cipher = Some(suite.name().to_owned());
+        // Resumption is disabled. Only the REALITY verifier can accept the leaf.
+        negotiated.verification = crate::tls_dispatch::VerificationOutcome::RealityVerified;
+        let io: BoxStream = match common::current_vision_splice() {
+            Some(splice) => vision::bridge(stream, splice),
+            None => Box::pin(stream),
+        };
+        return Ok((io, negotiated));
+    }
+    let stream = connector
         .connect(name, stream)
         .await
         .map_err(handshake_error)?;

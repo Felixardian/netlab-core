@@ -1020,6 +1020,14 @@ pub(crate) fn verified_client_config(
             verify_name: frozen_roots.is_none().then_some(verify_name),
         }
     };
+    client_config_with_mode(tls, builder, mode)
+}
+
+pub(crate) fn client_config_with_mode(
+    tls: &TlsOptions,
+    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+    mode: VerifierMode,
+) -> Result<rustls::ClientConfig, CoreError> {
     let builder = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(TlsVerifier {
