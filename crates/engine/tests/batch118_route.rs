@@ -47,7 +47,10 @@ fn reference_match_matrix() {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         t.meta.wifi_bssid = case["bssid"].as_str().map(str::to_owned);
-        let want = case["want"].as_bool().unwrap();
+        // The reference fixture was measured on macOS. Linux and mobile
+        // compare literal process paths and names byte for byte.
+        let want = case["want"].as_bool().unwrap()
+            && (!id.starts_with("fold-") || cfg!(any(target_os = "macos", windows)));
         let decision = e.route_decision(&t).unwrap();
         let expected = if want {
             RouteDecision::reject_default()

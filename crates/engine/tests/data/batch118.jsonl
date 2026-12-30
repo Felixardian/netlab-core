@@ -45,3 +45,6 @@
 {"id":"dot-3","rule":{"domain":"api.lab.test","action":"reject"},"host":"api.lab.test","port":443,"sniff":"other.test","bssid":"","want":false}
 {"id":"dot-4","rule":{"domain_regex":"^api\\.lab\\.test$","action":"reject"},"host":"api.lab.test.","port":443,"sniff":"","bssid":"","want":true}
 {"id":"dot-unicode","rule":{"domain":"ü.test","action":"reject"},"host":"Ü.TEST","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-name","rule":{"process_name":"tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-path","rule":{"process_path":"/APP/Tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-other","rule":{"process_path":"/APP/Other","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}

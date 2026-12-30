@@ -476,13 +476,13 @@ impl RouteManager {
             check!(meta
                 .process_name
                 .as_ref()
-                .is_some_and(|p| c.process_name.contains(p)));
+                .is_some_and(|p| process_matches(&c.process_name, p)));
         }
         if !c.process_path.is_empty() {
             check!(meta
                 .process_path
                 .as_ref()
-                .is_some_and(|p| c.process_path.contains(p)));
+                .is_some_and(|p| process_matches(&c.process_path, p)));
         }
         if !c.process_path_regex.is_empty() {
             check!(meta.process_path.as_ref().is_some_and(|p| {
@@ -729,6 +729,22 @@ fn port_range_matches(ranges: &[(u16, u16)], list: &[String], c: &Conditions, po
         list.iter()
             .filter_map(|r| parse_port_range(r))
             .any(|(start, end)| port >= start && port <= end)
+    }
+}
+
+// route/rule/rule_item_process_name.go processMatchKey. Keep path
+// regular expressions and package names case-sensitive on every platform.
+fn process_matches(configured: &[String], value: &str) -> bool {
+    if cfg!(any(target_os = "macos", windows)) {
+        configured.iter().any(|candidate| {
+            if value.is_ascii() && candidate.is_ascii() {
+                value.eq_ignore_ascii_case(candidate)
+            } else {
+                value.to_lowercase() == candidate.to_lowercase()
+            }
+        })
+    } else {
+        configured.iter().any(|candidate| candidate == value)
     }
 }
 
