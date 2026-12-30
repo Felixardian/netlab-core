@@ -963,20 +963,30 @@ fn spawn_mock_system_bus(path: std::path::PathBuf) {
 #[tokio::test]
 async fn resolved_dns_listener_chain() {
     // hosts DNS server gives a deterministic answer.
-    let config = r#"{
-      "log": {"disabled": true},
-      "dns": {
+    // Batch106: explicit listen_port 0 takes the resolved
+    // default (53), so allocate an ephemeral port explicitly.
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = format!(
+        r#"{{
+      "log": {{"disabled": true}},
+      "dns": {{
         "servers": [
-          {"type": "hosts", "tag": "hosts",
-           "predefined": {"example.test": ["192.0.2.55"]}}
+          {{"type": "hosts", "tag": "hosts",
+           "predefined": {{"example.test": ["192.0.2.55"]}}}}
         ],
         "final": "hosts"
-      },
-      "outbounds": [{"type": "direct", "tag": "direct"}],
+      }},
+      "outbounds": [{{"type": "direct", "tag": "direct"}}],
       "services": [
-        {"type": "resolved", "tag": "resolved", "listen": "127.0.0.1", "listen_port": 0}
+        {{"type": "resolved", "tag": "resolved", "listen": "127.0.0.1", "listen_port": {free_port}}}
       ]
-    }"#;
+    }}"#
+    );
+    let config = config.as_str();
     // Mock system bus for the resolve1 registration (the real
     // one would reject owning org.freedesktop.resolve1).
     let bus_dir = temp_dir("resolved-bus");
