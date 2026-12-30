@@ -45,8 +45,15 @@ pub async fn handle_vmess_with_mode(
     mode: common::VmessLengthMode,
 ) -> Result<(), CoreError> {
     use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
-    let (accepted, command) =
-        crate::outbound::vmess::vmess_accept_with_command(stream, users, mode).await?;
+    let (stream, complete) = common::stream::pending_handshake(stream);
+    let (accepted, command) = crate::outbound::vmess::vmess_accept_with_command(
+        stream,
+        users,
+        mode,
+        engine.inbound_replay().map(|r| (r, tag)),
+    )
+    .await?;
+    complete();
     match accepted {
         crate::outbound::vmess::VmessAccepted::Tcp {
             stream,

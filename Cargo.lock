@@ -4928,6 +4928,7 @@ dependencies = [
  "h3-quinn",
  "hkdf 0.12.4",
  "http",
+ "httpdate",
  "libc",
  "md-5",
  "ml-kem",

@@ -66,10 +66,17 @@ pub async fn handle_anytls(
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     use sha2::Digest;
-    let auth = read_exact_vec(&mut stream, 34).await?;
+    // reF1nd/sing-anytls Service.handleConnection hands the first
+    // read to fallback, even when fewer than 32 bytes were supplied.
+    let mut auth = vec![0; 16 * 1024];
+    let n = stream.read(&mut auth).await?;
+    if n == 0 {
+        return Err(msg("anytls: empty request"));
+    }
+    auth.truncate(n);
     let user = users
         .iter()
-        .find(|u| sha2::Sha256::digest(u.password.as_bytes()).as_slice() == &auth[..32]);
+        .find(|u| auth.get(..32) == Some(sha2::Sha256::digest(u.password.as_bytes()).as_slice()));
     let Some(user) = user else {
         // protocol/anytls/inbound.go fallback: unauthenticated
         // traffic is relayed to the fallback server with the
@@ -87,17 +94,12 @@ pub async fn handle_anytls(
             common::relay_bidirectional(&mut stream, &mut upstream).await?;
             return Ok(());
         }
-        // Official sends an Alert frame then closes.
-        let message = b"authentication failed";
-        let mut frame = vec![ANYTLS_ALERT];
-        frame.extend_from_slice(&0u32.to_be_bytes());
-        frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
-        frame.extend_from_slice(message);
-        let _ = stream.write_all(&frame).await;
+        // No fallback: close silently before entering the frame protocol.
         return Err(msg("anytls: authentication failed"));
     };
     let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
-    let padding_len = u16::from_be_bytes([auth[32], auth[33]]) as usize;
+    let mut stream = common::prefixed_stream(auth.split_off(32), stream);
+    let padding_len = stream.read_u16().await? as usize;
     if padding_len > 0 {
         let _ = read_exact_vec(&mut stream, padding_len).await?;
     }

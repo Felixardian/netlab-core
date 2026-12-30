@@ -15,6 +15,11 @@ pub struct TuicServerParams {
     pub heartbeat: std::time::Duration,
 }
 
+// sing-quic/tuic/service.go closeWithError never sends diagnostic text.
+fn close_tuic(conn: &quinn::Connection) {
+    conn.close(quinn::VarInt::from_u32(0), b"");
+}
+
 pub async fn serve_tuic(
     engine: Arc<dyn DialContext>,
     endpoint: quinn::Endpoint,
@@ -58,10 +63,7 @@ pub(super) async fn tuic_connection(
         runtime::spawn_scoped(async move {
             tokio::time::sleep(auth_timeout).await;
             if auth.borrow().is_none() {
-                conn.close(
-                    quinn::VarInt::from_u64(0).unwrap(),
-                    b"authentication timeout",
-                );
+                close_tuic(&conn);
             }
         });
     }
@@ -106,7 +108,8 @@ pub(super) async fn tuic_connection(
                 };
                 let Ok((session_id, message)) = crate::outbound::quic::tuic_udp_unpack(&datagram)
                 else {
-                    continue;
+                    close_tuic(&conn);
+                    return;
                 };
                 let Some(message) = fragments.feed(u32::from(session_id), message) else {
                     continue;
@@ -168,30 +171,43 @@ pub(super) async fn tuic_connection(
                 let authenticated = authenticated.clone();
                 let users = users.clone();
                 runtime::spawn_scoped(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    while let Ok(Some(n)) = recv.read(&mut chunk).await {
-                        buf.extend_from_slice(&chunk[..n]);
-                        if buf.len() > 65536 {
-                            break;
-                        }
-                    }
-                    if buf.len() < 2 || buf[0] != 5 {
+                    // Authentication is a fixed 50-byte request, not a
+                    // read-to-FIN stream. Reject truncated requests immediately.
+                    let mut buf = vec![0; 2];
+                    if recv.read_exact(&mut buf).await.is_err() || buf[0] != 5 {
+                        close_tuic(&conn);
                         return;
                     }
                     match buf[1] {
                         0 => {
-                            // Authenticate.
-                            if buf.len() < 50 {
+                            buf.resize(50, 0);
+                            if recv.read_exact(&mut buf[2..]).await.is_err() {
+                                close_tuic(&conn);
                                 return;
                             }
+                        }
+                        2 | 3 => {
+                            let Ok(body) = recv.read_to_end(65536).await else {
+                                close_tuic(&conn);
+                                return;
+                            };
+                            buf.extend_from_slice(&body);
+                        }
+                        _ => {
+                            close_tuic(&conn);
+                            return;
+                        }
+                    }
+                    match buf[1] {
+                        0 => {
+                            // Authenticate.
                             let uuid: [u8; 16] = buf[2..18].try_into().unwrap();
                             let token = &buf[18..50];
                             let matched = users
                                 .iter()
                                 .find(|u| common::parse_uuid(&u.uuid) == Some(uuid));
                             let Some(user) = matched else {
-                                conn.close(quinn::VarInt::from_u64(0).unwrap(), b"unknown user");
+                                close_tuic(&conn);
                                 return;
                             };
                             let mut expected = [0u8; 32];
@@ -204,10 +220,7 @@ pub(super) async fn tuic_connection(
                                 .is_err()
                                 || expected != token
                             {
-                                conn.close(
-                                    quinn::VarInt::from_u64(0).unwrap(),
-                                    b"authentication failed",
-                                );
+                                close_tuic(&conn);
                                 return;
                             }
                             if authenticated.send_if_modified(|current| {
@@ -219,7 +232,7 @@ pub(super) async fn tuic_connection(
                             }) {
                                 return;
                             }
-                            conn.close(quinn::VarInt::from_u32(0), b"duplicate authentication");
+                            close_tuic(&conn);
                         }
                         2 => {
                             let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
@@ -263,9 +276,12 @@ pub(super) async fn tuic_connection(
                                     auth_user.as_deref(),
                                 )
                                 .await;
+                            } else {
+                                close_tuic(&conn);
                             }
                         }
-                        _ => {}
+                        3 if buf.len() == 4 => {}
+                        _ => close_tuic(&conn),
                     }
                 });
             }
@@ -283,12 +299,14 @@ pub(super) async fn tuic_connection(
         let conn = conn.clone();
         runtime::spawn_scoped(async move {
             let mut header = [0u8; 2];
-            if recv.read_exact(&mut header).await.is_err() {
+            if recv.read_exact(&mut header).await.is_err() || header != [5, 1] {
+                let _ = recv.stop(0u32.into());
                 return;
             }
-            if header != [5, 1] {
+            let Ok(dst) = read_tuic_addr(&mut recv).await else {
+                let _ = recv.stop(0u32.into());
                 return;
-            }
+            };
             // Wait for auth (client sends it first, but stream
             // order is not guaranteed). sing-quic tuic
             // service.go handleStream blocks on authDone and
@@ -296,9 +314,6 @@ pub(super) async fn tuic_connection(
             // never arrives: an unauthenticated connect stream
             // must never relay (F-Q1).
             let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
-                return;
-            };
-            let Ok(dst) = read_tuic_addr(&mut recv).await else {
                 return;
             };
             let target = target_of(&tag, dst.host, dst.port, "tcp", Some(source), auth_user);

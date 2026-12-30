@@ -16,50 +16,40 @@ use tokio::io::AsyncWriteExt;
 
 pub async fn handle_vless(
     engine: Arc<dyn DialContext>,
-    mut stream: BoxStream,
+    stream: BoxStream,
     tag: &str,
     source: SocketAddr,
     users: &[common::NamedUser],
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
-    let head = read_exact_vec(&mut stream, 18).await?;
-    if head[0] != 0 {
+    let (mut stream, complete) = common::stream::pending_handshake(stream);
+    if stream.read_u8().await? != 0 {
         return Err(msg("vless: bad version"));
     }
-    let uuid: [u8; 16] = head[1..17].try_into().unwrap();
+    let mut uuid = [0; 16];
+    stream.read_exact(&mut uuid).await?;
+    let count = stream.read_u8().await?;
+    let addons = read_exact_vec(&mut stream, count as usize).await?;
+    let flow = read_flow(&addons)?;
+    let command = stream.read_u8().await?;
+    // sing-vmess/vless.ReadRequest consumes the address before dispatch.
+    let destination = if command == 3 {
+        None
+    } else {
+        Some(read_vmess_addrport(&mut stream).await?)
+    };
     let user = users
         .iter()
         .find(|u| crate::outbound::protocol::parse_uuid_pub(&u.uuid) == uuid)
         .ok_or_else(|| msg("vless: unknown user"))?;
-    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
-    let addons_len = head[17] as usize;
-    let mut flow = String::new();
-    if addons_len > 0 {
-        let addons = read_exact_vec(&mut stream, addons_len).await?;
-        // protobuf: field 1 (flow) wire type 2.
-        let mut pos = 0;
-        while pos < addons.len() {
-            let key = addons[pos];
-            pos += 1;
-            if key == (1 << 3) | 2 && pos < addons.len() {
-                let len = addons[pos] as usize;
-                pos += 1;
-                if pos + len <= addons.len() {
-                    flow = String::from_utf8_lossy(&addons[pos..pos + len]).into_owned();
-                }
-                pos += len;
-            } else {
-                break;
-            }
-        }
-    }
-    if !flow.is_empty() && flow != user.flow {
+    if flow != user.flow || (flow == "xtls-rprx-vision" && command == 2) {
         return Err(msg("vless: flow mismatch"));
     }
-    let command = read_exact_vec(&mut stream, 1).await?[0];
+    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
     match command {
-        0x01 => {
-            let dst = read_vmess_addrport(&mut stream).await?;
+        1 => {
+            let dst = destination.ok_or_else(|| msg("vless: missing address"))?;
+            complete();
             // Response header: version + addons len 0. With vision
             // flow the padding layer wraps both directions.
             let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
@@ -81,11 +71,13 @@ pub async fn handle_vless(
         0x02 => {
             // CommandUDP: length-prefixed packets (plain), or
             // packetaddr/xudp magic destinations.
-            let dst = read_vmess_addrport(&mut stream).await?;
+            let dst = destination.ok_or_else(|| msg("vless: missing address"))?;
+            complete();
             stream.write_all(&[0, 0]).await?;
             handle_vless_udp(engine, stream, tag, source, dst, udp_timeout, auth_user).await
         }
         0x03 => {
+            complete();
             // CommandMux carries no address/port in the header
             // (Xray encoding.EncodeRequestHeader omits it for
             // Mux/Rvs; sing-vmess DialEarlyXUDPPacketConn does
@@ -272,6 +264,51 @@ async fn vless_udp_read_loop(
                 common::LogLevel::Warn,
                 format!("vless udp packet forward failed in {tag}: {error}"),
             );
+        }
+    }
+}
+
+// sing-vmess/vless/protocol.go readAddons: flow and seed are the
+// only accepted length-delimited fields. The whole block fits in a u8.
+fn read_flow(mut buf: &[u8]) -> Result<&str, CoreError> {
+    let mut flow = "";
+    while let Some((&field, rest)) = buf.split_first() {
+        if !matches!(field, 10 | 18) {
+            return Err(msg("vless: invalid addon"));
+        }
+        buf = rest;
+        let mut len = 0usize;
+        for shift in (0..=63).step_by(7) {
+            let (&byte, rest) = buf
+                .split_first()
+                .ok_or_else(|| msg("vless: short length"))?;
+            buf = rest;
+            if shift >= 8 && byte & 127 != 0 || shift == 63 && byte >= 128 {
+                return Err(msg("vless: invalid length"));
+            }
+            len |= usize::from(byte & 127).checked_shl(shift).unwrap_or(0);
+            if byte < 128 {
+                break;
+            }
+        }
+        let (value, rest) = buf
+            .split_at_checked(len)
+            .ok_or_else(|| msg("vless: truncated addon"))?;
+        if field == 10 {
+            flow = std::str::from_utf8(value).map_err(|_| msg("vless: invalid flow"))?;
+        }
+        buf = rest;
+    }
+    Ok(flow)
+}
+#[cfg(test)]
+mod addon_tests {
+    use super::*;
+    #[test]
+    fn strictly_bounded_fields() {
+        assert_eq!(read_flow(&[18, 1, 1, 10, 1, b'x']).unwrap(), "x");
+        for bytes in [&[1, 0][..], &[10, 2, 1], &[18, 128], &[10, 255, 255, 255]] {
+            assert!(read_flow(bytes).is_err());
         }
     }
 }

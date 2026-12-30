@@ -24,6 +24,7 @@ path = "src/lib.rs"
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"
+httpdate = "1"
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
 net = { path = "../net", package = "sing-box-net" }

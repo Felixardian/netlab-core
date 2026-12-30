@@ -1130,7 +1130,9 @@ pub async fn vmess_accept_with_mode(
     users: &[common::NamedUser],
     mode: VmessLengthMode,
 ) -> Result<VmessAccepted, CoreError> {
-    Ok(vmess_accept_with_command(stream, users, mode).await?.0)
+    Ok(vmess_accept_with_command(stream, users, mode, None)
+        .await?
+        .0)
 }
 
 /// Keep the public channel API intact. The inbound handler also needs
@@ -1139,6 +1141,7 @@ pub(crate) async fn vmess_accept_with_command(
     mut stream: BoxStream,
     users: &[common::NamedUser],
     mode: VmessLengthMode,
+    replay: Option<(&adapter::InboundReplay, &str)>,
 ) -> Result<(VmessAccepted, u8), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
@@ -1156,9 +1159,17 @@ pub(crate) async fn vmess_accept_with_command(
         let auth_key = kdf(&key, "AES Auth ID Encryption", &[]);
         let mut block: [u8; 16] = first.clone().try_into().unwrap();
         aes_ecb_decrypt(&auth_key[..16], &mut block);
-        let ts = u64::from_be_bytes(block[..8].try_into().unwrap());
+        let ts = i64::from_be_bytes(block[..8].try_into().unwrap()).unsigned_abs();
         let crc = u32::from_be_bytes(block[12..16].try_into().unwrap());
-        if crc32_ieee(&block[..12]) == crc && now.abs_diff(ts) <= 120 {
+        if crc32_ieee(&block[..12]) == crc {
+            if now.abs_diff(ts) > 120 {
+                return Err(msg("vmess: bad timestamp"));
+            }
+            if replay
+                .is_some_and(|(r, tag)| !r.check(tag, &block, std::time::Duration::from_secs(120)))
+            {
+                return Err(msg("vmess: replayed request"));
+            }
             aead_match = Some((index, key));
             break;
         }

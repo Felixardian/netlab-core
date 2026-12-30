@@ -16,29 +16,23 @@ use tokio::io::AsyncWriteExt;
 
 pub async fn handle_trojan(
     engine: Arc<dyn DialContext>,
-    mut stream: BoxStream,
+    stream: BoxStream,
     tag: &str,
     source: SocketAddr,
     users: &[common::NamedUser],
     fallback: Option<(String, u16)>,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
-    // Read key(56 hex) + CRLF; on mismatch, fallback (official:
-    // unauthenticated traffic goes to the fallback server).
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while head.len() < 58 {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            break;
-        }
-        head.push(byte[0]);
+    // transport/trojan/service.go performs a single read. Short requests
+    // go to fallback immediately, with every consumed byte restored.
+    let (mut stream, complete) = common::stream::pending_handshake(stream);
+    let mut head = [0u8; 56];
+    let n = stream.read(&mut head).await?;
+    if n == 0 {
+        return Err(msg("trojan: empty request"));
     }
-    let key = String::from_utf8_lossy(&head).into_owned();
     let user = users.iter().find(|u| {
-        head.len() == 58
-            && &head[56..58] == b"\r\n"
-            && crate::outbound::protocol::trojan_key_hex(&u.password) == key[..56]
+        n == head.len() && crate::outbound::protocol::trojan_key_hex(&u.password).as_bytes() == head
     });
     let Some(user) = user else {
         if let Some((server, port)) = fallback {
@@ -49,7 +43,8 @@ pub async fn handle_trojan(
                     .ok_or_else(|| msg("trojan fallback: no address"))?,
             )
             .await?;
-            upstream.write_all(&head).await?;
+            complete();
+            upstream.write_all(&head[..n]).await?;
             let mut stream = stream;
             let mut upstream: BoxStream = Box::pin(upstream);
             common::relay_bidirectional(&mut stream, &mut upstream).await?;
@@ -58,12 +53,14 @@ pub async fn handle_trojan(
         return Err(msg("trojan: authentication failed"));
     };
     let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
-    let command = read_exact_vec(&mut stream, 1).await?[0];
-    let dst = read_socksaddr(&mut stream).await?;
-    let crlf = read_exact_vec(&mut stream, 2).await?;
-    if &crlf != b"\r\n" {
-        return Err(msg("trojan: bad request terminator"));
+    let _separator = read_exact_vec(&mut stream, 2).await?;
+    let command = stream.read_u8().await?;
+    if !matches!(command, 1 | 3) {
+        return Err(msg("trojan: unsupported command"));
     }
+    let dst = read_socksaddr(&mut stream).await?;
+    let _separator = read_exact_vec(&mut stream, 2).await?;
+    complete();
     match command {
         0x01 => {
             let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
