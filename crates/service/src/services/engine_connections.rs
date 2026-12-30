@@ -156,6 +156,14 @@ impl ServiceManager {
         loaded.then_some(expand)
     }
 
+    pub fn recent_history_cutoff_ms(&self) -> Option<u64> {
+        let ttl = self.observability_state()?.recent_ttl;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Some(now.saturating_sub(ttl).as_millis() as u64)
+    }
+
     pub(crate) fn observability_state(&self) -> Option<Arc<ObservabilityState>> {
         self.observability.lock().unwrap().clone()
     }

@@ -43,6 +43,14 @@ impl DnsRouter {
     /// entry was inserted (the caller re-runs cache_load
     /// for TTL rewriting / stale handling).
     pub fn load_persistent_dns_cache(&self, key: &CacheKey) -> bool {
+        self.load_persistent_dns_cache_with_ttl(key, None)
+    }
+
+    pub(super) fn load_persistent_dns_cache_with_ttl(
+        &self,
+        key: &CacheKey,
+        rewrite: Option<u32>,
+    ) -> bool {
         let Some((raw, expire)) = self.ctx().cache_load_dns_entry(
             &key.persistent_name(),
             &key.persistent_qname(),
@@ -61,11 +69,45 @@ impl DnsRouter {
         {
             return false;
         }
-        let Ok(message) = Message::decode(&raw) else {
-            return false;
+        let reject = || {
+            self.ctx().cache_delete_dns_entry(
+                &key.persistent_name(),
+                &key.persistent_qname(),
+                key.qtype,
+                expire,
+                &raw,
+            );
+            false
         };
+        let Ok(mut message) = Message::decode(&raw) else {
+            return reject();
+        };
+        let stored = compute_time_to_live(&message);
+        let dns = &self.options.dns;
+        let cap = rewrite.or_else(|| {
+            (dns.max_cache_ttl != 0).then_some(dns.max_cache_ttl.max(dns.min_cache_ttl))
+        });
+        // dns/client.go loadPersistentResponseWithOptions: a record can be
+        // too old under a tightened cap even when its remaining TTL is small.
+        if let Some(cap) = cap {
+            if dns.disable_expire {
+                if rewrite.is_some() || stored > cap {
+                    normalize_ttl(&mut message, cap);
+                }
+            } else if expire > now {
+                let remaining = expire - now;
+                if remaining > u64::from(cap) || remaining <= u64::from(stored.saturating_sub(cap))
+                {
+                    return reject();
+                }
+            }
+        }
         let expiry = if expire > now {
-            Instant::now() + Duration::from_secs(expire - now)
+            let Some(instant) = Instant::now().checked_add(Duration::from_secs(expire - now))
+            else {
+                return reject();
+            };
+            instant
         } else {
             Instant::now()
                 .checked_sub(Duration::from_secs(now - expire))

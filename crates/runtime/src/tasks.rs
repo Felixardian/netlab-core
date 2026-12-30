@@ -333,6 +333,10 @@ fn admission_permit(local: &Arc<AdmissionGate>, accept: bool) -> Option<Admissio
     // lifecycle means admission here serves the current
     // generation even when the calling task's scope
     // binding predates a restart.
+    if scope.as_ref().is_some_and(|scope| scope.tasks_closed()) {
+        local.dropped.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let local_permit = local.try_acquire()?;
     let global_permit = match &scope {
         Some(scope) if accept => Some(scope.accept_global_gate().try_acquire()?),
@@ -399,4 +403,22 @@ mod tests {
         assert_eq!(UDP_PER_INBOUND_LIMIT, 256);
         assert_eq!(UDP_GLOBAL_LIMIT, 1024);
     }
+}
+
+#[tokio::test]
+async fn batch114_closed_scope_refuses_new_admission() {
+    let scope = crate::scope::EngineScope::new();
+    let local = Arc::new(AdmissionGate::new(1));
+    crate::scope::with_engine_scope(
+        scope.clone(),
+        Box::pin(async move {
+            assert!(accept_permit(&local).is_some());
+            scope.close_tasks();
+            assert!(accept_permit(&local).is_none());
+            assert!(udp_dispatch_permit(&local).is_none());
+            scope.reset_tasks();
+            assert!(accept_permit(&local).is_some());
+        }),
+    )
+    .await;
 }

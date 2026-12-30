@@ -443,6 +443,63 @@ impl DnsRouter {
         Err(last_err)
     }
 
+    /// A separate TCP detour connection checks both query IDs, without
+    /// competing with the foreground request on a one-frame server.
+    fn start_detour_probe(
+        self: &Arc<Self>,
+        key: &str,
+        started: Instant,
+        remote: &RemoteDns,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) {
+        let Some(question) = query.questions.first() else {
+            return;
+        };
+        let Some(permit) = self.dns_state.bounded.try_acquire_refresh() else {
+            return;
+        };
+        let router = self.clone();
+        let host = self.ctx();
+        let remote = remote.clone();
+        let key = key.to_owned();
+        let name = question.name.clone();
+        let mut owned = OwnedQueryCtx::from_ctx(ctx);
+        let timeout = Duration::from_secs(5);
+        owned.deadline = Some(tokio::time::Instant::now() + timeout);
+        let _task = runtime::spawn_scoped(async move {
+            let _permit = permit;
+            let _host = host;
+            let check = async {
+                let mut stream = router.dial_remote(&remote, 53, &owned.query_ctx()).await?;
+                let questions = [
+                    Message::query(1, &name, TYPE_A),
+                    Message::query(2, &name, TYPE_AAAA),
+                ];
+                for q in &questions {
+                    stream
+                        .write_all(&frame_dns_message(&q.try_encode()?)?)
+                        .await?;
+                }
+                let mut seen = [false; 2];
+                while !seen.iter().all(|v| *v) {
+                    let len = stream.read_u16().await?;
+                    let mut buf = vec![0; usize::from(len)];
+                    stream.read_exact(&mut buf).await?;
+                    let resp = Message::decode(&buf)?;
+                    if matches!(resp.id, 1 | 2) {
+                        let i = usize::from(resp.id - 1);
+                        validate_remote_response(&questions[i], &resp)?;
+                        seen[i] = true;
+                    }
+                }
+                Ok::<_, CoreError>(())
+            };
+            let ok = matches!(tokio::time::timeout(timeout, check).await, Ok(Ok(())));
+            router.dns_state.conn_pools.finish_probe(&key, started, ok);
+        });
+    }
+
     /// TCP / DoT exchange over the shared multiplexing stream
     /// connection for this server. Establishment (dial + TLS
     /// handshake) is single-flighted per pool key; a dead
@@ -460,6 +517,24 @@ impl DnsRouter {
         let kind = if tls { "tls" } else { "tcp" };
         let key = self.dns_pool_key(remote, default_port, kind);
         let deadline = tokio::time::Instant::now() + timeout;
+        let detour_probe = !tls && remote.detour.is_some();
+        if detour_probe {
+            let decision = self
+                .dns_state
+                .conn_pools
+                .reuse_decision(&key, Instant::now());
+            if !matches!(decision, ReuseDecision::Pool) {
+                if let ReuseDecision::Probe(started) = decision {
+                    self.start_detour_probe(&key, started, remote, query, ctx);
+                }
+                return tokio::time::timeout_at(deadline, async {
+                    let mut stream = self.dial_remote(remote, default_port, ctx).await?;
+                    tcp_exchange(&mut stream, query, timeout).await
+                })
+                .await
+                .map_err(|_| msg("dns: tcp timeout"))?;
+            }
+        }
         let mut last_err = msg("dns: tcp exchange failed");
         for attempt in 0..2 {
             let router = self.clone();
@@ -497,11 +572,9 @@ impl DnsRouter {
             .await
             .map_err(|_| msg("dns: tcp timeout"))??;
             // A one-frame peer can reset the first reply if we pipeline
-            // another frame before it answers. beta.6 multiplexer.go uses
-            // a separate A+AAAA reuse probe. Avoid synthetic DNS traffic:
-            // let cold concurrent requests use independent connections,
-            // preserving the same exchange permit and absolute deadline.
-            let (mux, reused) = if reused && mux.awaiting_first_response() {
+            // another frame before it answers. Probed TCP detours can
+            // pipeline. Preserve cold direct/DoT behavior otherwise.
+            let (mux, reused) = if !detour_probe && reused && mux.awaiting_first_response() {
                 (
                     tokio::time::timeout_at(deadline, dial())
                         .await
@@ -513,8 +586,16 @@ impl DnsRouter {
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match mux.exchange(query, remaining).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    if detour_probe {
+                        self.dns_state.conn_pools.note_reuse(&key, true);
+                    }
+                    return Ok(resp);
+                }
                 Err(MuxError::Dead(message)) => {
+                    if detour_probe {
+                        self.dns_state.conn_pools.note_reuse(&key, false);
+                    }
                     self.dns_state.conn_pools.evict_stream(&key, mux.id);
                     last_err = msg(message);
                     if reused && attempt == 0 {

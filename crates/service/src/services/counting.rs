@@ -172,6 +172,14 @@ pub struct EngineFlowTracker {
     pub(crate) closed: Arc<AtomicBool>,
 }
 
+impl Drop for EngineFlowTracker {
+    fn drop(&mut self) {
+        // A cancelled setup may never hand the tracker to its dispatcher.
+        // close_flow uses the same once flag as normal completion.
+        adapter::FlowTracker::close_flow(self, adapter::FlowCloseReason::Reset);
+    }
+}
+
 impl adapter::FlowTracker for EngineFlowTracker {
     fn set_interrupt(&self, interrupt: Option<Arc<dyn adapter::FlowHandle>>) {
         *self.interrupt.lock().unwrap() = interrupt;

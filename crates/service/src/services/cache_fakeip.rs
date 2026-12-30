@@ -322,7 +322,14 @@ impl CacheFile {
             } else {
                 base & !(range_size - 1)
             };
-            Some((network, range_size.saturating_sub(2)))
+            Some((
+                network,
+                if host_bits >= 128 {
+                    u128::MAX - 1
+                } else {
+                    range_size.saturating_sub(2)
+                },
+            ))
         }
 
         let range4 = state.fakeip_range4;

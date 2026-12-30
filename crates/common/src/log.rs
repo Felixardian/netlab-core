@@ -1802,23 +1802,30 @@ mod tests {
     fn file_write_and_open_failures_are_counted() {
         // Open failure: counted, Discard sink, error
         // returned (upstream shape), no log recursion.
-        let logger = Logger::new(
-            false,
-            None,
-            Some("/nonexistent-dir-xyz/app.log"),
-            false,
-            true,
-        )
-        .unwrap();
+        let dir = log_test_dir("io-errors");
+        let missing = dir.join("missing/app.log");
+        let logger =
+            Logger::new(false, None, Some(missing.to_str().unwrap()), false, true).unwrap();
         assert!(logger.start().is_err());
         assert_eq!(logger.stats().file_write_errors, 1);
         logger.log(Level::Error, "still observable");
         assert_eq!(logger.entries().len(), 1);
-        // Write failure on a full device.
+        // A read-only handle exercises the actual failing write path even
+        // on Unix targets without a full device. No host paths are required.
         #[cfg(unix)]
         {
-            let logger = Logger::new(false, None, Some("/dev/full"), false, true).unwrap();
+            let path = dir.join("write.log");
+            let logger =
+                Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
             logger.start().unwrap();
+            {
+                let mut sink = logger.sink.lock().unwrap();
+                let Sink::File(file) = &mut *sink else {
+                    panic!("file sink was not opened")
+                };
+                file.file = std::fs::File::open(&path).unwrap();
+            }
+            assert_eq!(logger.stats().file_write_errors, 0);
             logger.log(Level::Info, "boom");
             assert!(
                 logger.stats().file_write_errors >= 1,
@@ -1826,5 +1833,6 @@ mod tests {
                 logger.stats()
             );
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

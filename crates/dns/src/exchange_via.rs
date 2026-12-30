@@ -237,7 +237,7 @@ impl DnsRouter {
                 // queried again are never decoded or held in
                 // the LRU.
                 let loaded = load(self).or_else(|| {
-                    if self.load_persistent_dns_cache(&key) {
+                    if self.load_persistent_dns_cache_with_ttl(&key, ctx.rewrite_ttl) {
                         load(self)
                     } else {
                         None

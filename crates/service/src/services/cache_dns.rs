@@ -99,6 +99,44 @@ impl CacheFile {
         }
     }
 
+    /// Serialize with flush so a writing batch cannot resurrect the rejected
+    /// entry. A replacement queued after the read must survive.
+    pub fn delete_dns_entry(
+        &self,
+        transport: &str,
+        qname: &str,
+        qtype: u16,
+        expire: u64,
+        wire: &[u8],
+    ) {
+        let _flush = self.flush_lock.lock().unwrap();
+        let same = |v: &[u8]| {
+            v.get(..8) == Some(expire.to_be_bytes().as_slice()) && v.get(8..) == Some(wire)
+        };
+        let key = (transport.to_owned(), qname.to_owned(), qtype);
+        let mut state = self.state.lock().unwrap();
+        if let Some(value) = state.pending.dns_cache.get(&key) {
+            if !same(value) {
+                return;
+            }
+            let bytes = value.len() + qname.len();
+            state.pending.dns_cache.remove(&key);
+            state.pending.count -= 1;
+            state.pending.size -= bytes as i64;
+        }
+        drop(state);
+        let mut path = self.bucket_path(BUCKET_DNS_CACHE);
+        path.push(transport.as_bytes().to_vec());
+        let key = dns_cache_key_bytes(qname, qtype);
+        self.mutate(|tx| {
+            let refs = Self::path_refs(&path);
+            if tx.get_path(&refs, &key)?.as_deref().is_some_and(same) {
+                tx.delete_path(&refs, &key)?;
+            }
+            Ok(())
+        });
+    }
+
     /// ClearDNSCache (clash_api /cache/dns/flush reaches this
     /// through dnsRouter.ClearCache upstream).
     pub fn clear_dns_cache(&self) {
