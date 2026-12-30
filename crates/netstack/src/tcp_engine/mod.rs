@@ -423,6 +423,18 @@ impl TcpEngine {
         self.out_bytes -= drained.iter().map(|packet| packet.len()).sum::<usize>();
         drained
     }
+    /// Keep a bounded set of empty output slots for the next
+    /// TUN drain. The packet storage has moved to the host channel.
+    pub fn recycle_output_slots(&mut self, empty: Vec<Vec<u8>>) {
+        if empty.is_empty()
+            && self.out.is_empty()
+            && empty.capacity() <= 256
+            && self.out.capacity() < empty.capacity()
+        {
+            self.out = empty;
+        }
+    }
+
     pub fn take_events(&mut self) -> Vec<TcpEvent> {
         std::mem::take(&mut self.events)
     }
@@ -2179,7 +2191,14 @@ impl TcpEngine {
 
     /// Read contiguous received data as standalone payload vectors.
     pub fn read_chunks(&mut self, id: ConnId, max_bytes: usize, now_ms: u64) -> Vec<Vec<u8>> {
-        self.drain_chunks(id, max_bytes, usize::MAX, now_ms, TcpReadChunk::into_vec)
+        self.drain_chunks(
+            id,
+            max_bytes,
+            usize::MAX,
+            now_ms,
+            false,
+            TcpReadChunk::into_vec,
+        )
     }
 
     /// Forward complete chunks as payload views. Split reads own
@@ -2202,7 +2221,33 @@ impl TcpEngine {
         max_chunks: usize,
         now_ms: u64,
     ) -> Vec<TcpReadChunk> {
-        self.drain_chunks(id, max_bytes, max_chunks, now_ms, std::convert::identity)
+        self.drain_chunks(
+            id,
+            max_bytes,
+            max_chunks,
+            now_ms,
+            false,
+            std::convert::identity,
+        )
+    }
+
+    /// Prefer a whole packet at a normal bridge boundary. Always split
+    /// an oversized first chunk to guarantee forward progress.
+    pub fn read_whole_batch(
+        &mut self,
+        id: ConnId,
+        max_bytes: usize,
+        max_chunks: usize,
+        now_ms: u64,
+    ) -> Vec<TcpReadChunk> {
+        self.drain_chunks(
+            id,
+            max_bytes,
+            max_chunks,
+            now_ms,
+            true,
+            std::convert::identity,
+        )
     }
 
     fn drain_chunks<T>(
@@ -2211,6 +2256,7 @@ impl TcpEngine {
         max_bytes: usize,
         max_chunks: usize,
         now_ms: u64,
+        prefer_whole: bool,
         convert: impl Fn(TcpReadChunk) -> T,
     ) -> Vec<T> {
         let mut out = Vec::new();
@@ -2231,6 +2277,9 @@ impl TcpEngine {
                 if total + chunk.len() <= max_bytes {
                     total += chunk.len();
                     out.push(convert(chunk));
+                } else if prefer_whole && total != 0 {
+                    conn.rx_ready.push_front(chunk);
+                    break;
                 } else {
                     let take = max_bytes - total;
                     out.push(convert(chunk[..take].to_vec().into()));
@@ -3084,6 +3133,38 @@ mod tests {
             assert_eq!(parse_segment(&out[0]).unwrap().ack, seq + 4096);
             assert_eq!(e.next_deadline_ms(), None);
         }
+    }
+
+    #[test]
+    fn whole_batch_keeps_packet_storage_and_splits_only_for_progress() {
+        let (mut e, id, isn) = tun_established();
+        let mut body = Vec::new();
+        for i in 0..3 {
+            let data = [i as u8; 1460];
+            let p = client_packet(
+                1001 + i * 1460,
+                isn.wrapping_add(1),
+                FLAG_ACK,
+                65535,
+                &[],
+                &data,
+                0,
+            );
+            body.push(p[40..].as_ptr());
+            e.input_owned(p, 20);
+        }
+        let first = e.read_whole_batch(id, 2000, 64, 21);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].as_ptr(), body[0]);
+        assert_eq!(e.read_ready_len(id), 2920);
+        let second = e.read_whole_batch(id, 2000, 64, 22);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].as_ptr(), body[1]);
+        assert_eq!(&*second[0], &[1; 1460]);
+        let third = e.read_whole_batch(id, 500, 64, 23);
+        assert_eq!(&*third[0], &[2; 500]);
+        assert_eq!(e.read(id, 2000, 24), vec![2; 960]);
+        assert_eq!(e.read_ready_len(id), 0);
     }
 
     #[test]

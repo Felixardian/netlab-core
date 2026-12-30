@@ -482,12 +482,12 @@ fn queue_upload(
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
         };
-        let batch = engine.read_payload_batch(
-            conn,
-            UPLOAD_BATCH_BYTES.min(budget.remaining),
-            UPLOAD_BATCH_CHUNKS,
-            now_ms,
-        );
+        let batch = if budget.remaining > UPLOAD_BATCH_BYTES {
+            engine.read_whole_batch(conn, UPLOAD_BATCH_BYTES, UPLOAD_BATCH_CHUNKS, now_ms)
+        } else {
+            // An exact turn cut is part of the scheduling contract.
+            engine.read_payload_batch(conn, budget.remaining, UPLOAD_BATCH_CHUNKS, now_ms)
+        };
         debug_assert!(!batch.is_empty());
         let bytes = batch.iter().map(|chunk| chunk.len()).sum();
         budget.charge(bytes);
@@ -829,13 +829,14 @@ fn drain_engine(
                     .fetch_add(dropped as u64, Ordering::Relaxed);
             } else if count > 0 {
                 if let Ok(slots) = host_tx.try_reserve_many(count) {
-                    let packets = engine.take_output_up_to(count);
+                    let mut packets = engine.take_output_up_to(count);
                     stats
                         .packets_out
                         .fetch_add(packets.len() as u64, Ordering::Relaxed);
-                    for (slot, packet) in slots.zip(packets) {
+                    for (slot, packet) in slots.zip(packets.drain(..)) {
                         slot.send(packet);
                     }
+                    engine.recycle_output_slots(packets);
                 }
             }
         }
