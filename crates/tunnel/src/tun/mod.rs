@@ -459,6 +459,36 @@ const UPLOAD_BATCH_CHUNKS: usize = 64;
 const UPLOAD_SLOTS: usize = 4;
 type UploadBatch = Vec<TcpReadChunk>;
 
+/// One consumer services all bridge readers. Arm before the final
+/// readiness scan, so data published before arming is seen by the
+/// scan, and the first publication after arming leaves a permit.
+/// Control and upload-space notifications remain unconditional.
+#[derive(Default)]
+struct StackWake {
+    armed: AtomicBool,
+    signal: tokio::sync::Notify,
+}
+
+impl StackWake {
+    fn arm(&self) {
+        self.armed.swap(true, Ordering::AcqRel);
+    }
+
+    fn data_ready(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.notify_one();
+        }
+    }
+
+    fn notify_one(&self) {
+        self.signal.notify_one();
+    }
+
+    async fn notified(&self) {
+        self.signal.notified().await;
+    }
+}
+
 /// Only transfer bytes for which the bridge has granted a slot.
 /// A zero-length message is reserved for EOF, after the last byte.
 fn queue_upload(
@@ -482,12 +512,12 @@ fn queue_upload(
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
         };
-        let batch = engine.read_payload_batch(
-            conn,
-            UPLOAD_BATCH_BYTES.min(budget.remaining),
-            UPLOAD_BATCH_CHUNKS,
-            now_ms,
-        );
+        let batch = if budget.remaining > UPLOAD_BATCH_BYTES {
+            engine.read_whole_batch(conn, UPLOAD_BATCH_BYTES, UPLOAD_BATCH_CHUNKS, now_ms)
+        } else {
+            // An exact turn cut is part of the scheduling contract.
+            engine.read_payload_batch(conn, budget.remaining, UPLOAD_BATCH_CHUNKS, now_ms)
+        };
         debug_assert!(!batch.is_empty());
         let bytes = batch.iter().map(|chunk| chunk.len()).sum();
         budget.charge(bytes);
@@ -829,13 +859,14 @@ fn drain_engine(
                     .fetch_add(dropped as u64, Ordering::Relaxed);
             } else if count > 0 {
                 if let Ok(slots) = host_tx.try_reserve_many(count) {
-                    let packets = engine.take_output_up_to(count);
+                    let mut packets = engine.take_output_up_to(count);
                     stats
                         .packets_out
                         .fetch_add(packets.len() as u64, Ordering::Relaxed);
-                    for (slot, packet) in slots.zip(packets) {
+                    for (slot, packet) in slots.zip(packets.drain(..)) {
                         slot.send(packet);
                     }
+                    engine.recycle_output_slots(packets);
                 }
             }
         }
@@ -974,7 +1005,7 @@ async fn bridge_flow(
     dst: (IpAddr, u16),
     from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<StackWake>,
     space_wanted: Arc<AtomicBool>,
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
@@ -1008,7 +1039,7 @@ async fn bridge_pump(
     upstream: common::BoxStream,
     mut from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<StackWake>,
     space_wanted: Arc<AtomicBool>,
 ) {
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
@@ -1084,7 +1115,7 @@ async fn bridge_pump(
                 if to_stack.send(FlowMsg::Data(data)).await.is_err() {
                     return;
                 }
-                wake.notify_one();
+                wake.data_ready();
             }
         }
     }
@@ -1221,6 +1252,26 @@ impl DeviceInput {
             bursts,
             current: Vec::new().into_iter(),
         }
+    }
+    fn queued(&self) -> bool {
+        match &self.bursts {
+            Some(rx) => self.current.len() != 0 || !rx.is_empty(),
+            None => !self.single.is_empty(),
+        }
+    }
+    /// Reserve one bounded receive for a run of single-frame channel
+    /// messages. A maximum-size IPv6 frame is 40 + 65535 bytes. Limit
+    /// the first drain even when hosts provide jumbo IP packets.
+    async fn begin_batch(&mut self, out: &mut Vec<Vec<u8>>, limit: usize, bytes: usize) -> usize {
+        if self.bursts.is_some() {
+            if let Some(packet) = self.recv().await {
+                out.push(packet);
+                return 1;
+            }
+            return 0;
+        }
+        let count = limit.min(bytes.div_ceil(65535 + 40).max(1));
+        self.single.recv_many(out, count).await
     }
     async fn recv(&mut self) -> Option<Vec<u8>> {
         let Some(rx) = &mut self.bursts else {
@@ -1434,7 +1485,7 @@ async fn run_stack(
     let mut flow_index: HashMap<FlowKey, usize> = HashMap::new();
     let mut fragments = FragmentCache::with_max_sets(profile_params.reassembly_entries);
     let mut last_sweep = Instant::now();
-    let wake = Arc::new(tokio::sync::Notify::new());
+    let wake = Arc::new(StackWake::default());
     // Shared wake: released capacity causes a fresh scan of all flows.
     let space_wanted = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
@@ -1582,9 +1633,10 @@ async fn run_stack(
                 }
             }
             service_cursor = service_start + serviced;
+            let queued = ingress_rx.queued();
             for queue in 0..queue_count {
                 if let Some(engine_tcp) = tcp_engines[queue].as_mut() {
-                    engine_tcp.poll(now_ms);
+                    engine_tcp.poll_with_ingress(now_ms, queued);
                     stats.merge_tcp(&mut last_engine_stats[queue], engine_tcp.stats());
                 }
                 drain_engine(&mut tcp_engines[queue], &host_txs[queue], &stats);
@@ -1700,6 +1752,7 @@ async fn run_stack(
         }
         // Arm before rechecking capacity. If a consumer races with
         // this scan, either the slot is visible or Notify has a permit.
+        wake.arm();
         let mut pending = service_deferred || !judged_pending.is_empty();
         for flow in own_flows.values() {
             let Some(conn) = flow.conn else { continue };
@@ -1767,33 +1820,19 @@ async fn run_stack(
                 (a, b) => a.or(b),
             }
         };
+        // Keep the profile's byte and frame limits under pressure.
+        // Only the first receive can park. After that, empty ends a turn.
+        let burst_bytes = match current_pressure {
+            MemoryPressure::None => profile_params.engine_burst_bytes,
+            MemoryPressure::Warning => profile_params.engine_burst_bytes / 2,
+            MemoryPressure::Critical => 0,
+        };
+        batch_buffers.clear();
         tokio::select! {
             biased;
-            packet = ingress_rx.recv() => {
-                let Some(first) = packet else { break };
-                // Packet-IO batch (sing-tun readBurst /
-                // profile readBatch): drain up to read_batch
-                // already-queued packets and dispatch them
-                // before servicing engines again, instead of
-                // one select wakeup per packet.
-                batch_buffers.clear();
-                // Byte-bounded ingress batch, not just a
-                // packet count: read_batch jumbo packets
-                // would pin ~4MiB per turn. The profile
-                // engine burst budget (full 1MiB, compact
-                // 256KiB) caps the drain; memory pressure
-                // halves it at warning and reduces it to
-                // the first packet at critical. Packets
-                // stay queued in the channel (backpressure
-                // to the device reader), never dropped
-                // here.
-                let burst_bytes = match current_pressure {
-                    MemoryPressure::None => profile_params.engine_burst_bytes,
-                    MemoryPressure::Warning => profile_params.engine_burst_bytes / 2,
-                    MemoryPressure::Critical => 0,
-                };
-                let mut batch_bytes = first.len();
-                batch_buffers.push(first);
+            count = ingress_rx.begin_batch(&mut batch_buffers, profile_params.read_batch, burst_bytes) => {
+                if count == 0 { break; }
+                let mut batch_bytes: usize = batch_buffers.iter().map(Vec::len).sum();
                 while batch_buffers.len() < profile_params.read_batch
                     && batch_bytes < burst_bytes
                 {
@@ -1805,13 +1844,6 @@ async fn run_stack(
                         Err(_) => break,
                     }
                 }
-                let size = batch_buffers.len();
-                stats.ingress_batch_sizes[(size.ilog2() as usize).min(6)].fetch_add(1, Ordering::Relaxed);
-                stats.packets_in.fetch_add(size as u64, Ordering::Relaxed);
-                stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .ingress_batch_packets
-                    .fetch_add(batch_buffers.len() as u64, Ordering::Relaxed);
                 last_ingress = Instant::now();
                 // Do not timestamp a fresh burst with the pre-sleep clock.
                 let elapsed = started.elapsed();
@@ -1819,7 +1851,20 @@ async fn run_stack(
                 for tcp in tcp_engines.iter_mut().flatten() {
                     tcp.set_pacing_clock(elapsed);
                 }
-                for packet in batch_buffers.drain(..) {
+                // The producer can publish more while we validate the
+                // first frames. Check once more before switching to
+                // service. A miss ends the turn, with no extra wait.
+                let mut size = batch_buffers.len();
+                let mut initial = batch_buffers.drain(..);
+                while let Some(packet) = initial.next().or_else(|| {
+                    if size >= profile_params.read_batch || batch_bytes >= burst_bytes {
+                        return None;
+                    }
+                    let more = ingress_rx.try_recv().ok()?;
+                    size += 1;
+                    batch_bytes += more.len();
+                    Some(more)
+                }) {
                     handle_packet(
                         &engine, &tag, packet, &hijack_addrs, &local_addrs,
                         &mut tcp_engines,
@@ -1829,6 +1874,12 @@ async fn run_stack(
                         &dispatcher, &judged_tx, &stack_runtime,
                     ).await;
                 }
+                stats.ingress_batch_sizes[(size.ilog2() as usize).min(6)].fetch_add(1, Ordering::Relaxed);
+                stats.packets_in.fetch_add(size as u64, Ordering::Relaxed);
+                stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .ingress_batch_packets
+                    .fetch_add(size as u64, Ordering::Relaxed);
             }
             outputs = judged_rx.recv() => {
                 if let Some(outputs) = outputs {
@@ -1867,7 +1918,7 @@ async fn handle_packet(
     now_ms: u64,
     flow_index: &mut HashMap<FlowKey, usize>,
     fragments: &mut FragmentCache,
-    wake: &Arc<tokio::sync::Notify>,
+    wake: &Arc<StackWake>,
     space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
@@ -2122,7 +2173,7 @@ fn execute_outputs(
     own_flows: &mut HashMap<FlowKey, Flow>,
     now_ms: u64,
     flow_index: &mut HashMap<FlowKey, usize>,
-    wake: &Arc<tokio::sync::Notify>,
+    wake: &Arc<StackWake>,
     space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
@@ -2998,6 +3049,7 @@ mod dns_hijack_tests {
 
 #[cfg(test)]
 mod bridge_pump_tests {
+    use super::StackWake;
     use super::{
         bridge_pump, drain_engine, queue_upload, upload_ready, FlowMsg, StatsInner, TcpEngine,
         TurnBudget, UploadBatch, UPLOAD_SLOTS,
@@ -3007,6 +3059,48 @@ mod bridge_pump_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn bounded_batch_preserves_pressure_order_and_shutdown() {
+        let (tx, rx) = mpsc::channel(8);
+        for i in 0..6 {
+            tx.try_send(vec![i]).unwrap();
+        }
+        drop(tx);
+        let mut input = super::DeviceInput::new(rx, None);
+        let mut batch = Vec::new();
+        assert_eq!(input.begin_batch(&mut batch, 64, 0).await, 1);
+        assert!(input.queued());
+        assert_eq!(input.begin_batch(&mut batch, 2, 1 << 20).await, 2);
+        assert_eq!(input.begin_batch(&mut batch, 64, 1 << 20).await, 3);
+        assert_eq!(input.begin_batch(&mut batch, 64, 1 << 20).await, 0);
+        assert_eq!(batch.concat(), [0, 1, 2, 3, 4, 5]);
+        assert!(!input.queued());
+    }
+
+    #[tokio::test]
+    async fn bridge_data_only_signals_an_armed_scan() {
+        let wake = StackWake::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(1).unwrap();
+        wake.data_ready();
+        wake.arm();
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(wake.armed.load(Ordering::Acquire));
+        for _ in 0..2 {
+            wake.arm();
+            for n in 2..=3 {
+                tx.try_send(n).unwrap();
+                wake.data_ready();
+            }
+            assert!(!wake.armed.load(Ordering::Acquire));
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().unwrap(), 2);
+            assert_eq!(rx.try_recv().unwrap(), 3);
+        }
+    }
 
     #[tokio::test]
     async fn device_burst_retains_tail_across_yield_and_close() {
@@ -3120,7 +3214,7 @@ mod bridge_pump_tests {
             Box::pin(upstream),
             rx,
             to_stack,
-            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(StackWake::default()),
             Arc::new(AtomicBool::new(false)),
         ));
         tx.send(vec![b"first".to_vec().into(), b"second".to_vec().into()])
@@ -3146,7 +3240,7 @@ mod bridge_pump_tests {
         let (upstream, mut peer) = tokio::io::duplex(1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,
@@ -3183,7 +3277,7 @@ mod bridge_pump_tests {
         // Capacity 1: first upstream chunk fills it, the
         // second blocks the reader task on send.
         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(1);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,
@@ -3222,7 +3316,7 @@ mod bridge_pump_tests {
         let (upstream, _peer) = tokio::io::duplex(64 * 1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, _from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let space_wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
@@ -3250,7 +3344,7 @@ mod bridge_pump_tests {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,

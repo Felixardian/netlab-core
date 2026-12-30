@@ -2037,8 +2037,15 @@ async fn tun_gvisor_stack_echo_and_local_icmp_reply() {
     handle.shutdown().await;
 }
 
+// macOS only assigns 127.0.0.1 by default. Both listener fixtures
+// use NAT source port 10000 there, so serialize the real socket legs.
+#[cfg(target_os = "macos")]
+static NAT_SOCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn tun_system_stack_nat_listener_and_mixed_udp() {
+    #[cfg(target_os = "macos")]
+    let _guard = NAT_SOCKET.lock().await;
     // stack=system/mixed: accepted TCP is NAT-rewritten to
     // next:nat -> interface:listener and written back for
     // kernel termination. The test plays the kernel: it
@@ -2048,7 +2055,10 @@ async fn tun_system_stack_nat_listener_and_mixed_udp() {
     // NAT tuple in the second iteration races TIME_WAIT.
     for (stack, iface, next) in [
         ("system", "127.0.0.1", "127.0.0.2"),
+        #[cfg(not(target_os = "macos"))]
         ("mixed", "127.0.0.3", "127.0.0.4"),
+        #[cfg(target_os = "macos")]
+        ("mixed", "127.0.0.1", "127.0.0.2"),
     ] {
         let echo = echo_server().await;
         let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
@@ -2103,9 +2113,17 @@ async fn tun_system_stack_nat_listener_and_mixed_udp() {
         // Kernel side: connect from next:nat to the listener;
         // accept maps to client->echo and relays.
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket
-            .bind(SocketAddr::from((next.parse::<Ipv4Addr>().unwrap(), 10000)))
-            .unwrap();
+        // Keep the exact next-IP checks on the synthetic packets.
+        // As in check_tcp_dns_hijack, the accept lookup uses the
+        // rewritten source port, even on a single-address loopback.
+        #[cfg(target_os = "macos")]
+        socket.set_reuseaddr(true).unwrap();
+        let bind_ip = if cfg!(target_os = "macos") {
+            Ipv4Addr::LOCALHOST
+        } else {
+            next.parse::<Ipv4Addr>().unwrap()
+        };
+        socket.bind(SocketAddr::from((bind_ip, 10000))).unwrap();
         let mut stream = socket
             .connect(SocketAddr::from((
                 iface.parse::<Ipv4Addr>().unwrap(),
@@ -2113,6 +2131,14 @@ async fn tun_system_stack_nat_listener_and_mixed_udp() {
             )))
             .await
             .unwrap();
+        assert_eq!(
+            stream.local_addr().unwrap(),
+            SocketAddr::from((bind_ip, rewritten.src_port))
+        );
+        assert_eq!(
+            stream.peer_addr().unwrap(),
+            SocketAddr::new(rewritten.dst, listener_port)
+        );
         stream.write_all(b"hello system").await.unwrap();
         let mut buf = [0u8; 12];
         stream.read_exact(&mut buf).await.unwrap();
@@ -2313,6 +2339,8 @@ async fn tun_tcp_dns_rule_on_non_synthetic_destination() {
 
 #[tokio::test]
 async fn tun_system_and_mixed_tcp_dns_via_loopback_listener() {
+    #[cfg(target_os = "macos")]
+    let _guard = NAT_SOCKET.lock().await;
     for stack in ["system", "mixed"] {
         check_tcp_dns_hijack(stack).await;
     }
