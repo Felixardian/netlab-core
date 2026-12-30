@@ -39,3 +39,9 @@
 {"id":"bssid-8","rule":{"wifi_bssid":"02aa.bb01.2345","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aabb012346","want":false}
 {"id":"bssid-9","rule":{"wifi_bssid":"　02aabb012345\t","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aa.bb01.2345","want":true}
 {"id":"bssid-10","rule":{"wifi_bssid":"a中.bbbb.cccc","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"aabb.ccdd.eeff","want":false}
+{"id":"dot-0","rule":{"domain":"api.lab.test","action":"reject"},"host":"API.LAB.TEST.","port":443,"sniff":"","bssid":"","want":true}
+{"id":"dot-1","rule":{"domain":"api.lab.test","action":"reject"},"host":"api.lab.test..","port":443,"sniff":"","bssid":"","want":false}
+{"id":"dot-2","rule":{"domain":"api.lab.test","action":"reject"},"host":"other.test","port":443,"sniff":"Api.Lab.Test.","bssid":"","want":true}
+{"id":"dot-3","rule":{"domain":"api.lab.test","action":"reject"},"host":"api.lab.test","port":443,"sniff":"other.test","bssid":"","want":false}
+{"id":"dot-4","rule":{"domain_regex":"^api\\.lab\\.test$","action":"reject"},"host":"api.lab.test.","port":443,"sniff":"","bssid":"","want":true}
+{"id":"dot-unicode","rule":{"domain":"ü.test","action":"reject"},"host":"Ü.TEST","port":443,"sniff":"","bssid":"","want":true}

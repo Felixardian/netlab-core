@@ -289,16 +289,15 @@ impl RouteManager {
                     .as_deref()
                     .or(self.options.route.default_domain_match_strategy.as_deref())
                     .unwrap_or("as_is");
-                let sniffed = meta.sniffed_domain.as_deref().unwrap_or_default();
+                let sniffed = meta.sniffed_domain.as_deref().filter(|s| !s.is_empty());
                 let picked: &str = match strategy {
                     "prefer_fqdn" => {
                         if dest_ip.is_none() {
                             &target.host
                         } else {
-                            sniffed
+                            sniffed.unwrap_or_default()
                         }
                     }
-                    "prefer_sniffhost" => meta.sniffed_domain.as_deref().unwrap_or(&target.host),
                     "fqdn_only" => {
                         if dest_ip.is_none() {
                             &target.host
@@ -306,10 +305,14 @@ impl RouteManager {
                             ""
                         }
                     }
-                    "sniffhost_only" => sniffed,
-                    _ => meta.sniffed_domain.as_deref().unwrap_or(&target.host),
+                    "sniffhost_only" => sniffed.unwrap_or_default(),
+                    _ => sniffed.unwrap_or(&target.host),
                 };
-                if picked.bytes().any(|b| b.is_ascii_uppercase()) {
+                // adapter/inbound.go NormalizeDomainForMatch strips just one root dot.
+                let picked = picked.strip_suffix('.').unwrap_or(picked);
+                if !picked.is_ascii() {
+                    picked.to_lowercase().into()
+                } else if picked.bytes().any(|b| b.is_ascii_uppercase()) {
                     picked.to_ascii_lowercase().into()
                 } else {
                     picked.into()
