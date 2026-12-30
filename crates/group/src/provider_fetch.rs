@@ -634,7 +634,10 @@ impl GroupManager {
                 // when the fetch then fails / is already
                 // updating), fetch errors immediately with
                 // "provider is updating" on collision.
-                self.provider_ticker_reset(tag).notify_one();
+                // Broadcast: batch108 always spawns the normalized
+                // loop, so a second loop may share this Notify;
+                // notify_one would reset only one of them.
+                self.provider_ticker_reset(tag).notify_waiters();
                 self.fetch_remote(tag, false).await
             }
             Some(ProviderKind::Local {
