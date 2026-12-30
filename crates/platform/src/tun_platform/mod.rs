@@ -88,20 +88,20 @@ mod tests {
     }
 
     #[test]
-    fn darwin_tun_plan_split_default() {
+    fn darwin_tun_plan_subranges() {
         let plan = darwin_tun_plan("utun7", &tun_options(), None).unwrap();
         let setup = rendered(&plan);
         assert!(setup.iter().any(|c| c
             == "ifconfig utun7 inet 172.19.0.1 172.19.0.1 netmask 255.255.255.252 mtu 9000 up"));
         assert!(setup
             .iter()
-            .any(|c| c == "route -n add -inet -net 0.0.0.0/1 -interface utun7"));
+            .any(|c| c == "route -n add -inet -net 1.0.0.0/8 -interface utun7"));
         assert!(setup
             .iter()
             .any(|c| c == "route -n add -inet -net 128.0.0.0/1 -interface utun7"));
         assert!(setup
             .iter()
-            .any(|c| c == "route -n add -inet6 -net ::/1 -interface utun7"));
+            .any(|c| c == "route -n add -inet6 -net 100::/8 -interface utun7"));
         assert!(setup
             .iter()
             .any(|c| c == "route -n add -inet6 -net 8000::/1 -interface utun7"));
@@ -112,19 +112,14 @@ mod tests {
     }
 
     #[test]
-    fn darwin_tun_plan_exclude_needs_gateway() {
+    fn darwin_excludes_are_subtracted_without_a_gateway() {
         let mut options = tun_options();
-        options.route_exclude_address = vec!["192.168.0.0/16".into()];
-        assert!(darwin_tun_plan("utun7", &options, None).is_err());
-        let plan = darwin_tun_plan(
-            "utun7",
-            &options,
-            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
-        )
-        .unwrap();
-        assert!(rendered(&plan)
-            .iter()
-            .any(|c| c == "route -n add -inet -net 192.168.0.0/16 192.168.1.1"));
+        options.route_address = vec!["198.51.100.0/24".into()];
+        options.route_exclude_address = vec!["198.51.100.0/25".into()];
+        let commands = rendered(&darwin_tun_plan("utun7", &options, None).unwrap());
+        assert!(commands.iter().any(|c| c.contains("198.51.100.128/25")));
+        assert!(!commands.iter().any(|c| c.contains("198.51.100.0/")));
+        assert!(commands.iter().any(|c| c.contains("8000::/1")));
     }
 
     #[test]
@@ -134,9 +129,9 @@ mod tests {
         assert!(setup.iter().any(|c| c
             == "netsh interface ipv4 set address name=sing-box source=static address=172.19.0.1/30 store=active"));
         assert!(setup.iter().any(|c| c
-            == "netsh interface ipv4 add route prefix=0.0.0.0/1 interface=sing-box nexthop=172.19.0.1 metric=0 store=active"));
+            == "netsh interface ipv4 add route prefix=0.0.0.0/0 interface=sing-box nexthop=172.19.0.2 metric=0 store=active"));
         assert!(setup.iter().any(|c| c
-            == "netsh interface ipv6 add route prefix=8000::/1 interface=sing-box nexthop=fdfe:dcba:9876::1 metric=0 store=active"));
+            == "netsh interface ipv6 add route prefix=::/0 interface=sing-box nexthop=fdfe:dcba:9876::2 metric=0 store=active"));
     }
 
     #[test]

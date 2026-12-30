@@ -420,6 +420,14 @@ pub(super) fn open_tun_inner(
             unsupported.push("include_android_user");
         }
         if options.auto_redirect {
+            for (name, filters) in [
+                ("include_mac_address", &options.include_mac_address),
+                ("exclude_mac_address", &options.exclude_mac_address),
+            ] {
+                if filters.iter().any(|mac| mac.len() != 17) {
+                    unsupported.push(name);
+                }
+            }
             if !options.auto_route {
                 return Err(msg("`auto_route` is required by `auto_redirect`"));
             }
@@ -468,20 +476,17 @@ pub(super) fn open_tun_inner(
         } else {
             DEFAULT_RULE_INDEX
         };
-        // route_*_set prefixes merge into the tun table
-        // ranges (protocol/tun/inbound.go merges them into
-        // tunOptions without auto_redirect; with it, upstream
-        // uses nft sets + a fallback default route — merging
-        // gives the same table reachability for marked
-        // traffic, and the nft/iptables sets still gate
-        // judging/redirect).
+        // protocol/tun.Start: dynamic sets belong to the redirector.
+        // Baking a snapshot into its routing table leaves stale routes after reload.
         let mut effective_options = options.clone();
-        effective_options
-            .route_address
-            .extend(context.route_include.iter().cloned());
-        effective_options
-            .route_exclude_address
-            .extend(context.route_exclude.iter().cloned());
+        if !options.auto_redirect {
+            effective_options
+                .route_address
+                .extend(context.route_include.iter().cloned());
+            effective_options
+                .route_exclude_address
+                .extend(context.route_exclude.iter().cloned());
+        }
         let routes = build_route_ranges(&effective_options)?;
         let rules = build_rules(options, &name, table, rule_start)?;
 

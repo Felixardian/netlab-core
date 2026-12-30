@@ -64,19 +64,102 @@ pub struct TunOptions {
 }
 
 impl TunOptions {
-    /// protocol/tun/inbound.go MTU defaults: NetworkExtension
-    /// 4064, Android 9000, otherwise 65535.
+    /// protocol/tun.NewInbound: a desktop Darwin utun is not a Network Extension.
     pub fn effective_mtu(&self) -> u32 {
+        self.mtu_for_platform(cfg!(target_os = "android"), cfg!(target_os = "ios"))
+    }
+
+    pub fn mtu_for_platform(&self, android: bool, network_extension: bool) -> u32 {
         if self.mtu > 0 {
             self.mtu
-        } else if cfg!(target_os = "android") {
-            9000
-        } else if cfg!(any(target_os = "ios", target_os = "macos")) {
+        } else if network_extension {
             4064
+        } else if android {
+            9000
         } else {
             65535
         }
     }
+
+    pub fn effective_udp_timeout(&self) -> std::time::Duration {
+        self.udp_timeout
+            .as_deref()
+            .and_then(crate::parse_duration)
+            .filter(|t| !t.is_zero())
+            .unwrap_or(std::time::Duration::from_secs(300))
+    }
+
+    pub fn effective_dns_mode(&self) -> &str {
+        match self.dns_mode.as_str() {
+            "" if self.auto_route => "hijack",
+            "" => "disabled",
+            mode => mode,
+        }
+    }
+
+    /// sing-tun HasNextAddress. Use the first prefix of each family.
+    /// A /0 has a zero mask; shifting by the address width would panic.
+    pub fn next_address(&self, ipv6: bool) -> Option<std::net::IpAddr> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let prefix = self.address.iter().find(|s| s.contains(':') == ipv6)?;
+        let (ip, bits, _) = crate::parse_cidr(prefix)?;
+        let width = if ipv6 { 128 } else { 32 };
+        let next = ip.checked_add(1)?;
+        if (!ipv6 && next > u32::MAX as u128) || (bits != 0 && ((next ^ ip) >> (width - bits)) != 0)
+        {
+            return None;
+        }
+        Some(if ipv6 {
+            IpAddr::V6(Ipv6Addr::from(next))
+        } else {
+            IpAddr::V4(Ipv4Addr::from(next as u32))
+        })
+    }
+
+    /// sing-tun DNSServerAddress: explicit servers are grouped by configured
+    /// family. Never synthesize the other family for an explicit list.
+    pub fn dns_servers(&self) -> Result<Vec<std::net::IpAddr>, crate::CoreError> {
+        use std::net::IpAddr;
+        let mut out = Vec::new();
+        for ipv6 in [false, true] {
+            if !self.address.iter().any(|p| p.contains(':') == ipv6) {
+                continue;
+            }
+            if self.dns_address.is_empty() {
+                if let Some(next) = self.next_address(ipv6) {
+                    out.push(next);
+                }
+            } else {
+                for text in &self.dns_address {
+                    let addr = text
+                        .parse::<IpAddr>()
+                        .map_err(|_| crate::msg("invalid TUN DNS address"))?;
+                    if addr.is_ipv6() == ipv6 {
+                        out.push(addr);
+                    }
+                }
+            }
+        }
+        if self.dns_address.is_empty() && !self.address.is_empty() && out.is_empty() {
+            return Err(crate::msg(
+                "no usable next address for TUN DNS; specify dns_address",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// protocol/tun.StartStateInitialize: only synthesized destinations
+    /// receive implicit DNS handling. Explicit servers follow routing rules.
+    pub fn dns_hijack_addresses(&self) -> Vec<std::net::IpAddr> {
+        if self.effective_dns_mode() == "disabled" || !self.dns_address.is_empty() {
+            return Vec::new();
+        }
+        [false, true]
+            .into_iter()
+            .filter_map(|v6| self.next_address(v6))
+            .collect()
+    }
+
     /// Stack as configured. Official built without gVisor
     /// falls back from gvisor/mixed to the default stack
     /// (protocol/tun); this kernel implements all four
@@ -100,4 +183,36 @@ pub struct TunHttpProxyOptions {
     pub server_port: Option<u16>,
     pub bypass_domain: Vec<String>,
     pub match_domain: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_servers_never_become_implicit_destinations() {
+        let mut tun = TunOptions {
+            auto_route: true,
+            address: vec!["0.0.0.0/0".into(), "::/0".into()],
+            ..Default::default()
+        };
+        let expected: Vec<std::net::IpAddr> =
+            vec!["0.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+        assert_eq!(tun.dns_hijack_addresses(), expected);
+        tun.dns_address.push("192.0.2.2".into());
+        assert!(tun.dns_hijack_addresses().is_empty());
+        assert_eq!(tun.dns_servers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tun_defaults_apply_to_stack_and_device() {
+        let tun = TunOptions {
+            udp_timeout: Some("0s".into()),
+            ..Default::default()
+        };
+        assert_eq!(tun.effective_udp_timeout().as_secs(), 300);
+        assert_eq!(tun.mtu_for_platform(false, false), 65535);
+        assert_eq!(tun.mtu_for_platform(true, false), 9000);
+        assert_eq!(tun.mtu_for_platform(false, true), 4064);
+    }
 }

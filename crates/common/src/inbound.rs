@@ -226,6 +226,17 @@ pub struct AutoRedirectContext {
 /// the interface (applying address/mtu/routes itself, e.g. Android
 /// VpnService.Builder) and returns the packet channel.
 pub trait TunPlatform: Send + Sync {
+    /// Capability checks must be free of device and socket side effects.
+    fn validate_tun(&self, _tag: &str, _options: &TunOptions) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Native desktop backends use a startup snapshot of the resolved
+    /// rule sets. Linux owns its refreshable redirect context separately.
+    fn expand_route_sets(&self) -> bool {
+        false
+    }
+
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError>;
 
     /// Opt-in only. A platform accepting the sender must publish

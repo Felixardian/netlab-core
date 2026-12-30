@@ -231,92 +231,58 @@ pub(crate) struct CallbackTunPlatform {
     pub(crate) adopted_tun_fds: Mutex<HashMap<String, Arc<std::os::fd::OwnedFd>>>,
 }
 
-/// Effective TUN DNS server addresses (libbox
-/// TunOptions.GetDNSServerAddress -> sing-tun
-/// Options.DNSServerAddress): explicit dns_address, else the
-/// hijack address synthesized as tun address + 1 per family
-/// (Inet4DNSAddress/Inet6DNSAddress). Empty when dns_mode is
-/// disabled.
-pub(crate) fn effective_dns_address(options: &TunOptions) -> Vec<String> {
-    let dns_mode = if options.dns_mode.is_empty() {
-        if options.auto_route {
-            "hijack"
-        } else {
-            "disabled"
-        }
-    } else {
-        options.dns_mode.as_str()
-    };
-    if dns_mode == "disabled" {
-        return Vec::new();
+/// experimental/libbox/tun.go newTunOptions only exports DNS to the
+/// host when automatic routing and DNS are both enabled.
+pub(crate) fn effective_dns_address(options: &TunOptions) -> Result<Vec<String>, CoreError> {
+    if !options.auto_route || options.effective_dns_mode() == "disabled" {
+        return Ok(Vec::new());
     }
-    if !options.dns_address.is_empty() {
-        return options.dns_address.clone();
-    }
-    let mut out = Vec::new();
-    for want_v6 in [false, true] {
-        if let Some(prefix) = options.address.iter().find(|p| p.contains(':') == want_v6) {
-            if let Some(next) = next_address_in_prefix(prefix) {
-                out.push(next.to_string());
-            }
-        }
-    }
-    out
+    Ok(options
+        .dns_servers()?
+        .into_iter()
+        .map(|a| a.to_string())
+        .collect())
 }
 
-pub(crate) fn next_address_in_prefix(prefix: &str) -> Option<std::net::IpAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let (addr, bits) = prefix.split_once('/')?;
-    let bits: u32 = bits.parse().ok()?;
-    match addr.parse::<IpAddr>().ok()? {
-        IpAddr::V4(v4) => {
-            if bits >= 32 {
-                return None;
-            }
-            let next = u32::from(v4).checked_add(1)?;
-            let mask = u32::MAX << (32 - bits);
-            (next & mask == u32::from(v4) & mask).then(|| IpAddr::V4(Ipv4Addr::from(next)))
-        }
-        IpAddr::V6(v6) => {
-            if bits >= 128 {
-                return None;
-            }
-            let next = u128::from(v6).checked_add(1)?;
-            let mask = u128::MAX << (128 - bits);
-            (next & mask == u128::from(v6) & mask).then(|| IpAddr::V6(Ipv6Addr::from(next)))
-        }
-    }
+pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Result<Value, CoreError> {
+    use ::platform::tun_routes::RouteTarget;
+    // Keep raw prefixes for API 33+ and pass the subtracted ranges separately.
+    let target = if cfg!(target_os = "macos") {
+        RouteTarget::AppleExtension
+    } else {
+        RouteTarget::Android
+    };
+    tun_options_for_host(tag, options, target, options.effective_mtu())
 }
 
-pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
-    // libbox tun.go TunOptions mapping + full raw fields. Address /
-    // route lists stay CIDR strings; the host splits prefix/mask
-    // (RoutePrefix) itself.
-    let dns_mode = if options.dns_mode.is_empty() {
-        if options.auto_route {
-            "hijack"
-        } else {
-            "disabled"
-        }
-    } else {
-        options.dns_mode.as_str()
-    };
-    let effective_mtu = options.effective_mtu();
+fn tun_options_for_host(
+    tag: &str,
+    options: &TunOptions,
+    target: ::platform::tun_routes::RouteTarget,
+    effective_mtu: u32,
+) -> Result<Value, CoreError> {
+    let ranges = ::platform::tun_routes::route_ranges(options, target)?
+        .into_iter()
+        .map(|(ip, bits)| format!("{ip}/{bits}"))
+        .collect::<Vec<_>>();
+    let dns_mode = options.effective_dns_mode();
     let http_proxy = options
         .platform
         .as_ref()
-        .and_then(|p| p.http_proxy.as_ref());
-    json!({
+        .and_then(|p| p.http_proxy.as_ref())
+        .filter(|proxy| proxy.enabled);
+    Ok(json!({
         "tag": tag,
         "interface_name": options.interface_name,
         "mtu": options.mtu,
         "effective_mtu": effective_mtu,
         "address": options.address,
         "dns_mode": dns_mode,
-        "dns_address": effective_dns_address(options),
+        "dns_address": effective_dns_address(options)?,
         "auto_route": options.auto_route,
         "strict_route": options.strict_route,
         "route_address": options.route_address,
+        "route_range": ranges,
         "route_exclude_address": options.route_exclude_address,
         "route_address_set": options.route_address_set,
         "route_exclude_address_set": options.route_exclude_address_set,
@@ -327,6 +293,10 @@ pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
         "include_uid": options.include_uid,
         "exclude_uid": options.exclude_uid,
         "include_android_user": options.include_android_user,
+        "include_uid_range": options.include_uid_range,
+        "exclude_uid_range": options.exclude_uid_range,
+        "iproute2_table_index": options.iproute2_table_index,
+        "iproute2_rule_index": options.iproute2_rule_index,
         "stack": options.effective_stack(),
         "udp_timeout": options.udp_timeout,
         "udp_mapping": options.udp_mapping,
@@ -337,7 +307,7 @@ pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
         "http_proxy_server_port": http_proxy.and_then(|p| p.server_port),
         "http_proxy_bypass_domain": http_proxy.map(|p| p.bypass_domain.clone()).unwrap_or_default(),
         "http_proxy_match_domain": http_proxy.map(|p| p.match_domain.clone()).unwrap_or_default(),
-    })
+    }))
 }
 
 impl CallbackTunPlatform {
@@ -351,6 +321,33 @@ impl CallbackTunPlatform {
 }
 
 impl TunPlatform for CallbackTunPlatform {
+    fn validate_tun(&self, tag: &str, options: &TunOptions) -> Result<(), CoreError> {
+        // Validate before an adopted descriptor can be removed from its map.
+        effective_dns_address(options)?;
+        if cfg!(target_os = "android") {
+            let fields = [
+                (options.iproute2_table_index != 0, "iproute2_table_index"),
+                (options.iproute2_rule_index != 0, "iproute2_rule_index"),
+                (!options.include_interface.is_empty(), "include_interface"),
+                (!options.exclude_interface.is_empty(), "exclude_interface"),
+                (!options.include_uid.is_empty(), "include_uid"),
+                (!options.exclude_uid.is_empty(), "exclude_uid"),
+                (!options.include_uid_range.is_empty(), "include_uid_range"),
+                (!options.exclude_uid_range.is_empty(), "exclude_uid_range"),
+            ]
+            .into_iter()
+            .filter_map(|(set, name)| set.then_some(name))
+            .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                return Err(common::msg(format!(
+                    "tun inbound {tag}: unsupported by Android VpnService: {}",
+                    fields.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
         self.open_tun_batched(tag, options, None)
     }
@@ -397,7 +394,7 @@ impl TunPlatform for CallbackTunPlatform {
         })?;
         let tag_c = CString::new(tag).unwrap_or_default();
         let options_c =
-            CString::new(tun_options_json(tag, options).to_string()).unwrap_or_default();
+            CString::new(tun_options_json(tag, options)?.to_string()).unwrap_or_default();
         let mut fd: i32 = -1;
         // SAFETY: host callback contract; strings live for the call.
         let code = unsafe {

@@ -106,8 +106,8 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
                 .into(),
         );
     }
-    // endpoint_independent_nat is not a current field;
-    // official ignores it as unknown (IN-28).
+    // endpoint_independent_nat is still a decoded boolean, but
+    // protocol/tun.NewInbound no longer consumes it.
 
     let mut tun = TunOptions {
         interface_name: get_str(obj, "interface_name").filter(|s| !s.is_empty()),
@@ -143,7 +143,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     // Wrong-typed scalar fields must not silently default.
     let mut check_str = |key: &str| {
         if let Some(v) = obj.get(key) {
-            if !v.is_string() {
+            if !v.is_null() && !v.is_string() {
                 problems.push(format!("tun inbound: {key} must be a string"));
             }
         }
@@ -174,7 +174,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     tun.udp_nat_max = get_u32("udp_nat_max");
     let mut get_i64 = |key: &str| -> i64 {
         match obj.get(key) {
-            None => 0,
+            None | Some(Value::Null) => 0,
             Some(v) => match v.as_i64() {
                 Some(n) => n,
                 None => {
@@ -189,7 +189,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     tun.auto_redirect_iproute2_fallback_rule_index =
         get_i64("auto_redirect_iproute2_fallback_rule_index");
     tun.auto_redirect_nfqueue = match obj.get("auto_redirect_nfqueue") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => match v.as_u64().and_then(|n| u16::try_from(n).ok()) {
             Some(n) => n,
             None => {
@@ -201,7 +201,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     // FwMark (option/tun.go): number, or string parsed base-0 ("0x...").
     let mut get_mark = |key: &str| -> u32 {
         match obj.get(key) {
-            None | Some(Value::Null) => 0,
+            None => 0,
             Some(Value::Number(n)) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
                 Some(n) => n,
                 None => {
@@ -209,7 +209,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
                     0
                 }
             },
-            Some(Value::String(s)) => match parse_fwmark(s) {
+            Some(Value::String(s)) => match tun_uint(s) {
                 Some(n) => n,
                 None => {
                     problems.push(format!("tun inbound: {key}: invalid number or string mark"));
@@ -228,7 +228,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
 
     let mut get_u32_list = |key: &str| -> Vec<u32> {
         match obj.get(key) {
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Number(n)) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
                 Some(n) => vec![n],
                 None => {
@@ -256,15 +256,18 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     };
     tun.include_uid = get_u32_list("include_uid");
     tun.exclude_uid = get_u32_list("exclude_uid");
-    tun.include_android_user = match obj.get("include_android_user") {
-        None => Vec::new(),
-        Some(Value::Number(n)) => n.as_i64().into_iter().collect(),
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_i64).collect(),
-        Some(_) => {
-            problems.push("tun inbound: include_android_user must be integers".into());
-            Vec::new()
+    if let Some(users) = obj.get("include_android_user").filter(|v| !v.is_null()) {
+        let items = users
+            .as_array()
+            .map_or(std::slice::from_ref(users), Vec::as_slice);
+        for item in items {
+            if let Some(user) = item.as_i64() {
+                tun.include_android_user.push(user);
+            } else {
+                problems.push("tun inbound: include_android_user must be integers".into());
+            }
         }
-    };
+    }
 
     // Prefix/address validation (netip.Prefix / netip.Addr upstream).
     for (key, list) in [
@@ -322,32 +325,29 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     if tun.auto_redirect && !tun.auto_route {
         problems.push("`auto_route` is required by `auto_redirect`".into());
     }
-    // uid ranges "start:end" (protocol/tun/inbound.go parseRange).
+    // Canonicalize once: ip rules, nft and iptables all consume decimal UIDs.
     for (key, list) in [
-        ("include_uid_range", &tun.include_uid_range),
-        ("exclude_uid_range", &tun.exclude_uid_range),
+        ("include_uid_range", &mut tun.include_uid_range),
+        ("exclude_uid_range", &mut tun.exclude_uid_range),
     ] {
         for range in list {
-            let valid = range
+            match range
                 .split_once(':')
-                .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok());
-            if !valid {
-                problems.push(format!("tun inbound: parse {key}: invalid range: {range}"));
+                .and_then(|(a, b)| Some((tun_uint(a)?, tun_uint(b)?)))
+            {
+                Some((first, last)) => *range = format!("{first}:{last}"),
+                None => problems.push(format!("tun inbound: parse {key}: invalid range: {range}")),
             }
         }
     }
-    // MAC addresses (net.ParseMAC upstream).
     for (key, list) in [
-        ("include_mac_address", &tun.include_mac_address),
-        ("exclude_mac_address", &tun.exclude_mac_address),
+        ("include_mac_address", &mut tun.include_mac_address),
+        ("exclude_mac_address", &mut tun.exclude_mac_address),
     ] {
         for mac in list {
-            let parts: Vec<&str> = mac.split([':', '-']).collect();
-            let valid = parts.len() == 6
-                && parts
-                    .iter()
-                    .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
-            if !valid {
+            if let Some(canonical) = tun_mac(mac) {
+                *mac = canonical;
+            } else {
                 problems.push(format!(
                     "tun inbound: parse {key}: invalid MAC address: {mac}"
                 ));
@@ -356,7 +356,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     }
     // UDPTimeoutCompat: number = seconds, else Go duration string.
     tun.udp_timeout = match obj.get("udp_timeout") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(secs) if secs >= 0 => Some(format!("{secs}s")),
             Some(_) => None,
@@ -381,16 +381,32 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         }
     };
     // platform.http_proxy (option/tun_platform.go).
-    if let Some(platform) = obj.get("platform") {
+    if let Some(platform) = obj.get("platform").filter(|v| !v.is_null()) {
         match platform.as_object() {
             None => problems.push("tun inbound: platform must be an object".into()),
             Some(platform) => {
-                let _ = platform;
-                if let Some(proxy) = platform.get("http_proxy") {
+                for key in platform.keys().filter(|k| k.as_str() != "http_proxy") {
+                    problems.push(format!("tun inbound: platform: unknown field: {key}"));
+                }
+                if let Some(proxy) = platform.get("http_proxy").filter(|v| !v.is_null()) {
                     match proxy.as_object() {
                         None => problems
                             .push("tun inbound: platform.http_proxy must be an object".into()),
                         Some(proxy) => {
+                            for key in proxy.keys() {
+                                if !matches!(
+                                    key.as_str(),
+                                    "enabled"
+                                        | "server"
+                                        | "server_port"
+                                        | "bypass_domain"
+                                        | "match_domain"
+                                ) {
+                                    problems.push(format!(
+                                        "tun inbound: platform.http_proxy: unknown field: {key}"
+                                    ));
+                                }
+                            }
                             tun.platform = Some(TunPlatformOptions {
                                 http_proxy: Some(TunHttpProxyOptions {
                                     enabled: get_bool(proxy, "enabled"),
@@ -413,5 +429,65 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         Ok(tun)
     } else {
         Err(invalid(problems.join("; ")))
+    }
+}
+
+// option/tun.go FwMark and protocol/tun/inbound.go parseRange use
+// strconv.ParseUint(base=0, bitSize=32), which accepts neither sign.
+fn tun_uint(text: &str) -> Option<u32> {
+    if text.contains(['+', '-']) {
+        return None;
+    }
+    parse_fwmark(text)
+}
+
+// net.ParseMAC accepts 6, 8 or 20 bytes, with consistent separators.
+// Only the six-byte form can be installed as a Linux Ethernet filter.
+fn tun_mac(text: &str) -> Option<String> {
+    let (sep, width) = if text.contains('.') {
+        ('.', 4)
+    } else if text.contains('-') {
+        ('-', 2)
+    } else {
+        (':', 2)
+    };
+    if !text
+        .split(sep)
+        .all(|x| x.len() == width && x.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let hex = text.replace(sep, "").to_ascii_lowercase();
+    if !matches!(hex.len(), 12 | 16 | 40) {
+        return None;
+    }
+    Some(
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| &hex[i..i + 2])
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tun_numbers_and_addresses_are_canonical_before_install() {
+        let parsed=crate::parse(r#"{"inbounds":[{"type":"tun","include_uid_range":["010:0x10","1_000:0b10000000000"],"include_mac_address":"0200.0000.0001"}]}"#).unwrap();
+        let crate::InboundKind::Tun(tun) = &parsed.inbounds[0].kind else {
+            panic!("TUN required")
+        };
+        assert_eq!(tun.include_uid_range, ["8:16", "1000:1024"]);
+        assert_eq!(tun.include_mac_address, ["02:00:00:00:00:01"]);
+        for invalid in [
+            r#"{"type":"tun","include_uid_range":"08:09"}"#,
+            r#"{"type":"tun","auto_redirect_input_mark":"+1"}"#,
+            r#"{"type":"tun","auto_redirect_output_mark":null}"#,
+            r#"{"type":"tun","include_mac_address":"02:00-00:00:00:01"}"#,
+            r#"{"type":"tun","platform":{"http_proxy":{"bad":true}}}"#,
+        ] {
+            assert!(crate::parse(&format!(r#"{{"inbounds":[{invalid}]}}"#)).is_err());
+        }
     }
 }

@@ -129,23 +129,6 @@ pub fn write_packet(file: &mut std::fs::File, packet: &[u8]) -> bool {
     file.write_all(&framed).is_ok()
 }
 
-/// Default gateway from `route -n get default`.
-pub fn default_gateway(v6: bool) -> Option<IpAddr> {
-    let output = std::process::Command::new("route")
-        .args(["-n", "get", if v6 { "-inet6" } else { "-inet" }, "default"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if let Some((_, value)) = line.trim().split_once("gateway:") {
-            if let Ok(ip) = value.trim().parse::<IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    None
-}
-
 pub fn default_interface_name() -> String {
     let output = std::process::Command::new("route")
         .args(["-n", "get", "default"])
@@ -239,6 +222,18 @@ fn receive_bursts_fit_the_actual_socket() {
 pub struct DarwinTunPlatform;
 
 impl TunPlatform for DarwinTunPlatform {
+    fn validate_tun(&self, tag: &str, options: &TunOptions) -> Result<(), CoreError> {
+        check_supported(tag, options)
+    }
+
+    fn handled_fields(&self) -> &'static [&'static str] {
+        &["route_address_set", "route_exclude_address_set"]
+    }
+
+    fn expand_route_sets(&self) -> bool {
+        true
+    }
+
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
         self.open_tun_batched(tag, options, None)
     }
@@ -259,16 +254,7 @@ impl TunPlatform for DarwinTunPlatform {
         if matches!(options.effective_stack(), "" | "go") {
             enable_receive_bursts(&file, options.effective_mtu())?;
         }
-        let gateway = if options
-            .route_exclude_address
-            .iter()
-            .any(|a| a.contains(':'))
-        {
-            default_gateway(true).or_else(|| default_gateway(false))
-        } else {
-            default_gateway(false)
-        };
-        let plan = darwin_tun_plan(&interface, options, gateway)?;
+        let plan = darwin_tun_plan(&interface, options, None)?;
         super::darwin_io::start(file, plan, options.effective_mtu() as usize, tag, bursts)
     }
 }

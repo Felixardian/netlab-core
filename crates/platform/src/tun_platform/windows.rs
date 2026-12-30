@@ -221,33 +221,27 @@ impl WintunDevice {
     }
 }
 
-/// Default gateway via `netsh interface ipv4 show route`
-/// is locale-dependent; use PowerShell Get-NetRoute,
-/// whose output fields are stable.
-pub fn default_gateway() -> Option<IpAddr> {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop",
-        ])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<IpAddr>()
-        .ok()
-}
-
 pub struct WindowsTunPlatform;
 
 impl TunPlatform for WindowsTunPlatform {
+    fn validate_tun(&self, tag: &str, options: &TunOptions) -> Result<(), CoreError> {
+        check_supported(tag, options)
+    }
+
+    fn handled_fields(&self) -> &'static [&'static str] {
+        &["route_address_set", "route_exclude_address_set"]
+    }
+
+    fn expand_route_sets(&self) -> bool {
+        true
+    }
+
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
         check_supported(tag, options)?;
         let requested = options.interface_name.clone().unwrap_or_default();
         let device =
             WintunDevice::open(&requested).map_err(|e| msg(format!("tun inbound {tag}: {e}")))?;
-        let plan = windows_tun_plan(&device.name, options, default_gateway())?;
+        let plan = windows_tun_plan(&device.name, options, None)?;
         if let Err(error) = plan.apply(&format!("tun inbound {tag}")) {
             device.close();
             return Err(error);

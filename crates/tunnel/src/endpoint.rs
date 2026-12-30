@@ -306,6 +306,19 @@ impl TunnelManager {
         if auto_redirect_count > 1 {
             return Err(msg("only one auto-redirect can be configured"));
         }
+        // Reject unsupported combinations before binding a redirect
+        // listener, opening an interface, or consuming a host descriptor.
+        for inbound in &self.options.inbounds {
+            if let InboundKind::Tun(options) = &inbound.kind {
+                crate::tun::check_tun_fields(
+                    &inbound.tag,
+                    options,
+                    true,
+                    platform.handled_fields(),
+                )?;
+                platform.validate_tun(&inbound.tag, options)?;
+            }
+        }
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
                 let platform = platform.clone();
@@ -351,11 +364,7 @@ impl TunnelManager {
                         }
                         platform::set_default_mark(output_mark);
                         let want_v6 = options.address.iter().any(|a| a.contains(':'));
-                        let udp_timeout = options
-                            .udp_timeout
-                            .as_deref()
-                            .and_then(common::parse_duration)
-                            .unwrap_or(std::time::Duration::from_secs(5 * 60));
+                        let udp_timeout = options.effective_udp_timeout();
                         let port = self
                             .host()
                             .start_auto_redirect_listeners(&inbound.tag, want_v6, udp_timeout)
@@ -381,6 +390,15 @@ impl TunnelManager {
                             })
                         }));
                     }
+                    let mut expanded;
+                    let options = if platform.expand_route_sets() && !options.auto_redirect {
+                        expanded = (**options).clone();
+                        expanded.route_address.extend(route_include.iter().cloned());
+                        expanded.route_exclude_address.extend(route_exclude.iter().cloned());
+                        &expanded
+                    } else {
+                        options.as_ref()
+                    };
                     platform.set_auto_redirect_context(context);
                     let (mut channel, bursts) = if !options.multi_queue
                         && matches!(options.effective_stack(), "" | "go")
@@ -444,10 +462,11 @@ impl TunnelManager {
                     crate::tun::start_tun_stack_batched(
                         ctx,
                         &inbound.tag,
-                        (**options).clone(),
+                        options.clone(),
                         channel,
                         true,
-                        platform.handled_fields(),bursts,
+                        platform.handled_fields(),
+                        bursts,
                     )
                     .await
                 }
