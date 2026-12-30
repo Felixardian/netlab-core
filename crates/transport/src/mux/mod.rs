@@ -654,6 +654,24 @@ mod brutal_tests {
     /// module and is not exercised here.
     #[tokio::test]
     async fn brutal_exchange_error_responses() {
+        brutal_exchange_error_matrix("smux", false).await;
+    }
+
+    #[tokio::test]
+    async fn batch116_brutal_rejection_matrix() {
+        for protocol in ["smux", "yamux", "h2mux"] {
+            for padded in [false, true] {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    brutal_exchange_error_matrix(protocol, padded),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    async fn brutal_exchange_error_matrix(protocol: &str, padded: bool) {
         for (server_brutal, want) in [
             (None, "brutal is not enabled by the server"),
             (
@@ -670,19 +688,19 @@ mod brutal_tests {
             });
             runtime::spawn_scoped(serve_mux_session(
                 Box::pin(server_side),
-                false,
+                padded,
                 server_brutal,
                 handler,
             ));
             let mut options = MultiplexOptions {
                 enabled: true,
-                protocol: "smux".into(),
+                protocol: protocol.into(),
                 brutal_enabled: true,
                 brutal_up_mbps: 10,
                 brutal_down_mbps: 10,
                 ..Default::default()
             };
-            options.padding = false;
+            options.padding = padded;
             let client = MuxClient::new(options);
             let target = Target {
                 host: "127.0.0.1".into(),

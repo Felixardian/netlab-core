@@ -221,7 +221,14 @@ pub struct TunStats {
     pub icmp_echo_requests: u64,
     pub icmp_forwarded: u64,
     pub icmp_dropped: u64,
+    /// ICMP packets refused by the shared per-inbound budget.
+    pub icmp_rate_limited: u64,
+    /// Rejected fragments, excluding pieces held for reassembly.
     pub fragments_dropped: u64,
+    /// Incomplete datagrams expired, including those without a first fragment.
+    pub fragment_sets_expired: u64,
+    /// Invalid IP/transport input, separate from policy or capacity drops.
+    pub malformed_dropped: u64,
     pub fragments_reassembled: u64,
     /// Flow dispatcher counters (tun_dispatch).
     pub dispatcher_judged: u64,
@@ -283,7 +290,10 @@ pub(crate) struct StatsInner {
     icmp_echo_requests: AtomicU64,
     icmp_forwarded: AtomicU64,
     icmp_dropped: AtomicU64,
+    icmp_rate_limited: AtomicU64,
     fragments_dropped: AtomicU64,
+    fragment_sets_expired: AtomicU64,
+    malformed_dropped: AtomicU64,
     fragments_reassembled: AtomicU64,
     queue_count: AtomicU64,
     ingress_batches: AtomicU64,
@@ -292,6 +302,7 @@ pub(crate) struct StatsInner {
     memory_pressure: AtomicU64,
     system_nat_sessions: AtomicU64,
     dispatcher: std::sync::Mutex<Option<std::sync::Weak<FlowDispatcher>>>,
+    icmp_limiter: Arc<std::sync::Mutex<crate::tun_dispatch::IcmpRateLimiter>>,
 }
 
 impl StatsInner {
@@ -355,8 +366,9 @@ impl StatsInner {
             .unwrap_or_default();
         TunStats {
             packets_in: self.packets_in.load(Ordering::Relaxed),
-            packets_out: self.packets_out.load(Ordering::Relaxed),
-            egress_dropped: self.egress_dropped.load(Ordering::Relaxed),
+            packets_out: self.packets_out.load(Ordering::Relaxed) + dispatcher.host_enqueued,
+            egress_dropped: self.egress_dropped.load(Ordering::Relaxed)
+                + dispatcher.host_queue_dropped,
             tcp_flows: self.tcp_flows.load(Ordering::Relaxed),
             tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_tcp,
             tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
@@ -379,7 +391,11 @@ impl StatsInner {
                 + dispatcher.rejected_icmp
                 + dispatcher.icmp_write_errors
                 + dispatcher.icmp_error_dropped,
+            icmp_rate_limited: self.icmp_rate_limited.load(Ordering::Relaxed)
+                + dispatcher.icmp_rate_limited,
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
+            fragment_sets_expired: self.fragment_sets_expired.load(Ordering::Relaxed),
+            malformed_dropped: self.malformed_dropped.load(Ordering::Relaxed),
             fragments_reassembled: self.fragments_reassembled.load(Ordering::Relaxed),
             dispatcher_judged: dispatcher.judged,
             dispatcher_cache_hits: dispatcher.cache_hits,
@@ -769,15 +785,28 @@ fn queue_for_packet(packet: &[u8], queues: usize) -> usize {
 }
 
 /// Send one egress packet on its flow's queue.
-fn send_egress(host_txs: &[mpsc::Sender<Vec<u8>>], packet: Vec<u8>, stats: &Arc<StatsInner>) {
+fn send_egress(
+    host_txs: &[mpsc::Sender<Vec<u8>>],
+    packet: Vec<u8>,
+    stats: &Arc<StatsInner>,
+) -> bool {
     if packet.is_empty() {
-        return;
+        return false;
+    }
+    if parse_ip(&packet).is_some_and(|parsed| {
+        (parsed.protocol == PROTO_ICMPV4 || parsed.protocol == PROTO_ICMPV6)
+            && !stats.icmp_limiter.lock().unwrap().allow(Instant::now())
+    }) {
+        stats.icmp_rate_limited.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
     let queue = queue_for_packet(&packet, host_txs.len());
     if host_txs[queue].try_send(packet).is_ok() {
         stats.packets_out.fetch_add(1, Ordering::Relaxed);
+        true
     } else {
         stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+        false
     }
 }
 
@@ -864,6 +893,7 @@ async fn dial_upstream(
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
 ) -> Option<common::BoxStream> {
+    let explicit_hijack = verdict.as_ref().is_some_and(|v| v.hijack_dns);
     // Pre-match handoff: the judged target/leaf are reused so
     // the L4 dial does not re-walk rules or re-pick a group
     // member. Without a verdict (legacy path) route normally.
@@ -893,49 +923,46 @@ async fn dial_upstream(
             },
         },
     };
-    // RouteDecision::HijackDns (rule action) or tun dns hijack address:
-    // serve length-framed DNS over the stream (route/route.go
-    // HijackDNS; protocol/tun/inbound.go JudgeFlow ActionHijackDNS is
-    // UDP-only, TCP to a hijack address is marked ProtocolDNS and
-    // routed normally unless a rule hijacks it).
-    let decision = engine.route(&target);
-    let upstream: common::BoxStream =
-        if hijack_dns && matches!(decision, Ok(RouteDecision::HijackDns)) {
-            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-            let engine2 = engine.clone();
-            let tag2 = tag.to_string();
-            runtime::spawn_scoped(async move {
-                if let Err(error) = engine2
-                    .handle_hijack_dns_for_flow(Box::pin(server_side), &target)
-                    .await
-                {
-                    engine2.log_tagged(
-                        common::LogLevel::Warn,
-                        &common::instance_log_tag("inbound", "tun", &tag2),
-                        format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
-                    );
-                }
-            });
-            Box::pin(client_side)
-        } else {
-            match engine
-                .dial_accepted(&target, leaf.as_deref(), matched_rule, &groups)
+    // Reuse an explicit pre-match action even if routing state changes
+    // between SYN and accept. A synthetic address by itself only labels DNS.
+    let serve_dns = explicit_hijack
+        || (hijack_dns && matches!(engine.route(&target), Ok(RouteDecision::HijackDns)));
+    let upstream: common::BoxStream = if serve_dns {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let engine2 = engine.clone();
+        let tag2 = tag.to_string();
+        runtime::spawn_scoped(async move {
+            if let Err(error) = engine2
+                .handle_hijack_dns_for_flow(Box::pin(server_side), &target)
                 .await
             {
-                Ok(stream) => stream,
-                Err(error) => {
-                    engine.log_tagged(
-                        common::LogLevel::Warn,
-                        &common::instance_log_tag("inbound", "tun", tag),
-                        format!(
-                            "tun[{tag}] tcp dial {}:{} failed: {error}",
-                            target.host, target.port
-                        ),
-                    );
-                    return None;
-                }
+                engine2.log_tagged(
+                    common::LogLevel::Warn,
+                    &common::instance_log_tag("inbound", "tun", &tag2),
+                    format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
+                );
             }
-        };
+        });
+        Box::pin(client_side)
+    } else {
+        match engine
+            .dial_accepted(&target, leaf.as_deref(), matched_rule, &groups)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                engine.log_tagged(
+                    common::LogLevel::Warn,
+                    &common::instance_log_tag("inbound", "tun", tag),
+                    format!(
+                        "tun[{tag}] tcp dial {}:{} failed: {error}",
+                        target.host, target.port
+                    ),
+                );
+                return None;
+            }
+        }
+    };
     Some(upstream)
 }
 
@@ -1329,7 +1356,7 @@ async fn run_stack(
     // flow_dispatch.go): verdict cache/tombstone/NAT for
     // pre-match flow forwarding; accepted flows terminate in
     // the own TCP engine below.
-    let dispatcher = FlowDispatcher::new(
+    let dispatcher = FlowDispatcher::with_icmp_limiter(
         DispatcherConfig {
             mtu: mtu as u32,
             udp_timeout,
@@ -1356,6 +1383,7 @@ async fn run_stack(
             }),
         },
         host_txs[0].clone(),
+        stats.icmp_limiter.clone(),
     );
     *stats.dispatcher.lock().unwrap() = Some(Arc::downgrade(&dispatcher));
     let (judged_tx, mut judged_rx) = mpsc::channel::<Vec<DispatchOutput>>(1024);
@@ -1581,7 +1609,11 @@ async fn run_stack(
                         stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                for first in fragments.sweep() {
+                let expired = fragments.sweep();
+                stats
+                    .fragment_sets_expired
+                    .store(fragments.expired, Ordering::Relaxed);
+                for first in expired {
                     let reply = build_icmp_fragment_time_exceeded(&first);
                     if !reply.is_empty() {
                         send_egress(&host_txs, reply, &stats);
@@ -1848,20 +1880,28 @@ async fn handle_packet(
     stack_runtime: &StackRuntime,
 ) {
     let Some(mut parsed) = parse_ip(&packet) else {
+        stats.malformed_dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let packet = if parsed.fragmented {
-        match fragments.push(&packet) {
-            Some(reassembled) => {
-                stats.fragments_reassembled.fetch_add(1, Ordering::Relaxed);
-                let Some(reparsed) = parse_ip(&reassembled) else {
+        let result = fragments.ingest(&packet, |first| {
+            send_egress(host_txs, build_icmp_fragment_time_exceeded(&first), stats);
+        });
+        stats
+            .fragment_sets_expired
+            .store(fragments.expired, Ordering::Relaxed);
+        match result {
+            Ok(Some(reassembled)) => {
+                let Some(reparsed) = parse_ip(&reassembled).filter(|p| !p.fragmented) else {
                     stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
+                stats.fragments_reassembled.fetch_add(1, Ordering::Relaxed);
                 parsed = reparsed;
                 reassembled
             }
-            None => {
+            Ok(None) => return,
+            Err(()) => {
                 stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1870,6 +1910,7 @@ async fn handle_packet(
         packet
     };
     let Some(packet) = validate_ingress_packet(packet, &parsed, stats) else {
+        stats.malformed_dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let payload = &packet[parsed.payload_offset.min(packet.len())..];
@@ -2372,9 +2413,8 @@ fn execute_outputs(
                     let reply = build_icmp_echo_reply(&packet);
                     if reply.is_empty() {
                         stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
-                    } else {
+                    } else if send_egress(host_txs, reply, stats) {
                         stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
-                        send_egress(host_txs, reply, stats);
                     }
                     continue;
                 }
@@ -2399,8 +2439,9 @@ fn execute_outputs(
                         .await
                     {
                         Ok(Some(reply)) if !reply.is_empty() => {
-                            stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
-                            send_egress(&host_txs, reply, &stats);
+                            if send_egress(&host_txs, reply, &stats) {
+                                stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         Ok(_) => {
                             stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
@@ -2620,6 +2661,128 @@ mod dns_hijack_tests {
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
         packet
+    }
+
+    #[test]
+    fn fragment_checksum_duplicate_expiry_and_capacity_are_distinct() {
+        let mut cache = FragmentCache::with_max_sets(1);
+        let head = ipv4_fragment(21, 0, true, &[0; 16]);
+        let tail = ipv4_fragment(21, 16, false, &[1; 8]);
+        let mut bad = head.clone();
+        bad[8] ^= 1;
+        assert!(cache.ingest(&bad, |_| unreachable!()).is_err());
+        assert!(cache.sets.is_empty());
+        assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
+        assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
+        let other = ipv4_fragment(22, 0, true, &[3; 16]);
+        assert!(cache.ingest(&other, |_| unreachable!()).is_err());
+        let mut bad_tail = tail.clone();
+        bad_tail[10] ^= 1;
+        assert!(cache.ingest(&bad_tail, |_| unreachable!()).is_err());
+        assert!(cache.ingest(&tail, |_| unreachable!()).unwrap().is_some());
+        assert_eq!(cache.expired, 0);
+        assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
+        cache.sets.values_mut().next().unwrap().created -= super::FRAG_TIMEOUT;
+        let mut expired = Vec::new();
+        assert_eq!(cache.ingest(&other, |first| expired.push(first)), Ok(None));
+        assert_eq!(expired, vec![head]);
+        assert_eq!(cache.expired, 1);
+        cache.sets.values_mut().next().unwrap().created -= super::FRAG_TIMEOUT;
+        assert_eq!(cache.ingest(&other, |first| expired.push(first)), Ok(None));
+        assert_eq!(expired[1], other);
+        assert_eq!(cache.expired, 2);
+    }
+
+    #[test]
+    fn trimmed_udp_length_and_icmp_shape_are_revalidated() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let stats = std::sync::Arc::new(super::StatsInner::default());
+        for (src, dst) in [
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::from(2u128)),
+            ),
+        ] {
+            let original = common::build_udp_packet(src, 1001, dst, 1002, b"pad");
+            let mut padded = original.clone();
+            padded.extend_from_slice(&[0; 5]);
+            let len = padded.len();
+            if src.is_ipv4() {
+                padded[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+                padded[10..12].fill(0);
+                let sum = super::packet_checksum(&padded[..20]);
+                padded[10..12].copy_from_slice(&sum.to_be_bytes());
+            } else {
+                padded[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+            }
+            let parsed = super::parse_ip(&padded).unwrap();
+            assert_eq!(
+                super::validate_ingress_packet(padded, &parsed, &stats),
+                Some(original)
+            );
+            let reply = if src.is_ipv4() { 0 } else { 129 };
+            for msg in [&[reply, 1, 0, 0, 0, 0, 0, 0][..], &[3, 0, 0, 0][..]] {
+                let pkt = common::build_icmp_packet(src, dst, msg);
+                let parsed = super::parse_ip(&pkt).unwrap();
+                assert!(super::validate_ingress_packet(pkt, &parsed, &stats).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn host_egress_snapshot_includes_both_queues_and_limiter() {
+        use super::*;
+        let stats = Arc::new(StatsInner::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let dispatcher = FlowDispatcher::with_icmp_limiter(
+            DispatcherConfig::default(),
+            tx.clone(),
+            stats.icmp_limiter.clone(),
+        );
+        *stats.dispatcher.lock().unwrap() = Some(Arc::downgrade(&dispatcher));
+        let src = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let icmp = common::build_icmp_echo_packet(src, dst, 1, 1, b"x", true);
+        let hosts = [tx];
+        assert!(send_egress(&hosts, icmp.clone(), &stats));
+        assert!(!send_egress(&hosts, icmp.clone(), &stats));
+        assert!(rx.try_recv().is_ok());
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        for _ in 0..100 {
+            assert!(stats.icmp_limiter.lock().unwrap().allow(later));
+        }
+        assert!(!send_egress(&hosts, icmp, &stats));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.packets_out, 1);
+        assert_eq!(snapshot.egress_dropped, 1);
+        assert_eq!(snapshot.icmp_rate_limited, 1);
+        assert_eq!(snapshot.icmp_forwarded, 0);
+
+        // The accepted-UDP reply path writes directly to the same host queue.
+        let udp = common::build_udp_packet(src, 18009, dst, 53, b"q");
+        let Begin::Judge { key, .. } = dispatcher.begin(udp) else {
+            panic!("new flow")
+        };
+        let out = dispatcher.finish(key, FlowVerdict::accept());
+        let [DispatchOutput::Udp {
+            session: Some(id), ..
+        }] = out.as_slice()
+        else {
+            panic!("accepted UDP session")
+        };
+        for _ in 0..2 {
+            dispatcher.udp_reply(*id, common::UdpAddr::new("127.0.0.2", 53), b"reply");
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.packets_out, 2);
+        assert_eq!(snapshot.egress_dropped, 2);
+        assert_eq!(snapshot.dispatcher_udp_returned, 1);
+        assert_eq!(snapshot.icmp_rate_limited, 1);
+        assert_eq!(&rx.try_recv().unwrap()[28..], b"reply");
     }
 
     #[test]

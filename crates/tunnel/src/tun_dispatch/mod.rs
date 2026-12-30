@@ -100,7 +100,9 @@ pub struct DispatcherStats {
     pub icmp_error_dropped: u64,
     pub non_unicast_dropped: u64,
     pub multicast_forwarded: u64,
+    pub host_enqueued: u64,
     pub host_queue_dropped: u64,
+    pub icmp_rate_limited: u64,
 }
 
 #[derive(Default)]
@@ -136,7 +138,9 @@ struct StatsInner {
     icmp_error_dropped: std::sync::atomic::AtomicU64,
     non_unicast_dropped: std::sync::atomic::AtomicU64,
     multicast_forwarded: std::sync::atomic::AtomicU64,
+    host_enqueued: std::sync::atomic::AtomicU64,
     host_queue_dropped: std::sync::atomic::AtomicU64,
+    icmp_rate_limited: std::sync::atomic::AtomicU64,
 }
 
 impl StatsInner {
@@ -174,7 +178,9 @@ impl StatsInner {
             icmp_error_dropped: self.icmp_error_dropped.load(Relaxed),
             non_unicast_dropped: self.non_unicast_dropped.load(Relaxed),
             multicast_forwarded: self.multicast_forwarded.load(Relaxed),
+            host_enqueued: self.host_enqueued.load(Relaxed),
             host_queue_dropped: self.host_queue_dropped.load(Relaxed),
+            icmp_rate_limited: self.icmp_rate_limited.load(Relaxed),
         }
     }
     fn bump(counter: &std::sync::atomic::AtomicU64) {
@@ -247,6 +253,10 @@ struct MappingKey {
     client: SocketAddr,
     server_addr: Option<IpAddr>,
     server_port: Option<u16>,
+    /// Endpoint-independent UDP mappings are still separated by the
+    /// egress-interface class. Match the local session key so selectors
+    /// are not shared across interface paths.
+    egress_class: u32,
 }
 
 struct MappingState {
@@ -390,6 +400,41 @@ pub struct FlowDispatcher {
     host_tx: mpsc::Sender<Vec<u8>>,
     inner: Mutex<Inner>,
     stats: StatsInner,
+    icmp_limiter: Arc<Mutex<IcmpRateLimiter>>,
+}
+
+/// Local per-inbound budget shared by the dispatcher and stack.
+const ICMP_REPLY_INTERVAL: Duration = Duration::from_millis(10);
+const ICMP_REPLY_BURST: u32 = 100;
+
+pub(crate) struct IcmpRateLimiter {
+    credit: Duration,
+    last: Instant,
+}
+
+impl Default for IcmpRateLimiter {
+    fn default() -> Self {
+        Self {
+            credit: ICMP_REPLY_INTERVAL * ICMP_REPLY_BURST,
+            last: Instant::now(),
+        }
+    }
+}
+
+impl IcmpRateLimiter {
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.last = self.last.max(now);
+        self.credit = self
+            .credit
+            .saturating_add(elapsed)
+            .min(ICMP_REPLY_INTERVAL * ICMP_REPLY_BURST);
+        if self.credit < ICMP_REPLY_INTERVAL {
+            return false;
+        }
+        self.credit -= ICMP_REPLY_INTERVAL;
+        true
+    }
 }
 
 struct PortReturn {
@@ -494,6 +539,14 @@ fn reservation_key(flow: &FlowState) -> ReservationKey {
 
 impl FlowDispatcher {
     pub fn new(config: DispatcherConfig, host_tx: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
+        Self::with_icmp_limiter(config, host_tx, Arc::default())
+    }
+
+    pub(crate) fn with_icmp_limiter(
+        config: DispatcherConfig,
+        host_tx: mpsc::Sender<Vec<u8>>,
+        icmp_limiter: Arc<Mutex<IcmpRateLimiter>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             host_tx,
@@ -513,6 +566,7 @@ impl FlowDispatcher {
                 exhausted_pending_log: false,
             }),
             stats: StatsInner::default(),
+            icmp_limiter,
         })
     }
 
@@ -1290,14 +1344,28 @@ impl FlowDispatcher {
         }
     }
 
+    fn allow_icmp(&self) -> bool {
+        if self.icmp_limiter.lock().unwrap().allow(Instant::now()) {
+            return true;
+        }
+        StatsInner::bump(&self.stats.icmp_rate_limited);
+        false
+    }
+
     /// Unified host-egress backpressure policy: non-blocking
     /// enqueue; a full/closed host queue drops the packet and
     /// counts host_queue_dropped. Success counters are bumped
     /// by callers only when this returns true — an unsent
     /// packet is never counted as returned.
     fn send_host(&self, packet: Vec<u8>) -> bool {
+        if parse_ip(&packet).is_some_and(|parsed| is_icmp(parsed.protocol)) && !self.allow_icmp() {
+            return false;
+        }
         match self.host_tx.try_send(packet) {
-            Ok(()) => true,
+            Ok(()) => {
+                StatsInner::bump(&self.stats.host_enqueued);
+                true
+            }
             Err(_) => {
                 StatsInner::bump(&self.stats.host_queue_dropped);
                 false
@@ -1743,6 +1811,10 @@ impl FlowDispatcher {
                     NatBehavior::AddressAndPortDependent => Some(server.port()),
                     _ => None,
                 },
+                egress_class: match self.config.udp_mapping {
+                    NatBehavior::EndpointIndependent => platform::classify_egress(server.ip()),
+                    _ => 0,
+                },
             })
         } else {
             None
@@ -1895,7 +1967,14 @@ impl FlowDispatcher {
                 }
                 vec![DispatchOutput::Consumed]
             }
-            Relay::TooBig(ptb) => vec![DispatchOutput::Reply(ptb)],
+            Relay::TooBig => {
+                let reply = common::addr::build_icmp_packet_too_big(packet, flow.effective_mtu);
+                if reply.is_empty() {
+                    vec![DispatchOutput::Consumed]
+                } else {
+                    vec![DispatchOutput::Reply(reply)]
+                }
+            }
             Relay::Drop => vec![DispatchOutput::Consumed],
         }
     }
@@ -2020,9 +2099,13 @@ impl FlowDispatcher {
                     }
                 }
             }
-            Relay::TooBig(ptb) => {
-                // PTB towards the server through the port.
-                let _ = flow.port.write_packets(&[ptb]);
+            Relay::TooBig => {
+                // Quote exactly what arrived at the port, before reverse NAT.
+                let ptb = common::addr::build_icmp_packet_too_big(packet, flow.effective_mtu);
+                if !ptb.is_empty() && self.allow_icmp() && flow.port.write_packets(&[ptb]).is_err()
+                {
+                    StatsInner::bump(&self.stats.icmp_write_errors);
+                }
             }
             Relay::Drop => {}
         }

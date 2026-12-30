@@ -1336,8 +1336,10 @@ impl TcpEngine {
             }
         }
 
-        if seg.flags & FLAG_ACK != 0 {
-            self.process_ack(id, &seg, now_ms);
+        if seg.flags & FLAG_ACK != 0 && !self.process_ack(id, &seg, now_ms) {
+            // Do not deliver data or FIN from a segment acknowledging
+            // unsent bytes (sing-tun stack_go_tcp_ack.go processAck).
+            return;
         }
 
         // Data + FIN.
@@ -1360,12 +1362,22 @@ impl TcpEngine {
             if seg.flags & FLAG_FIN != 0 {
                 let fin_off = data_off + seg.payload_len() as i64;
                 let conn = self.conns.get_mut(&id).unwrap();
-                if conn.peer_fin.is_none() {
+                // FIN consumes one sequence number and is subject to
+                // the receive window just like data.  Remembering a FIN
+                // that arrived beyond the right edge lets a peer close a
+                // connection before the missing data is accepted, and
+                // also truncates later retransmissions at that forged
+                // offset.  sing-tun keeps the FIN pending only when it is
+                // inside the advertised window.
+                let fin_in_window = fin_off >= conn.rcv_nxt
+                    && fin_off < conn.published_edge
+                    && fin_off - conn.rcv_nxt < conn.advertised_window() as i64;
+                if fin_in_window && conn.peer_fin.is_none() {
                     conn.peer_fin = Some(fin_off);
                     self.events.push(TcpEvent::PeerFin(id));
                 }
                 conn.force_ack = true;
-                if fin_off <= conn.rcv_nxt {
+                if fin_in_window && fin_off <= conn.rcv_nxt {
                     match conn.state {
                         TcpState::Established => {
                             conn.state = TcpState::CloseWait;
@@ -1407,7 +1419,7 @@ impl TcpEngine {
         self.events.push(TcpEvent::Reset(id));
     }
 
-    fn process_ack(&mut self, id: ConnId, seg: &Segment, now_ms: u64) {
+    fn process_ack(&mut self, id: ConnId, seg: &Segment, now_ms: u64) -> bool {
         let mut fast_retransmit = false;
         let mut hole_retransmit = false;
         let mut partial_ack = false;
@@ -1424,10 +1436,10 @@ impl TcpEngine {
             let sent_total = conn.tx_sent as i64 + i64::from(conn.fin_sent);
             if ack_off > sent_total {
                 conn.force_ack = true; // ACK of unsent data
-                return;
+                return false;
             }
             if ack_off < 0 {
-                return; // old ACK from before compaction
+                return true; // stale ACK, payload may still be new
             }
             // Window update (only from newer segments).
             let prev_window = conn.peer_wnd;
@@ -1686,6 +1698,7 @@ impl TcpEngine {
                 }
             }
         }
+        true
     }
 
     /// Enter loss recovery: save undo state (prior cwnd /
@@ -2324,7 +2337,12 @@ impl TcpEngine {
             return;
         };
         let seq = conn.seq_of(conn.tx_sent) + u32::from(conn.fin_sent);
-        let packet = self.build_packet(conn, seq, 0, FLAG_RST, &[], &[], 0, now_ms);
+        let (ack, flags) = if matches!(conn.state, TcpState::SynSent | TcpState::SynReceived) {
+            (0, FLAG_RST)
+        } else {
+            (conn.ack_seq(), FLAG_RST | FLAG_ACK)
+        };
+        let packet = self.build_packet(conn, seq, ack, flags, &[], &[], 0, now_ms);
         if self.push_out(packet) {
             self.stats.rst_sent += 1;
         }
@@ -3714,6 +3732,96 @@ mod tests {
         assert_eq!(e.state(id), Some(TcpState::Closed));
         assert!(e.is_reset(id));
         let _ = isn;
+    }
+
+    #[test]
+    fn out_of_window_fin_does_not_close_or_truncate_flow() {
+        let (mut e, id, isn) = established();
+        let far = client_packet(
+            1001,
+            isn.wrapping_add(65537),
+            FLAG_FIN | FLAG_ACK,
+            65535,
+            &[],
+            &[],
+            0,
+        );
+        e.input(&far, 20);
+        assert_eq!(e.state(id), Some(TcpState::Established));
+        assert!(!e.peer_eof(id));
+
+        let fin = client_packet(1001, isn + 1, FLAG_FIN | FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&fin, 30);
+        assert_eq!(e.state(id), Some(TcpState::CloseWait));
+        assert!(e.peer_eof(id));
+    }
+
+    #[test]
+    fn ack_beyond_sent_tail_does_not_deliver_payload_or_fin() {
+        let (mut e, id, isn) = established();
+        for (i, ack) in [isn.wrapping_add(2), isn.wrapping_add(1)]
+            .into_iter()
+            .enumerate()
+        {
+            let packet = client_packet(1001, ack, FLAG_ACK | FLAG_FIN, 65535, &[], b"data", 0);
+            e.input(&packet, 20 + i as u64);
+            let conn = &e.conns[&id];
+            if i == 0 {
+                assert_eq!(conn.rcv_nxt, 0);
+                assert_eq!(conn.rx_ready_len, 0);
+                assert_eq!(conn.peer_fin, None);
+            } else {
+                assert_eq!(conn.rx_ready_len, 4);
+                assert_eq!(conn.peer_fin, Some(4));
+                assert_eq!(conn.state, TcpState::CloseWait);
+            }
+        }
+    }
+
+    #[test]
+    fn fin_at_receive_right_edge_is_not_remembered() {
+        let (mut e, id, isn) = established();
+        let edge = e.conns[&id].published_edge as u32;
+        assert!(edge > 1);
+        for offset in [edge, edge + 1] {
+            let fin = client_packet(
+                1001u32.wrapping_add(offset),
+                isn.wrapping_add(1),
+                FLAG_FIN | FLAG_ACK,
+                65535,
+                &[],
+                &[],
+                0,
+            );
+            e.input(&fin, 20);
+            assert_eq!(e.conns[&id].peer_fin, None);
+            assert_eq!(e.state(id), Some(TcpState::Established));
+            assert!(!e.peer_eof(id));
+        }
+        let inside = client_packet(
+            1001u32.wrapping_add(edge - 1),
+            isn.wrapping_add(1),
+            FLAG_FIN | FLAG_ACK,
+            65535,
+            &[],
+            &[],
+            0,
+        );
+        e.input(&inside, 30);
+        assert_eq!(e.conns[&id].peer_fin, Some(i64::from(edge - 1)));
+        assert!(!e.peer_eof(id));
+    }
+
+    #[test]
+    fn abort_established_flow_emits_acknowledged_rst() {
+        let (mut e, id, _) = established();
+        e.abort(id, 20);
+        let output = e.take_output();
+        assert_eq!(output.len(), 1);
+        let segment = parse_segment(&output[0]).expect("RST segment");
+        assert_eq!(segment.flags & (FLAG_RST | FLAG_ACK), FLAG_RST | FLAG_ACK);
+        assert_ne!(segment.ack, 0);
+        assert_eq!(segment.ack, 1001);
     }
 
     #[test]

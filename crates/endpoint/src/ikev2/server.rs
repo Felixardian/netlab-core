@@ -190,15 +190,28 @@ pub async fn start_server(
     // Return traffic: route by destination IP to a session.
     let sessions_out = sessions.clone();
     let socket_out = socket.clone();
+    let return_tx = inner_tx.clone();
     runtime::spawn_scoped(async move {
+        let mut limiter = crate::masque::PacketTooBigLimiter::new();
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = netstack::stack::parse_ip(&packet) else {
                 continue;
             };
             let sessions = sessions_out.lock().await;
             for session in sessions.values() {
-                let session = session.lock().await;
+                let mut session = session.lock().await;
                 if session.client_ips.contains(&parsed.dst) {
+                    if let Some(limit) = session
+                        .core
+                        .as_ref()
+                        .and_then(IkeSession::esp_udp_limit)
+                        .filter(|limit| packet.len() > *limit)
+                    {
+                        if let Some(reply) = limiter.reply(&packet, limit) {
+                            let _ = return_tx.try_send(reply);
+                        }
+                        break;
+                    }
                     let (dest, encrypted) = if let Some(core) = &session.core {
                         core.esp_encrypt(&packet)
                     } else if let Some(esp) = &session.esp {
@@ -210,7 +223,18 @@ pub async fn start_server(
                         if let Some(tcp_tx) = &session.tcp_tx {
                             let _ = tcp_tx.send(encrypted).await;
                         } else {
-                            let _ = socket_out.send_to(&encrypted, dest).await;
+                            if let Err(error) = socket_out.send_to(&encrypted, dest).await {
+                                if is_packet_too_big(&error) {
+                                    if let Some(core) = session.core.as_mut() {
+                                        core.note_packet_too_big(encrypted.len());
+                                        if let Some(limit) = core.esp_udp_limit() {
+                                            if let Some(reply) = limiter.reply(&packet, limit) {
+                                                let _ = return_tx.try_send(reply);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     break;
@@ -899,7 +923,7 @@ pub(super) async fn handle_intermediate(
         &mut iv_counter,
         session
             .fragmentation
-            .then(|| fragment_max_message_len(session.peer.ip())),
+            .then(|| udp_fragment_budget(session.peer.ip())),
     );
     session.iv_counter.store(iv_counter, Ordering::SeqCst);
     session.keys = addke_derive_keys(
@@ -1202,7 +1226,7 @@ pub(super) async fn handle_auth(
         &mut iv_counter,
         session
             .fragmentation
-            .then(|| fragment_max_message_len(session.peer.ip())),
+            .then(|| udp_fragment_budget(session.peer.ip())),
     );
     session.iv_counter.store(iv_counter, Ordering::SeqCst);
     session.last_response = Some((message.message_id, response.clone()));

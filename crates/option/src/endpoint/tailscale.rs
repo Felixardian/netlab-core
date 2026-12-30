@@ -92,10 +92,17 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
                 ],
                 "tailscale.ssh_server",
             )?;
-            out.ssh_server_enabled = get_bool(ssh, "enabled");
-            out.ssh_disable_pty = get_bool(ssh, "disable_pty");
-            out.ssh_disable_sftp = get_bool(ssh, "disable_sftp");
-            out.ssh_disable_forwarding = get_bool(ssh, "disable_forwarding");
+            for (key, target) in [
+                ("enabled", &mut out.ssh_server_enabled),
+                ("disable_pty", &mut out.ssh_disable_pty),
+                ("disable_sftp", &mut out.ssh_disable_sftp),
+                ("disable_forwarding", &mut out.ssh_disable_forwarding),
+            ] {
+                match get_bool_opt(ssh, key, "tailscale.ssh_server") {
+                    Ok(value) => *target = value.unwrap_or_default(),
+                    Err(error) => problems.push(error.to_string()),
+                }
+            }
         }
         Some(_) => problems.push(format!(
             "{what} endpoint: ssh_server must be a boolean or object"
@@ -225,4 +232,45 @@ fn parse_nested_dialer(
         domain_resolver: opt_resolver(nested)?,
         dialer: parse_dialer_options(nested, &format!("{what} {key}"))?,
     }))
+}
+
+#[cfg(test)]
+mod batch116_ssh {
+    use super::*;
+
+    #[test]
+    fn strict_switches() {
+        for field in [
+            "enabled",
+            "disable_pty",
+            "disable_sftp",
+            "disable_forwarding",
+        ] {
+            for value in [
+                serde_json::json!("true"),
+                serde_json::json!(1),
+                serde_json::json!([]),
+            ] {
+                let cfg = serde_json::json!({"type":"tailscale","ssh_server":{(field):value}});
+                let error = parse_tailscale(cfg.as_object().unwrap())
+                    .expect_err("non-boolean accepted")
+                    .to_string();
+                assert!(
+                    error.contains("ssh_server") && error.contains(field),
+                    "{error}"
+                );
+            }
+        }
+        for form in [
+            serde_json::json!(true),
+            serde_json::json!({"enabled":true,"disable_sftp":true}),
+        ] {
+            let cfg = serde_json::json!({"type":"tailscale","ssh_server":form});
+            assert!(
+                parse_tailscale(cfg.as_object().unwrap())
+                    .unwrap()
+                    .ssh_server_enabled
+            );
+        }
+    }
 }

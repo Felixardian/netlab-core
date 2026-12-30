@@ -21,12 +21,17 @@ pub(crate) fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
     }
     let payload = packet.get(parsed.payload_offset..)?;
     let (src_port, dst_port, tcp_flags, icmp_type) = match parsed.protocol {
-        PROTO_TCP if payload.len() >= 20 => (
-            u16::from_be_bytes([payload[0], payload[1]]),
-            u16::from_be_bytes([payload[2], payload[3]]),
-            payload[13],
-            0,
-        ),
+        PROTO_TCP
+            if payload.len() >= 20
+                && (20..=payload.len()).contains(&((payload[12] >> 4) as usize * 4)) =>
+        {
+            (
+                u16::from_be_bytes([payload[0], payload[1]]),
+                u16::from_be_bytes([payload[2], payload[3]]),
+                payload[13],
+                0,
+            )
+        }
         PROTO_UDP if payload.len() >= 8 => (
             u16::from_be_bytes([payload[0], payload[1]]),
             u16::from_be_bytes([payload[2], payload[3]]),
@@ -107,21 +112,38 @@ pub(crate) fn icmp_kind(protocol: u8, icmp_type: u8) -> IcmpKind {
 /// may truncate the transport header; selectors still parse).
 pub(crate) fn embedded_info(packet: &[u8]) -> Option<(PacketInfo, usize)> {
     let parsed = parse_ip(packet)?;
-    if icmp_kind(parsed.protocol, *packet.get(parsed.payload_offset)?) != IcmpKind::Error {
+    if !is_icmp(parsed.protocol)
+        || parsed.fragmented
+        || icmp_kind(parsed.protocol, *packet.get(parsed.payload_offset)?) != IcmpKind::Error
+    {
         return None;
     }
     let offset = parsed.payload_offset + 8;
     let embedded = packet.get(offset..)?;
     let info = packet_info(embedded).or_else(|| {
         let inner = parse_ip(embedded)?;
+        // A truncated quote can carry ports. A non-initial fragment
+        // cannot: its first bytes are arbitrary payload, not selectors.
+        if inner.fragmented {
+            let field = if inner.src.is_ipv4() {
+                u16::from_be_bytes([embedded[6], embedded[7]]) & 0x1fff
+            } else {
+                let at = inner.payload_offset.checked_sub(8)?;
+                u16::from_be_bytes([embedded[at + 2], embedded[at + 3]]) & 0xfff8
+            };
+            if field != 0 {
+                return None;
+            }
+        }
         let payload = embedded.get(inner.payload_offset..)?;
         let (src_port, dst_port) = match inner.protocol {
             PROTO_TCP | PROTO_UDP if payload.len() >= 4 => (
                 u16::from_be_bytes([payload[0], payload[1]]),
                 u16::from_be_bytes([payload[2], payload[3]]),
             ),
-            PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 6 => {
-                (u16::from_be_bytes([payload[4], payload[5]]), 0)
+            PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 8 => {
+                let id = u16::from_be_bytes([payload[4], payload[5]]);
+                (id, id)
             }
             _ => return None,
         };
@@ -335,54 +357,8 @@ pub(crate) enum Relay {
     Packets(Vec<Vec<u8>>),
     /// ICMP Packet Too Big / Fragmentation Needed to send back
     /// towards the original sender.
-    TooBig(Vec<u8>),
+    TooBig,
     Drop,
-}
-
-pub(crate) fn build_packet_too_big(packet: &[u8], info: &PacketInfo, mtu: u32) -> Vec<u8> {
-    // Quote the original IP header + 8 bytes of payload.
-    let quote_len = (info.payload_offset + 8).min(packet.len());
-    let quote = &packet[..quote_len];
-    match (info.destination.ip(), info.source.ip()) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let total = 20 + 8 + quote.len();
-            let mut out = vec![0x45, 0];
-            out.extend_from_slice(&(total as u16).to_be_bytes());
-            out.extend_from_slice(&[0, 0, 0x40, 0, 64, PROTO_ICMPV4, 0, 0]);
-            out.extend_from_slice(&src.octets());
-            out.extend_from_slice(&dst.octets());
-            let sum = checksum(&out);
-            out[10..12].copy_from_slice(&sum.to_be_bytes());
-            out.extend_from_slice(&[3, 4, 0, 0, 0, 0]);
-            out.extend_from_slice(&(mtu as u16).to_be_bytes());
-            out.extend_from_slice(quote);
-            let icmp_sum = checksum(&out[20..]);
-            out[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
-            out
-        }
-        (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let payload_len = 8 + quote.len();
-            let mut out = vec![0x60, 0, 0, 0];
-            out.extend_from_slice(&(payload_len as u16).to_be_bytes());
-            out.extend_from_slice(&[PROTO_ICMPV6, 64]);
-            out.extend_from_slice(&src.octets());
-            out.extend_from_slice(&dst.octets());
-            out.extend_from_slice(&[2, 0, 0, 0]);
-            out.extend_from_slice(&mtu.to_be_bytes());
-            out.extend_from_slice(quote);
-            let info6 = PacketInfo {
-                protocol: PROTO_ICMPV6,
-                source: SocketAddr::new(IpAddr::V6(src), 0),
-                destination: SocketAddr::new(IpAddr::V6(dst), 0),
-                payload_offset: 40,
-                tcp_flags: 0,
-                icmp_type: 2,
-            };
-            fix_checksums(&mut out, &info6, false);
-            out
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Split an oversized packet for an MTU-limited port/host:
@@ -398,16 +374,14 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
             return Relay::Drop;
         }
         let data_offset = (packet[offset + 12] >> 4) as usize * 4;
+        if !(20..=packet.len() - offset).contains(&data_offset) {
+            return Relay::Drop;
+        }
         let header_len = offset + data_offset;
         if header_len >= mtu || packet.len() <= header_len {
-            let ptb = build_packet_too_big(&packet, info, mtu as u32);
-            return if ptb.is_empty() {
-                Relay::Drop
-            } else {
-                Relay::TooBig(ptb)
-            };
+            return Relay::TooBig;
         }
-        let payload = packet[header_len..].to_vec();
+        let payload = &packet[header_len..];
         let chunk = mtu - header_len;
         let base_seq = u32::from_be_bytes([
             packet[offset + 4],
@@ -415,11 +389,13 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
             packet[offset + 6],
             packet[offset + 7],
         ]);
-        let mut out = Vec::new();
+        let syn = packet[offset + 13] & 0x02 != 0;
+        let mut out = Vec::with_capacity(payload.len().div_ceil(chunk));
         let mut sent = 0usize;
         while sent < payload.len() {
             let end = (sent + chunk).min(payload.len());
             let last = end == payload.len();
+            let first = sent == 0;
             let mut segment = packet[..header_len].to_vec();
             segment.extend_from_slice(&payload[sent..end]);
             // Length fields.
@@ -434,8 +410,15 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
                 }
                 _ => return Relay::Drop,
             }
-            let seq = base_seq.wrapping_add(sent as u32);
+            // SYN occupies one byte of sequence space before the first
+            // payload byte. CWR, like SYN, is only sent on the first segment.
+            let seq = base_seq
+                .wrapping_add(sent as u32)
+                .wrapping_add(u32::from(syn && !first));
             segment[offset + 4..offset + 8].copy_from_slice(&seq.to_be_bytes());
+            if !first {
+                segment[offset + 13] &= !(0x02 | 0x80);
+            }
             if !last {
                 // FIN/PSH only on the final segment.
                 segment[offset + 13] &= !(0x01 | 0x08);
@@ -451,7 +434,7 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
         let field = u16::from_be_bytes([packet[6], packet[7]]);
         if field & 0x4000 == 0 {
             let ihl = (packet[0] & 0x0f) as usize * 4;
-            if ihl >= 20 && mtu > ihl + 8 {
+            if ihl >= 20 && ihl < packet.len() && mtu >= ihl + 8 {
                 let payload = &packet[ihl..];
                 let chunk = (mtu - ihl) / 8 * 8;
                 let mut out = Vec::new();
@@ -475,10 +458,5 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
             }
         }
     }
-    let ptb = build_packet_too_big(&packet, info, mtu as u32);
-    if ptb.is_empty() {
-        Relay::Drop
-    } else {
-        Relay::TooBig(ptb)
-    }
+    Relay::TooBig
 }

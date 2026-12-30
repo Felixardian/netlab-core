@@ -158,6 +158,18 @@ fn udp_packet(src: [u8; 4], src_port: u16, dst: [u8; 4], dst_port: u16, payload:
     packet
 }
 
+struct TcpHeaderView {
+    seq: u32,
+    flags: u8,
+}
+
+fn parse_tcp_header(packet: &[u8], offset: usize) -> TcpHeaderView {
+    TcpHeaderView {
+        seq: u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().unwrap()),
+        flags: packet[offset + 13],
+    }
+}
+
 fn judge(
     dispatcher: &Arc<FlowDispatcher>,
     packet: Vec<u8>,
@@ -503,6 +515,20 @@ fn udp_mapping_reuse_and_filtering() {
 }
 
 #[test]
+fn udp_mapping_key_keeps_egress_interface_class() {
+    let base = MappingKey {
+        port_id: 7,
+        client: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 8000),
+        server_addr: None,
+        server_port: None,
+        egress_class: 1,
+    };
+    let mut other = base.clone();
+    other.egress_class = 2;
+    assert_ne!(base, other);
+}
+
+#[test]
 fn dnat_destination_rewrite_both_ways() {
     let (dispatcher, mut host_rx) = dispatcher();
     let port = FakePort::new();
@@ -615,6 +641,31 @@ fn mss_clamp_and_oversized_tcp_segmentation() {
     }
     let total_payload: usize = written[1..].iter().map(|s| s.len() - 40).sum();
     assert_eq!(total_payload, 2000);
+
+    // A large SYN payload (TCP Fast Open shape) consumes the SYN
+    // sequence number once.  Later MTU segments must not repeat SYN
+    // or reuse the first segment's sequence space.
+    let fast_open = tcp_packet(CLIENT, 12001, SERVER, 80, 100, 0, 0x12, &vec![3u8; 2000]);
+    let info = packet_info(&fast_open).unwrap();
+    let before = port.written().len();
+    match relay_packets(fast_open, &info, 576) {
+        Relay::Packets(packets) => {
+            assert!(packets.len() > 1);
+            let first = parse_tcp_header(&packets[0], info.payload_offset);
+            assert_ne!(first.flags & 0x02, 0);
+            let first_seq = first.seq;
+            for (index, packet) in packets.iter().enumerate().skip(1) {
+                let segment = parse_tcp_header(packet, info.payload_offset);
+                assert_eq!(segment.flags & 0x02, 0);
+                let expected = first_seq
+                    .wrapping_add(1)
+                    .wrapping_add((index * (576 - 40)) as u32);
+                assert_eq!(segment.seq, expected);
+            }
+        }
+        _ => panic!("SYN payload should be segmented"),
+    }
+    assert_eq!(port.written().len(), before);
 }
 
 #[test]
@@ -874,6 +925,28 @@ fn non_echo_icmp_forwarded_through_port_accept_drops() {
 }
 
 #[test]
+fn generated_icmp_replies_are_rate_limited_before_host_queue() {
+    let (host_tx, mut host_rx) = mpsc::channel(256);
+    let dispatcher = FlowDispatcher::new(DispatcherConfig::default(), host_tx);
+    let packet = icmp_packet(CLIENT, SERVER, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0]);
+    // Freeze refill across the loop, even under long scheduler pauses.
+    dispatcher.icmp_limiter.lock().unwrap().last += Duration::from_secs(60);
+    for _ in 0..110 {
+        let _ = dispatcher.send_host(packet.clone());
+    }
+    let mut delivered = 0;
+    while host_rx.try_recv().is_ok() {
+        delivered += 1;
+    }
+    assert_eq!(delivered, 100);
+    assert_eq!(dispatcher.stats().icmp_rate_limited, 10);
+    assert_eq!(dispatcher.stats().host_queue_dropped, 0);
+    assert_eq!(dispatcher.stats().host_enqueued, 100);
+    assert!(dispatcher.send_host(udp_packet(CLIENT, 9001, SERVER, 53, b"q")));
+    assert_eq!(dispatcher.stats().host_enqueued, 101);
+}
+
+#[test]
 fn icmp_error_return_translation_and_ingress_session_close() {
     let (dispatcher, mut host_rx) = dispatcher();
     let port = FakePort::new();
@@ -963,4 +1036,238 @@ fn host_queue_full_counts_dropped_not_returned() {
     assert!(dispatcher.send_host(vec![1]));
     assert!(!dispatcher.send_host(vec![2]));
     assert_eq!(dispatcher.stats().host_queue_dropped, 1);
+}
+
+#[test]
+fn mtu_segment_flags_wrap_options_and_checksums() {
+    // Two exact chunks and a one-byte tail, including options.
+    for (flags, len) in [(0xda, 73), (0x59, 72), (0x18, 36), (0x02, 37)] {
+        let payload: Vec<u8> = (0..len).collect();
+        let mut tcp = tcp_segment(12010, 80, u32::MAX - 12, 404, flags, &[]);
+        tcp[12] = 0x60;
+        tcp.extend_from_slice(&[1, 1, 1, 0]);
+        tcp.extend_from_slice(&payload);
+        for v6 in [false, true] {
+            let mut packet = if v6 {
+                let mut ip = vec![0x60, 0, 0, 0];
+                ip.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+                ip.extend_from_slice(&[PROTO_TCP, 64]);
+                ip.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+                ip.extend_from_slice(&Ipv6Addr::from(2u128).octets());
+                ip.extend_from_slice(&tcp);
+                ip
+            } else {
+                ipv4_packet(CLIENT, SERVER, PROTO_TCP, &tcp)
+            };
+            let info = packet_info(&packet).unwrap();
+            fix_checksums(&mut packet, &info, false);
+            let at = info.payload_offset;
+            let mtu = at + 24 + 36;
+            let Relay::Packets(parts) = relay_packets(packet, &info, mtu as u32) else {
+                panic!("TCP segmentation")
+            };
+            assert_eq!(parts.len(), payload.len().div_ceil(36));
+            let mut bytes = Vec::new();
+            let mut seq = u32::MAX - 12;
+            for (i, part) in parts.iter().enumerate() {
+                let hdr = parse_tcp_header(part, at);
+                assert_eq!(hdr.seq, seq);
+                let mut expected = flags;
+                if i > 0 {
+                    expected &= !0x82;
+                }
+                if i + 1 < parts.len() {
+                    expected &= !0x09;
+                }
+                assert_eq!(hdr.flags, expected);
+                assert_eq!(&part[at + 8..at + 12], &404u32.to_be_bytes());
+                assert_eq!(&part[at + 20..at + 24], &[1, 1, 1, 0]);
+                assert!(part.len() <= mtu);
+                if v6 {
+                    assert_eq!(
+                        u16::from_be_bytes([part[4], part[5]]) as usize + 40,
+                        part.len()
+                    );
+                } else {
+                    assert_eq!(checksum(&part[..at]), 0);
+                    assert_eq!(u16::from_be_bytes([part[2], part[3]]) as usize, part.len());
+                }
+                let mut pseudo = if v6 {
+                    part[8..40].to_vec()
+                } else {
+                    part[12..20].to_vec()
+                };
+                pseudo.extend_from_slice(&[0, PROTO_TCP]);
+                pseudo.extend_from_slice(&((part.len() - at) as u16).to_be_bytes());
+                pseudo.extend_from_slice(&part[at..]);
+                assert_eq!(checksum(&pseudo), 0);
+                let data = &part[at + 24..];
+                seq = seq.wrapping_add(data.len() as u32 + u32::from(hdr.flags & 2 != 0));
+                bytes.extend_from_slice(data);
+            }
+            assert_eq!(bytes, payload);
+        }
+    }
+    for offset in [0x00, 0x40, 0xf0] {
+        let mut bad = tcp_packet(CLIENT, 12011, SERVER, 80, 1, 2, 0x10, &[0; 30]);
+        let info = packet_info(&bad).unwrap();
+        bad[32] = offset;
+        assert!(packet_info(&bad).is_none());
+        assert!(matches!(relay_packets(bad, &info, 48), Relay::Drop));
+    }
+}
+
+#[test]
+fn udp_mtu_fragments_and_original_ptb_quote() {
+    let mut packet = udp_packet(CLIENT, 18000, SERVER, 443, &[5; 1201]);
+    let info = packet_info(&packet).unwrap();
+    let (host, _) = mpsc::channel(4);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu: 576,
+            ..Default::default()
+        },
+        host,
+    );
+    let port = FakePort::new();
+    let out = judge(&dispatcher, packet.clone(), flow_verdict(&port, None));
+    let [DispatchOutput::Reply(ptb)] = out.as_slice() else {
+        panic!("expected IPv4 PTB")
+    };
+    assert!(port.written().is_empty());
+    assert_eq!(&ptb[12..16], &SERVER);
+    assert_eq!(&ptb[16..20], &CLIENT);
+    assert_eq!(&ptb[20..22], &[3, 4]);
+    assert_eq!(&ptb[26..28], &576u16.to_be_bytes());
+    assert_eq!(&ptb[28..], &packet[..548]);
+    assert_eq!(checksum(&ptb[..20]), 0);
+    assert_eq!(checksum(&ptb[20..]), 0);
+
+    packet[6] = 0;
+    fix_checksums(&mut packet, &info, false);
+    for mtu in [28, 576] {
+        let Relay::Packets(parts) = relay_packets(packet.clone(), &info, mtu) else {
+            panic!("DF clear")
+        };
+        let mut data = Vec::new();
+        for (idx, part) in parts.iter().enumerate() {
+            let more = idx + 1 < parts.len();
+            let field = u16::from_be_bytes([part[6], part[7]]);
+            assert_eq!(part[4..6], packet[4..6]);
+            assert_eq!(part.len(), u16::from_be_bytes([part[2], part[3]]) as usize);
+            assert!(part.len() <= mtu as usize);
+            assert_eq!(checksum(&part[..20]), 0);
+            assert_eq!((field & 0x1fff) as usize * 8, data.len());
+            assert_eq!(field >> 13, u16::from(more));
+            if more {
+                assert_eq!((part.len() - 20) % 8, 0);
+            }
+            data.extend_from_slice(&part[20..]);
+        }
+        assert_eq!(&data, &packet[20..]);
+    }
+    let v6 = common::build_udp_packet(
+        Ipv6Addr::LOCALHOST.into(),
+        18000,
+        Ipv6Addr::from(2u128).into(),
+        443,
+        &[3; 1500],
+    );
+    let info = packet_info(&v6).unwrap();
+    assert!(matches!(
+        relay_packets(v6.clone(), &info, 1280),
+        Relay::TooBig
+    ));
+    let reply = common::addr::build_icmp_packet_too_big(&v6, 1280);
+    assert_eq!(reply.len(), 1280);
+    assert!(crate::tun::transport_checksum_valid(
+        info.destination.ip(),
+        info.source.ip(),
+        PROTO_ICMPV6,
+        &reply[40..]
+    ));
+}
+
+#[test]
+fn icmp_quote_skips_noninitial_fragment_and_accepts_short_tcp_quote() {
+    let mut original = tcp_packet(CLIENT, 12001, SERVER, 443, 1, 0, 2, &[]);
+    let marked = |pkt: &[u8]| {
+        let mut rest = vec![0; 4];
+        rest.extend_from_slice(&pkt[..28]);
+        icmp_packet(SERVER, CLIENT, 3, 1, &rest)
+    };
+    let (inner, _) = embedded_info(&marked(&original)).unwrap();
+    assert_eq!(
+        (inner.source.port(), inner.destination.port()),
+        (12001, 443)
+    );
+    original[6..8].copy_from_slice(&1u16.to_be_bytes());
+    assert!(embedded_info(&marked(&original)).is_none());
+}
+
+#[test]
+fn icmp_budget_refills_exactly_and_is_shared() {
+    let budget = Arc::new(Mutex::new(IcmpRateLimiter::default()));
+    let now = Instant::now() + Duration::from_secs(60);
+    {
+        let mut limiter = budget.lock().unwrap();
+        for _ in 0..100 {
+            assert!(limiter.allow(now));
+        }
+        assert!(!limiter.allow(now + Duration::from_millis(9)));
+        assert!(limiter.allow(now + Duration::from_millis(10)));
+        assert!(!limiter.allow(now + Duration::from_millis(10)));
+    }
+    let (tx, mut rx) = mpsc::channel(1);
+    let dispatcher =
+        FlowDispatcher::with_icmp_limiter(DispatcherConfig::default(), tx, budget.clone());
+    let packet = icmp_packet(CLIENT, SERVER, 0, 0, &[0; 8]);
+    assert!(!dispatcher.send_host(packet.clone()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(dispatcher.stats().icmp_rate_limited, 1);
+    let later = now + Duration::from_secs(10);
+    let mut limiter = budget.lock().unwrap();
+    for _ in 0..100 {
+        assert!(limiter.allow(later));
+    }
+    assert!(!limiter.allow(later));
+}
+
+#[test]
+fn reverse_ptb_quotes_port_tuple_and_uses_same_budget() {
+    let (host, mut rx) = mpsc::channel(4);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu: 576,
+            ..Default::default()
+        },
+        host,
+    );
+    let port = FakePort::new();
+    judge(
+        &dispatcher,
+        udp_packet(CLIENT, 18003, SERVER, 443, b"q"),
+        flow_verdict(&port, None),
+    );
+    let forwarded = port.written()[0].clone();
+    let selector = u16::from_be_bytes([forwarded[20], forwarded[21]]);
+    let reply = udp_packet(SERVER, 443, [192, 0, 2, 1], selector, &[1; 800]);
+    assert!(port.deliver_return(&reply));
+    let written = port.written();
+    assert_eq!(written.len(), 2);
+    let ptb = &written[1];
+    assert_eq!(&ptb[12..16], &[192, 0, 2, 1]);
+    assert_eq!(&ptb[16..20], &SERVER);
+    assert_eq!(&ptb[28..], &reply[..548]);
+    assert_eq!(checksum(&ptb[20..]), 0);
+    assert!(rx.try_recv().is_err());
+    {
+        let mut limiter = dispatcher.icmp_limiter.lock().unwrap();
+        limiter.credit = Duration::ZERO;
+        limiter.last += Duration::from_secs(60);
+    }
+    assert!(port.deliver_return(&reply));
+    assert_eq!(port.written().len(), 2);
+    assert_eq!(dispatcher.stats().icmp_rate_limited, 1);
+    assert_eq!(dispatcher.stats().flow_returned, 0);
 }

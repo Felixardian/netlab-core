@@ -78,7 +78,13 @@ fn clamp(key: &mut [u8; 32]) {
 
 /// DecodeTailcatKey: base64 std (padded), exactly 32 bytes.
 pub fn decode_key(value: &str) -> Result<[u8; 32], CoreError> {
-    let decoded = common::base64_decode_strict(value)
+    // Go's StdEncoding skips CR/LF, but rejects any data after
+    // a padded quantum. Keep these rules scoped to Tailcat identities.
+    let joined = value.replace(['\r', '\n'], "");
+    if joined.trim_end_matches('=').contains('=') {
+        return Err(msg("decode base64: illegal base64 data"));
+    }
+    let decoded = common::base64_decode_strict(&joined)
         .ok_or_else(|| msg("decode base64: illegal base64 data"))?;
     decoded
         .try_into()
@@ -2040,4 +2046,15 @@ mod tests {
         assert_eq!(parsed_txid, txid);
         assert_eq!(addr, SocketAddr::from(([1, 2, 3, 4], 1234)));
     }
+}
+
+#[test]
+fn batch116_tailcat_base64() {
+    let data = [7; 32];
+    let mut wrapped = encode_key(&data);
+    wrapped.insert_str(14, "\r\n");
+    assert_eq!(decode_key(&wrapped).unwrap(), data);
+    let broken = common::base64_encode(&[0; 1]) + &common::base64_encode(&[0; 31]);
+    assert!(decode_key(&broken).is_err());
+    assert!(decode_key(&wrapped.replace('\r', " ")).is_err());
 }

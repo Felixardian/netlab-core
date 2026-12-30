@@ -310,6 +310,11 @@ pub(crate) async fn api_send_taildrop_files(
     if files.is_empty() {
         return (GRPC_INVALID_ARGUMENT, "no files to send".into());
     }
+    // daemon/started_service_taildrop.go: -1 alone means unknown.
+    // Validate even the last entry before starting the first transfer.
+    if files.iter().any(|(_, size)| *size < -1) {
+        return (GRPC_INVALID_ARGUMENT, "invalid file size".into());
+    }
     let node = match api_tailscale_node(&engine, &endpoint_tag).await {
         Ok(node) => node,
         Err(error) => return error,
@@ -384,14 +389,17 @@ pub(crate) async fn api_send_taildrop_files(
                             "type": "chunk",
                             "data_b64": common::base64_encode(data),
                         });
-                        if write_session_frame(&mut writer, &frame).await.is_err() {
-                            // Sidecar error event follows.
-                            file_done = true;
+                        if let Err(error) = write_session_frame(&mut writer, &frame).await {
+                            outcome = Err((GRPC_UNKNOWN, format!("taildrop chunk: {error}")));
+                            break;
                         }
                     } else if pw::Reader::new(&message).bytes_field(3).is_some() {
                         file_done = true;
                         let frame = serde_json::json!({"type": "done"});
-                        let _ = write_session_frame(&mut writer, &frame).await;
+                        if let Err(error) = write_session_frame(&mut writer, &frame).await {
+                            outcome = Err((GRPC_UNKNOWN, format!("taildrop finish: {error}")));
+                            break;
+                        }
                     } else {
                         outcome = Err((GRPC_INVALID_ARGUMENT, "expected chunk message".into()));
                         break;
@@ -451,7 +459,14 @@ pub(crate) async fn api_send_taildrop_files(
             let Some(message) = client_rx.recv().await else {
                 return (GRPC_UNKNOWN, "EOF".into());
             };
-            if pw::Reader::new(&message).bytes_field(2).is_some() {
+            if let Some(chunk) = pw::Reader::new(&message).bytes_field(2) {
+                if pw::Reader::new(chunk)
+                    .bytes_field(1)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    continue;
+                }
                 return (GRPC_INVALID_ARGUMENT, "file changed while sending".into());
             }
             if pw::Reader::new(&message).bytes_field(3).is_some() {
@@ -504,4 +519,43 @@ async fn read_session_frame(
     let value: serde_json::Value = serde_json::from_str(line.trim_end())
         .map_err(|e| common::msg(format!("tailscale sidecar frame: {e}")))?;
     Ok(Some(value))
+}
+
+#[cfg(test)]
+mod batch116_taildrop {
+    use super::*;
+    async fn send(sizes: &[i64]) -> (i32, String) {
+        let engine = ServiceManager::new(
+            Arc::new(common::Options::default()),
+            Arc::new(common::Logger::capture(common::LogLevel::Trace)),
+            runtime::EngineScope::new(),
+            String::new(),
+            vec![],
+            0,
+        );
+        let mut start = vec![];
+        for size in sizes {
+            let mut file = vec![];
+            proto_wire::int64(&mut file, 2, *size);
+            proto_wire::message(&mut start, 3, &file);
+        }
+        let mut message = vec![];
+        proto_wire::message(&mut message, 1, &start);
+        let (input, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _output) = tokio::sync::mpsc::channel(1);
+        input.send(message).await.unwrap();
+        drop(input);
+        api_send_taildrop_files(engine, rx, tx).await
+    }
+
+    #[tokio::test]
+    async fn validate_entire_batch_before_lookup() {
+        for sizes in [&[-2][..], &[10, -1, i64::MIN]] {
+            assert_eq!(
+                send(sizes).await,
+                (GRPC_INVALID_ARGUMENT, "invalid file size".into())
+            );
+        }
+        assert_eq!(send(&[0, -1, 1_i64 << 34]).await.0, GRPC_NOT_FOUND);
+    }
 }

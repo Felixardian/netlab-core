@@ -168,6 +168,10 @@ pub struct FlowVerdict {
     /// TCP to a DNS-hijack address (ProtocolDNS marking; a
     /// hijack-dns rule still decides stream handling).
     pub dns_hijack_address: bool,
+    /// The route walk selected the `hijack-dns` action.  This is
+    /// separate from `dns_hijack_address` because a rule may hijack
+    /// port 53 on an arbitrary destination, including a TCP flow.
+    pub hijack_dns: bool,
     /// Accepted packet belongs to the stack itself (ICMP echo
     /// to a TUN/DNS-hijack address answered locally).
     pub local_stack: bool,
@@ -196,6 +200,7 @@ impl FlowVerdict {
             groups: Vec::new(),
             bypass: false,
             dns_hijack_address: false,
+            hijack_dns: false,
             local_stack: false,
             fakeip_hold: None,
         }
@@ -217,6 +222,7 @@ impl std::fmt::Debug for FlowVerdict {
             .field("leaf", &self.leaf)
             .field("matched_rule", &self.matched_rule)
             .field("bypass", &self.bypass)
+            .field("hijack_dns", &self.hijack_dns)
             .finish()
     }
 }

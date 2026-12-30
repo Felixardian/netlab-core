@@ -1,0 +1,54 @@
+{"id":"group-0","rule":{"domain_suffix":"lab.test","ip_cidr":"192.0.2.0/24","network":"tcp","port":80,"port_range":"440:443","source_port_range":"50000:","source_ip_cidr":"192.0.2.5","action":"reject"},"host":"api.lab.test","port":80,"sniff":"","bssid":"","want":true}
+{"id":"group-1","rule":{"domain_suffix":"lab.test","ip_cidr":"192.0.2.0/24","network":"tcp","port":80,"port_range":"440:443","source_port_range":"50000:","source_ip_cidr":"192.0.2.5","action":"reject"},"host":"192.0.2.1","port":443,"sniff":"","bssid":"","want":true}
+{"id":"group-2","rule":{"domain_suffix":"lab.test","ip_cidr":"192.0.2.0/24","network":"tcp","port":80,"port_range":"440:443","source_port_range":"50000:","source_ip_cidr":"192.0.2.5","action":"reject"},"host":"other.test","port":80,"sniff":"","bssid":"","want":false}
+{"id":"group-3","rule":{"domain_suffix":"lab.test","ip_cidr":"192.0.2.0/24","network":"tcp","port":80,"port_range":"440:443","source_port_range":"50000:","source_ip_cidr":"192.0.2.5","action":"reject"},"host":"api.lab.test","port":81,"sniff":"","bssid":"","want":false}
+{"id":"logic-0","rule":{"type":"logical","mode":"and","rules":[{"network":"tcp"},{"type":"logical","mode":"or","rules":[{"port":443},{"port":80,"invert":true}]}],"action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"logic-1","rule":{"type":"logical","mode":"and","rules":[{"network":"tcp"},{"type":"logical","mode":"or","rules":[{"port":443},{"port":80,"invert":true}]}],"action":"reject"},"host":"api.lab.test","port":80,"sniff":"","bssid":"","want":false}
+{"id":"logic-2","rule":{"type":"logical","mode":"and","rules":[{"network":"tcp"},{"type":"logical","mode":"or","rules":[{"port":443},{"port":80,"invert":true}]}],"action":"reject"},"host":"api.lab.test","port":42,"sniff":"","bssid":"","want":true}
+{"id":"logic-invert","rule":{"type":"logical","mode":"and","rules":[{"port":443},{"network":"tcp"}],"invert":true,"action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"suffix-0","rule":{"domain_suffix":"lab.test","action":"reject"},"host":"lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"suffix-1","rule":{"domain_suffix":".lab.test","action":"reject"},"host":"lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"suffix-2","rule":{"domain_suffix":".lab.test","action":"reject"},"host":"a.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"suffix-3","rule":{"domain_suffix":"lab.test","action":"reject"},"host":"collab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"ip-0","rule":{"ip_cidr":["192.0.2.0/24","2001:db8::1"],"ip_version":4,"action":"reject"},"host":"192.0.2.255","port":443,"sniff":"","bssid":"","want":true}
+{"id":"ip-1","rule":{"ip_cidr":["192.0.2.0/24","2001:db8::1"],"ip_version":4,"action":"reject"},"host":"192.0.3.0","port":443,"sniff":"","bssid":"","want":false}
+{"id":"ip-2","rule":{"ip_cidr":["192.0.2.0/24","2001:db8::1"],"ip_version":6,"action":"reject"},"host":"2001:db8::1","port":443,"sniff":"","bssid":"","want":true}
+{"id":"ip-3","rule":{"ip_cidr":["192.0.2.0/24","2001:db8::1"],"ip_version":6,"action":"reject"},"host":"2001:db8::2","port":443,"sniff":"","bssid":"","want":false}
+{"id":"ip-4","rule":{"ip_cidr":["192.0.2.0/24","2001:db8::1"],"ip_version":4,"action":"reject"},"host":"2001:db8::1","port":443,"sniff":"","bssid":"","want":false}
+{"id":"port-0","rule":{"port_range":":0","action":"reject"},"host":"api.lab.test","port":0,"sniff":"","bssid":"","want":true}
+{"id":"port-1","rule":{"port_range":"65535:","action":"reject"},"host":"api.lab.test","port":65535,"sniff":"","bssid":"","want":true}
+{"id":"port-2","rule":{"port_range":"1:2","action":"reject"},"host":"api.lab.test","port":3,"sniff":"","bssid":"","want":false}
+{"id":"port-3","rule":{"port_range":":","action":"reject"},"host":"api.lab.test","port":42,"sniff":"","bssid":"","want":true}
+{"id":"proc-exact","rule":{"process_name":"Tool","process_path":"/app/Tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"proc-regex","rule":{"process_path_regex":"/tool$","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"pkg-exact","rule":{"package_name":"net.lab","package_name_regex":"^net\\.lab$","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"pkg-case","rule":{"package_name":"Net.lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"net-wifi","rule":{"network_type":["wifi","ethernet"],"action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"net-other","rule":{"network_type":"other","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"ssid-exact","rule":{"wifi_ssid":"Lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"ssid-case","rule":{"wifi_ssid":"lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"ssid-space","rule":{"wifi_ssid":" Lab","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"bssid-0","rule":{"wifi_bssid":"02:AA:bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02-AA-BB-01-23-45","want":true}
+{"id":"bssid-1","rule":{"wifi_bssid":" 02aa.bb01.2345 ","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02AABB012345","want":true}
+{"id":"bssid-2","rule":{"wifi_bssid":"02AABB012345","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":" 02:aa:bb:01:23:45 ","want":true}
+{"id":"bssid-3","rule":{"wifi_bssid":"bad","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"BAD","want":false}
+{"id":"bssid-4","rule":{"wifi_bssid":"AA:BB:CC:DD:EE:FF:00:11","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"aa:bb:cc:dd:ee:ff:00:11","want":false}
+{"id":"bssid-5","rule":{"wifi_bssid":" bad ","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"bad","want":true}
+{"id":"bssid-6","rule":{"wifi_bssid":"02:aa-bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aabb012345","want":false}
+{"id":"bssid-7","rule":{"wifi_bssid":"02:+a:bb:01:23:45","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"020abb012345","want":false}
+{"id":"bssid-8","rule":{"wifi_bssid":"02aa.bb01.2345","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aabb012346","want":false}
+{"id":"bssid-9","rule":{"wifi_bssid":"　02aabb012345\t","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"02aa.bb01.2345","want":true}
+{"id":"bssid-10","rule":{"wifi_bssid":"a中.bbbb.cccc","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"aabb.ccdd.eeff","want":false}
+{"id":"dot-0","rule":{"domain":"api.lab.test","action":"reject"},"host":"API.LAB.TEST.","port":443,"sniff":"","bssid":"","want":true}
+{"id":"dot-1","rule":{"domain":"api.lab.test","action":"reject"},"host":"api.lab.test..","port":443,"sniff":"","bssid":"","want":false}
+{"id":"dot-2","rule":{"domain":"api.lab.test","action":"reject"},"host":"other.test","port":443,"sniff":"Api.Lab.Test.","bssid":"","want":true}
+{"id":"dot-3","rule":{"domain":"api.lab.test","action":"reject"},"host":"api.lab.test","port":443,"sniff":"other.test","bssid":"","want":false}
+{"id":"dot-4","rule":{"domain_regex":"^api\\.lab\\.test$","action":"reject"},"host":"api.lab.test.","port":443,"sniff":"","bssid":"","want":true}
+{"id":"dot-unicode","rule":{"domain":"ü.test","action":"reject"},"host":"Ü.TEST","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-name","rule":{"process_name":"tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-path","rule":{"process_path":"/APP/Tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
+{"id":"fold-other","rule":{"process_path":"/APP/Other","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"strategy-0","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-1","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test","domain_match_strategy":"as_is"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-2","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"sniff.test","domain_match_strategy":"sniffhost_only"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-3","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test"}]}],"domain_match_strategy":"sniffhost_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":false}

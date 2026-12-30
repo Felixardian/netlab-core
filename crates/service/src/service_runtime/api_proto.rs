@@ -266,7 +266,15 @@ pub(crate) fn api_resolve_tailscale_provider(
     tag: &str,
 ) -> Result<(), (i32, String)> {
     if !tag.is_empty() {
-        return api_resolve_endpoint(engine, tag, "tailscale", "Tailscale");
+        return api_resolve_endpoint(engine, tag, "tailscale", "Tailscale").map_err(|error| {
+            match error {
+                (GRPC_INVALID_ARGUMENT, _) => (
+                    GRPC_FAILED_PRECONDITION,
+                    "endpoint does not support tailscale".into(),
+                ),
+                other => other,
+            }
+        });
     }
     if engine
         .options

@@ -130,6 +130,19 @@ enum EdgeProtocol {
 /// is implementable. Called by the engine before spawning
 /// so a bad token fails startup explicitly.
 pub fn validate(options: &CloudflaredOptions) -> Result<Credentials, CoreError> {
+    match options.protocol.as_str() {
+        "http2" | "h2mux" if options.post_quantum => {
+            return Err(common::msg(
+                "post-quantum is only supported with quic transport",
+            ))
+        }
+        "" | "auto" | "quic" | "http2" | "h2mux" => {}
+        _ => {
+            return Err(common::msg(
+                "unsupported protocol: expected auto, quic, http2 or h2mux",
+            ))
+        }
+    }
     parse_token(&options.token)
 }
 
@@ -206,35 +219,62 @@ async fn serve_inner(
     Ok(())
 }
 
+// sing-cloudflared/service.go: retry state belongs to a single HA slot.
+// Edge rotation continues after the attempt field saturates.
+struct RetryState {
+    protocol: EdgeProtocol,
+    fallback: bool,
+    attempts: u8,
+}
+
+impl RetryState {
+    fn new(options: &CloudflaredOptions) -> Self {
+        Self {
+            protocol: match options.protocol.as_str() {
+                "http2" | "h2mux" => EdgeProtocol::Http2,
+                _ => EdgeProtocol::Quic,
+            },
+            fallback: matches!(options.protocol.as_str(), "" | "auto") && !options.post_quantum,
+            attempts: 0,
+        }
+    }
+
+    fn failure(&mut self, failure: &ConnFailure) -> Option<Duration> {
+        if failure.permanent {
+            return None;
+        }
+        if failure.registered {
+            self.attempts = 0;
+        }
+        self.attempts = (self.attempts + 1).min(5);
+        let retries = self.attempts;
+        if self.fallback
+            && self.protocol == EdgeProtocol::Quic
+            && (retries == 5 || failure.quic_broken)
+        {
+            self.protocol = EdgeProtocol::Http2;
+            self.attempts = 0;
+        }
+        Some(failure.retry_after.unwrap_or_else(|| retry_delay(retries)))
+    }
+}
+
 async fn run_ha_connection(shared: Arc<Shared>, conn_index: u8) {
     let mut failures: u32 = 0;
-    let mut quic_failures: u32 = 0;
+    let mut retry = RetryState::new(&shared.options);
     loop {
-        let protocol = match shared.options.protocol.as_str() {
-            "quic" => EdgeProtocol::Quic,
-            "http2" | "h2mux" => EdgeProtocol::Http2,
-            // auto: QUIC first, HTTP/2 fallback after 3
-            // consecutive QUIC failures, including a TCP-only
-            // detour that cannot open a packet connection.
-            _ => {
-                if quic_failures >= 3 {
-                    EdgeProtocol::Http2
-                } else {
-                    EdgeProtocol::Quic
-                }
-            }
-        };
+        let protocol = retry.protocol;
         let edge_addr = pick_edge_addr(&shared, conn_index, failures).await;
         let Some(edge_addr) = edge_addr else {
             shared.log(
                 LogLevel::Warn,
                 format!("connection {conn_index}: no edge addresses discovered"),
             );
-            failures += 1;
-            tokio::time::sleep(backoff_delay(failures) + jitter()).await;
+            failures = failures.wrapping_add(1);
+            tokio::time::sleep(retry_delay(failures.min(5) as u8)).await;
             continue;
         };
-        let attempts = failures.min(255) as u8;
+        let attempts = retry.attempts;
         let result = match protocol {
             EdgeProtocol::Quic => {
                 serve_quic_connection(&shared, conn_index, attempts, edge_addr).await
@@ -244,24 +284,19 @@ async fn run_ha_connection(shared: Arc<Shared>, conn_index: u8) {
             }
         };
         match result {
-            Ok(()) => {
-                failures = 0;
-                quic_failures = 0;
-            }
+            Ok(()) => return,
             Err(failure) => {
-                if failure.registered {
-                    failures = 0;
-                    quic_failures = 0;
-                } else {
-                    failures += 1;
-                    if protocol == EdgeProtocol::Quic {
-                        quic_failures += 1;
-                    }
-                }
-                let delay = failure
-                    .retry_after
-                    .unwrap_or_else(|| backoff_delay(failures))
-                    + jitter();
+                let Some(delay) = retry.failure(&failure) else {
+                    shared.log(
+                        LogLevel::Error,
+                        format!(
+                            "connection {conn_index} failed permanently: {}",
+                            failure.message
+                        ),
+                    );
+                    return;
+                };
+                failures = failures.wrapping_add(1);
                 shared.log(
                     LogLevel::Warn,
                     format!(
@@ -287,6 +322,68 @@ async fn run_ha_connection(shared: Arc<Shared>, conn_index: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch116_cloudflared_protocol_policy() {
+        for protocol in ["http2", "h2mux"] {
+            let options = CloudflaredOptions {
+                protocol: protocol.into(),
+                post_quantum: true,
+                token: test_token(),
+                ..Default::default()
+            };
+            let error = validate(&options).expect_err("PQ cannot fall back to TCP");
+            assert!(error
+                .to_string()
+                .contains("post-quantum is only supported with quic transport"));
+        }
+    }
+
+    #[test]
+    fn batch116_cloudflared_registration_and_retry() {
+        let register = |cause: &str, should_retry: bool, nanos: i64| {
+            ConnFailure::registration(RegisterError {
+                cause: cause.into(),
+                should_retry,
+                retry_after: nanos,
+            })
+        };
+        let mut retry = RetryState::new(&CloudflaredOptions::default());
+        assert_eq!(retry.failure(&register("denied", false, 5)), None);
+        assert_eq!(retry.attempts, 0);
+        for i in 1..=5 {
+            assert_eq!(retry.protocol, EdgeProtocol::Quic);
+            assert_eq!(retry.attempts, i - 1);
+            let delay = retry.failure(&register("busy", true, 25_000_000));
+            assert_eq!(delay, Some(Duration::from_millis(25)));
+        }
+        assert_eq!((retry.protocol, retry.attempts), (EdgeProtocol::Http2, 0));
+        for _ in 0..10 {
+            assert!(retry.failure(&register("EDUPCONN", false, 0)).is_some());
+        }
+        assert_eq!(retry.attempts, 5);
+        let mut closed = ConnFailure::new("closed");
+        closed.registered = true;
+        let delay = retry.failure(&closed).unwrap();
+        assert!((Duration::from_secs(1)..Duration::from_secs(2)).contains(&delay));
+        assert_eq!((retry.protocol, retry.attempts), (EdgeProtocol::Http2, 1));
+        for (mode, pq) in [("quic", false), ("auto", true)] {
+            let mut retry = RetryState::new(&CloudflaredOptions {
+                protocol: mode.into(),
+                post_quantum: pq,
+                ..Default::default()
+            });
+            for _ in 0..7 {
+                retry.failure(&register("busy", true, 0));
+            }
+            assert_eq!(retry.protocol, EdgeProtocol::Quic);
+        }
+        let mut retry = RetryState::new(&CloudflaredOptions::default());
+        let mut failure = ConnFailure::new("idle timeout");
+        failure.quic_broken = true;
+        retry.failure(&failure);
+        assert_eq!(retry.protocol, EdgeProtocol::Http2);
+    }
 
     fn test_token() -> String {
         let secret = common::base64_encode(&[7u8; 32]);

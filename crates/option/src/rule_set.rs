@@ -123,6 +123,26 @@ fn parse_typed_map(
     Ok(out)
 }
 
+pub(crate) fn parse_domain_match_strategy(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<String>, ConfigError> {
+    // option/types.go: explicit as_is is the zero value, like omission.
+    let domain_match_strategy =
+        get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty() && v != "as_is");
+    if let Some(strategy) = &domain_match_strategy {
+        if !matches!(
+            strategy.as_str(),
+            "prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only"
+        ) {
+            return Err(invalid(format!(
+                "{what}: unknown domain_match_strategy: {strategy}"
+            )));
+        }
+    }
+    Ok(domain_match_strategy)
+}
+
 pub(crate) fn parse_conditions(
     obj: &Map<String, Value>,
     what: &str,
@@ -153,20 +173,7 @@ pub(crate) fn parse_conditions(
             unmatchable.join(", ")
         )));
     }
-    // SBR domain_match_strategy: sniffing is not wired, so only the
-    // strategies equivalent to current behavior (host as-is / FQDN)
-    // are accepted; sniffhost strategies error explicitly.
-    let domain_match_strategy = get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty());
-    if let Some(strategy) = &domain_match_strategy {
-        if !matches!(
-            strategy.as_str(),
-            "as_is" | "prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only"
-        ) {
-            return Err(invalid(format!(
-                "{what}: unknown domain_match_strategy: {strategy}"
-            )));
-        }
-    }
+    let domain_match_strategy = parse_domain_match_strategy(obj, what)?;
     // route/rule/rule_item_domain.go NewDomainItem: empty
     // domain/domain_suffix items are a construction error
     // (an empty suffix would match every host).
@@ -270,6 +277,13 @@ pub(crate) fn parse_conditions(
         }
         Some(single) => query_type.push(query_type_code(single)?),
     }
+    let rule_set = get_str_list(obj, "rule_set");
+    // route/rule/rule_default.go NewDefaultRule only consults the
+    // removed spelling when the route rule actually references a set.
+    if what == "route rule" && !rule_set.is_empty() && get_bool(obj, "rule_set_ipcidr_match_source")
+    {
+        return Err(invalid("rule_set_ipcidr_match_source is deprecated in sing-box 1.10.0 and removed in sing-box 1.11.0"));
+    }
     let mut conditions = Conditions {
         inbound: get_str_list(obj, "inbound"),
         ip_version,
@@ -306,7 +320,7 @@ pub(crate) fn parse_conditions(
         gateway_mac_address: get_str_list(obj, "gateway_mac_address"),
         source_mac_address: get_str_list(obj, "source_mac_address"),
         source_hostname: get_str_list(obj, "source_hostname"),
-        rule_set: get_str_list(obj, "rule_set"),
+        rule_set,
         rule_set_ip_cidr_match_source: get_bool(obj, "rule_set_ip_cidr_match_source")
             || get_bool(obj, "rule_set_ipcidr_match_source"),
         rule_set_ip_cidr_accept_empty: what == "dns rule"
@@ -360,11 +374,15 @@ pub(crate) fn parse_conditions(
 pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
     // Also called independently for source rule sets and binary rule
     // conversion. Without a local scope, typed getter errors disappear.
-    let (result, errors) = with_type_error_scope(|| parse_headless_rule_depth(v, 0));
+    let (result, errors) = with_type_error_scope(|| parse_headless_rule_depth(v, 0, None));
     merge_type_errors(result, errors)
 }
 
-fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, ConfigError> {
+fn parse_headless_rule_depth(
+    v: &Value,
+    depth: usize,
+    inherited: Option<&str>,
+) -> Result<HeadlessRule, ConfigError> {
     // P0 recursion guard: unbounded logical nesting in
     // JSON recursed in parse/match/compact until stack
     // overflow. Official SRS reader caps at 100; JSON
@@ -380,24 +398,30 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
         "logical" => {
             check_keys(
                 obj,
-                &["type", "mode", "rules", "invert"],
+                &["type", "mode", "rules", "invert", "domain_match_strategy"],
                 "logical headless rule",
             )?;
             let mode = get_str(obj, "mode").ok_or_else(|| invalid("logical rule missing mode"))?;
             if mode != "and" && mode != "or" {
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
+            // route/rule/rule_headless.go NewLogicalHeadlessRule.
+            let strategy = parse_domain_match_strategy(obj, "logical headless rule")?;
+            let inherited = strategy.as_deref().or(inherited);
             let mut rules = Vec::new();
             match obj.get("rules") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_headless_rule_depth(item, depth + 1)?);
+                        rules.push(parse_headless_rule_depth(item, depth + 1, inherited)?);
                     }
                 }
                 // 125: wrong-typed `rules` is a decode error,
                 // never an empty rule-set.
                 Some(_) => return Err(invalid("logical headless rule: rules must be an array")),
+            }
+            if rules.is_empty() {
+                return Err(invalid("logical headless rule: missing conditions"));
             }
             Ok(HeadlessRule::Logical {
                 mode,
@@ -409,10 +433,14 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
             let mut allowed: Vec<&str> = HEADLESS_CONDITION_KEYS.to_vec();
             allowed.push("type");
             check_keys(obj, &allowed, "headless rule")?;
-            Ok(HeadlessRule::Default(Box::new(parse_conditions(
-                obj,
-                "headless rule",
-            )?)))
+            let mut conditions = parse_conditions(obj, "headless rule")?;
+            if conditions.is_empty() {
+                return Err(invalid("headless rule: missing conditions"));
+            }
+            if conditions.domain_match_strategy.is_none() {
+                conditions.domain_match_strategy = inherited.map(str::to_owned);
+            }
+            Ok(HeadlessRule::Default(Box::new(conditions)))
         }
         other => Err(invalid(format!("unknown rule type: {other}"))),
     }
@@ -470,6 +498,11 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                     }
                 }
                 Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
+            }
+            // route/rule/rule_set_local.go NewLocalRuleSet. An empty
+            // source document is distinct from an empty inline definition.
+            if rules.is_empty() {
+                return Err(invalid("empty inline rule-set"));
             }
             // Boundedness batch 3: compact once at parse
             // time and share one Arc between the options

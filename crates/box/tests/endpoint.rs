@@ -1551,3 +1551,90 @@ async fn endpoint_lazy_start_circular_detour_fails_fast() {
         );
     }
 }
+
+/// Synthetic gateway. The first tunnel expires, the next loses TCP, the
+/// third must receive a fresh CONNECT. No public VPN service is involved.
+#[tokio::test]
+async fn batch116_cstp_rekey_then_reconnect() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let gateway = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(socket).await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(stream.read_u8().await.unwrap());
+                assert!(header.len() < 8192);
+            }
+            assert!(header.starts_with(b"CONNECT /CSCOSSLC/tunnel "));
+            let rekey = if attempt == 0 {
+                "X-CSTP-Rekey-Time: 1\r\nX-CSTP-Rekey-Method: new-tunnel\r\n"
+            } else {
+                ""
+            };
+            stream.write_all(format!("HTTP/1.1 200 CONNECTED\r\nX-CSTP-Address: 10.8.0.2\r\nX-CSTP-MTU: 1400\r\n{rekey}\r\n").as_bytes()).await.unwrap();
+            if attempt == 0 {
+                let start = std::time::Instant::now();
+                let mut data = [0; 512];
+                while matches!(stream.read(&mut data).await,Ok(n) if n>0) {}
+                assert!(start.elapsed() >= Duration::from_millis(900));
+            }
+            if attempt == 2 {
+                finish_tx.send(()).unwrap();
+                stop_rx.await.unwrap();
+                drop(stream);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(1200), listener.accept())
+                        .await
+                        .is_err()
+                );
+                break;
+            }
+        }
+    });
+    let json = format!(
+        r#"{{"endpoints":[{{"type":"openconnect","tag":"oc","server":"https://127.0.0.1:{port}/","cookie":"webvpn=synthetic","no_udp":true,"tls":{{"insecure":true,"server_name":"localhost"}}}}]}}"#
+    );
+    let client = Engine::new(option::parse(&json).unwrap());
+    client.start_inbounds().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(7), finish_rx)
+        .await
+        .expect("no replacement CONNECT")
+        .unwrap();
+    client.close_endpoints().await;
+    stop_tx.send(()).unwrap();
+    gateway.await.unwrap();
+}
+
+#[test]
+fn batch116_openconnect_reconnect_timeout() {
+    for (timeout, ok) in [
+        ("0s", true),
+        ("10s", true),
+        ("invalid", false),
+        ("-1s", false),
+    ] {
+        let json = format!(
+            r#"{{"endpoints":[{{"type":"openconnect","tag":"oc","server":"https://127.0.0.1:1","cookie":"webvpn=synthetic","reconnect_timeout":"{timeout}"}}]}}"#
+        );
+        assert_eq!(option::parse(&json).is_ok(), ok, "{timeout}");
+    }
+}

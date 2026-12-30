@@ -703,24 +703,21 @@ fn ip_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
 /// for ICMP echo; sing-tun stack reject replies). Empty when the
 /// packet cannot be parsed.
 pub fn build_icmp_unreachable(original: &[u8], port: bool) -> Vec<u8> {
-    let Some((src, dst, header_len)) = ip_endpoints(original) else {
-        return Vec::new();
+    if port {
+        build_icmp_error(original, (3, 3), (1, 4), 0)
+    } else {
+        build_icmp_error(original, (3, 1), (1, 3), 0)
+    }
+}
+
+/// Reply to the sender using its original, pre-NAT packet as the quote.
+pub fn build_icmp_packet_too_big(original: &[u8], mtu: u32) -> Vec<u8> {
+    let field = if original.first().is_some_and(|byte| byte >> 4 == 6) {
+        mtu.max(1280)
+    } else {
+        mtu.clamp(68, u16::MAX as u32)
     };
-    // RFC 792: IPv4 header + 64 bits. RFC 4443 section 3.1:
-    // as much of the invoking packet as fits a 1280-byte MTU.
-    let quote_len = match dst {
-        IpAddr::V4(_) => (header_len + 8).min(original.len()),
-        IpAddr::V6(_) => original.len().min(1280 - 40 - 8),
-    };
-    let (kind, code) = match (dst, port) {
-        (IpAddr::V4(_), true) => (3, 3),
-        (IpAddr::V4(_), false) => (3, 1),
-        (IpAddr::V6(_), true) => (1, 4),
-        (IpAddr::V6(_), false) => (1, 3),
-    };
-    let mut message = vec![kind, code, 0, 0, 0, 0, 0, 0];
-    message.extend_from_slice(&original[..quote_len]);
-    build_icmp_packet(dst, src, &message)
+    build_icmp_error(original, (3, 4), (2, 0), field)
 }
 
 /// Generic ICMP error answering `original`, quoting it per
@@ -735,29 +732,53 @@ fn build_icmp_error(original: &[u8], v4: (u8, u8), v6: (u8, u8), pointer: u32) -
     let Some((src, dst, header_len)) = ip_endpoints(original) else {
         return Vec::new();
     };
-    if src.is_multicast() || dst.is_multicast() {
+    // sing-tun icmp_error.go: suppress errors about errors and
+    // non-initial fragments. Only IPv6 PTB may answer multicast.
+    let ptb = v6 == (2, 0);
+    let broadcast = IpAddr::V4(std::net::Ipv4Addr::BROADCAST);
+    if src.is_unspecified()
+        || src.is_multicast()
+        || src == broadcast
+        || dst == broadcast
+        || (dst.is_multicast() && !(dst.is_ipv6() && ptb))
+    {
         return Vec::new();
     }
-    // Suppress errors about ICMP errors.
-    let payload = &original[header_len.min(original.len())..];
-    let upper_protocol = match dst {
-        IpAddr::V4(_) => original.get(9).copied(),
-        IpAddr::V6(_) => upper_protocol_v6(original),
-    };
-    if let Some(kind) = payload.first() {
-        let is_error = match (dst, upper_protocol) {
-            (IpAddr::V4(_), Some(1)) => matches!(kind, 3 | 4 | 5 | 11 | 12),
-            (IpAddr::V6(_), Some(58)) => matches!(kind, 1..=4),
-            _ => false,
-        };
-        if is_error {
+    let (total, protocol) = if dst.is_ipv4() {
+        if u16::from_be_bytes([original[6], original[7]]) & 0x1fff != 0 {
             return Vec::new();
         }
-    }
-    let quote_len = match dst {
-        IpAddr::V4(_) => (header_len + 8).min(original.len()),
-        IpAddr::V6(_) => original.len().min(1280 - 40 - 8),
+        (
+            u16::from_be_bytes([original[2], original[3]]) as usize,
+            original[9],
+        )
+    } else {
+        let Some(protocol) = upper_protocol_v6(original) else {
+            return Vec::new();
+        };
+        (
+            40 + u16::from_be_bytes([original[4], original[5]]) as usize,
+            protocol,
+        )
     };
+    if total < header_len || total > original.len() {
+        return Vec::new();
+    }
+    let payload = &original[header_len..total];
+    if (dst.is_ipv4()
+        && protocol == 1
+        && (payload.len() < 8 || matches!(payload[0], 3 | 4 | 5 | 11 | 12)))
+        || (dst.is_ipv6()
+            && protocol == 58
+            && (payload.len() < 8 || payload[0] < 128 || payload[0] == 137))
+    {
+        return Vec::new();
+    }
+    let quote_len = total.min(match dst {
+        IpAddr::V4(_) if ptb => 576 - 20 - 8,
+        IpAddr::V4(_) => header_len + 8,
+        IpAddr::V6(_) => 1280 - 40 - 8,
+    });
     let (kind, code) = match dst {
         IpAddr::V4(_) => v4,
         IpAddr::V6(_) => v6,
@@ -776,7 +797,14 @@ fn upper_protocol_v6(packet: &[u8]) -> Option<u8> {
     for _ in 0..16 {
         let header_len = match protocol {
             0 | 43 | 60 => ((*packet.get(offset + 1)? as usize) + 1) * 8,
-            44 => 8,
+            44 => {
+                let field =
+                    u16::from_be_bytes([*packet.get(offset + 2)?, *packet.get(offset + 3)?]);
+                if field & 0xfff8 != 0 {
+                    return None;
+                }
+                8
+            }
             51 => ((*packet.get(offset + 1)? as usize) + 2) * 4,
             _ => return Some(protocol),
         };
@@ -1120,6 +1148,40 @@ mod icmp_generation_tests {
         // No error about an ICMP error.
         let error = v4_packet(1, &[3, 3, 0, 0, 0, 0, 0, 0]);
         assert!(build_icmp_protocol_unreachable(&error).is_empty());
+    }
+
+    #[test]
+    fn icmp_error_suppression_and_mtu_bounds() {
+        let mut invalid = vec![
+            v4_packet(1, &[3, 3, 0, 0, 0, 0, 0, 0]),
+            v6_packet(58, &[2, 0, 0, 0, 0, 0, 5, 0]),
+            v6_packet(58, &[137, 0, 0, 0, 0, 0, 0, 0]),
+            v6_packet(44, &[17, 0, 0, 8, 0, 0, 0, 1, 1, 2, 3, 4]),
+        ];
+        for (at, data) in [(12, [0; 4]), (16, [255; 4]), (16, [224, 0, 0, 1])] {
+            let mut pkt = v4_packet(17, &[0; 8]);
+            pkt[at..at + 4].copy_from_slice(&data);
+            invalid.push(pkt);
+        }
+        let mut noninitial = v4_packet(17, &[0; 8]);
+        noninitial[7] = 1;
+        invalid.push(noninitial);
+        for pkt in invalid {
+            assert!(build_icmp_unreachable(&pkt, true).is_empty());
+            assert!(build_icmp_fragment_time_exceeded(&pkt).is_empty());
+            assert!(build_icmp_packet_too_big(&pkt, 576).is_empty());
+        }
+        let v4 = v4_packet(17, &[0; 900]);
+        let ptb = build_icmp_packet_too_big(&v4, 12);
+        assert_eq!(ptb.len(), 576);
+        assert_eq!(&ptb[24..28], &68u32.to_be_bytes());
+        assert_eq!(checksum(&ptb[20..]), 0);
+        let v6 = v6_packet(17, &[0; 1500]);
+        let ptb = build_icmp_packet_too_big(&v6, 576);
+        assert_eq!(ptb.len(), 1280);
+        assert_eq!(&ptb[40..42], &[2, 0]);
+        assert_eq!(&ptb[44..48], &1280u32.to_be_bytes());
+        assert_eq!(&ptb[48..], &v6[..1232]);
     }
 
     #[test]
