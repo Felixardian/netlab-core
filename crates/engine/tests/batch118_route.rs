@@ -1,0 +1,161 @@
+//! JSON -> option validation -> actual route plans. Fixtures are synthetic.
+//! Match expectations from reF1nd-testing 846ffdc, route/rule.NewRule.
+use adapter::RouteDecision;
+use common::{Target, TargetMeta};
+use engine::Engine;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+fn engine(config: Value) -> Arc<Engine> {
+    let engine = Engine::new(option::parse(&config.to_string()).unwrap());
+    assert_eq!(engine.construction_error(), None);
+    engine
+}
+
+fn target(host: &str, port: u16) -> Target {
+    Target {
+        host: host.into(),
+        port,
+        network: "tcp".into(),
+        inbound: String::new(),
+        meta: TargetMeta {
+            source_ip: Some("192.0.2.5".parse().unwrap()),
+            source_port: Some(50000),
+            process_name: Some("Tool".into()),
+            process_path: Some("/app/Tool".into()),
+            package_name: Some("net.lab".into()),
+            network_type: Some("wifi".into()),
+            wifi_ssid: Some("Lab".into()),
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn reference_match_matrix() {
+    let mut errors = Vec::new();
+    for line in include_str!("data/batch118.jsonl").lines() {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let id = case["id"].as_str().unwrap();
+        let e = engine(json!({"route":{"rules":[case["rule"]]}}));
+        let mut t = target(
+            case["host"].as_str().unwrap(),
+            case["port"].as_u64().unwrap().try_into().unwrap(),
+        );
+        t.meta.sniffed_domain = case["sniff"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        t.meta.wifi_bssid = case["bssid"].as_str().map(str::to_owned);
+        let want = case["want"].as_bool().unwrap();
+        let decision = e.route_decision(&t).unwrap();
+        let expected = if want {
+            RouteDecision::reject_default()
+        } else {
+            RouteDecision::Outbound("direct".into())
+        };
+        if decision != expected {
+            errors.push(format!("{id}: {decision:?} expected {expected:?}"));
+        }
+    }
+    assert!(errors.is_empty(), "bad cases {errors:?}");
+}
+
+#[test]
+fn terminal_order_and_inline_set_groups() {
+    let e = engine(
+        json!({"outbounds":[{"type":"direct","tag":"first"},{"type":"direct","tag":"last"}],
+ "route":{"final":"last","rule_set":[{"type":"inline","tag":"sites","rules":[{"domain_suffix":"lab.test"}]}],
+ "rules":[{"port":53,"action":"hijack-dns"},
+ {"rule_set":"sites","domain":"also.test","network":"tcp","outbound":"first"},
+ {"port":443,"action":"reject","method":"reply","no_drop":true}]}}),
+    );
+    assert!(e.rule_set_loaded("sites"));
+    for (host, port, index, decision) in [
+        ("a.lab.test", 53, Some(0), RouteDecision::HijackDns),
+        (
+            "a.lab.test",
+            443,
+            Some(1),
+            RouteDecision::Outbound("first".into()),
+        ),
+        (
+            "also.test",
+            443,
+            Some(1),
+            RouteDecision::Outbound("first".into()),
+        ),
+        (
+            "outside.test",
+            443,
+            Some(2),
+            RouteDecision::Reject {
+                method: common::RejectMethod::Reply,
+                no_drop: true,
+            },
+        ),
+        (
+            "outside.test",
+            80,
+            None,
+            RouteDecision::Outbound("last".into()),
+        ),
+    ] {
+        let plan = e
+            .route_manager()
+            .route_plan(&target(host, port), 0, true)
+            .unwrap();
+        assert_eq!(
+            (plan.matched_rule, plan.decision),
+            (index, Some(decision)),
+            "{host}:{port}"
+        );
+    }
+    let mut udp = target("a.lab.test", 80);
+    udp.network = "udp".into();
+    assert_eq!(
+        e.route_decision(&udp).unwrap(),
+        RouteDecision::Outbound("last".into())
+    );
+}
+
+#[test]
+fn nonterminal_resume_and_default() {
+    let e = engine(
+        json!({"outbounds":[{"type":"direct","tag":"first"},{"type":"direct","tag":"last"}],
+ "route":{"rules":[{"action":"sniff","sniffer":"tls","timeout":"200ms"},
+ {"action":"resolve","strategy":"ipv4_only","route_only":true,"timeout":"1s"},
+ {"action":"route","outbound":"last","port":443,"override_port":8443}]}}),
+    );
+    let router = e.route_manager();
+    let mut t = target("a.lab.test", 443);
+    let first = router.route_plan(&t, 0, true).unwrap();
+    assert!(first.decision.is_none());
+    let sniff = first.sniff.unwrap();
+    assert_eq!(
+        (sniff.rule_index, sniff.timeout),
+        (0, Duration::from_millis(200))
+    );
+    assert_eq!(sniff.sniffers, ["tls"]);
+    t.meta.protocol = Some("tls".into());
+    let next = router.route_plan(&t, 0, true).unwrap();
+    assert!(next.decision.is_none());
+    let resolve = next.resolve.unwrap();
+    assert!(resolve.route_only);
+    assert_eq!(
+        (resolve.rule_index, resolve.timeout),
+        (1, Duration::from_secs(1))
+    );
+    assert_eq!(resolve.strategy.as_deref(), Some("ipv4_only"));
+    t.meta.resolved_rules.push(1);
+    let done = router.route_plan(&t, 0, true).unwrap();
+    assert_eq!(
+        (done.matched_rule, done.override_port, done.decision),
+        (Some(2), 8443, Some(RouteDecision::Outbound("last".into())))
+    );
+    let ip = router
+        .route_plan(&target("192.0.2.1", 25), 0, true)
+        .unwrap();
+    assert_eq!(ip.decision, Some(RouteDecision::Outbound("first".into())));
+    assert!(ip.sniff.is_none() && ip.resolve.is_none());
+}
