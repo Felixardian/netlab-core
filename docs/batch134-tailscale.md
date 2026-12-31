@@ -1,5 +1,27 @@
 # 第 134 批 · Mac 上的 Tailscale 正式 endpoint 真连准备
 
+## 简化版（现行，只测注册 + TCP/UDP/DNS）
+
+出口节点、portmap、网关、探针域名与批准变量已全部去掉，不需要现成出口设备，
+也不再等端口映射续租。真连只需要两枚不同的一次性临时注册密钥，
+只通过环境变量注入、不落盘。Mac 上在干净克隆里：
+
+```sh
+cd ~/CodexWork/ts134 && git pull
+NETLAB_CORE=$PWD ./batch134/run-mac.py --check
+export TS_AUTH_KEY_A=<第一枚一次性密钥>
+export TS_AUTH_KEY_B=<第二枚一次性密钥>
+NETLAB_CORE=$PWD ./batch134/run-mac.py --live
+unset TS_AUTH_KEY_A TS_AUTH_KEY_B
+```
+
+`--check` 必须在无密钥环境先跑（离线编译并留回执），`--live` 才读密钥。
+通过判据：register_a/b、peers、tcp_ab/ba、udp_ab/ba、dns_ab/ba、
+workers、close、close_a/b、expire_a/b 全部 pass，末行 `live_verified check_admin`。
+portmap worker 被 lab 闸门挡在发包前，不向家庭网关发映射请求。
+exit node 行为不在本批范围，待有真机/VPS 出口时另行验证。
+以下为原完整版记录，其中出口/portmap/网关相关判据已不适用。
+
 **当前状态为离线准备完成，真连待单独批准。** 本批没有提交真实注册请求，未使用真实凭据，未向物理网关发送探测或映射请求，未通过真实出口访问回显服务。没有推送、发布、切换默认后端或修改 Mac 系统路由。
 
 ## 快速使用

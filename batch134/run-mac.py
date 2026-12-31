@@ -15,14 +15,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 STAGE = runpy.run_path(str(ROOT / 'src/stage.py'))
-APPROVAL = 'REGISTER_PAIR_EXIT_AND_MAP'
 KEYS = ('TS_AUTH_KEY_A', 'TS_AUTH_KEY_B')
-PARAMS = ('TS134_GATEWAY', 'TS134_EXIT_ID', 'TS134_PROBE_HOST',
-          'TS134_PROBE_IPV4', 'TS134_EXPECT_IPV4')
 OFFLINE = set('parse_a parse_b capability_a capability_b complete'.split())
-ONLINE = OFFLINE | set(('gateway register_a register_b peers tcp_ab tcp_ba udp_ab udp_ba '
-                        'dns_ab dns_ba exit_route exit_https lease_a lease_b distinct renew_a renew_b '
-                        'workers delete_a delete_b close close_a close_b expire_a expire_b').split())
+ONLINE = OFFLINE | set(('register_a register_b peers tcp_ab tcp_ba udp_ab udp_ba '
+                        'dns_ab dns_ba workers close close_a close_b expire_a expire_b').split())
 BASE_ENV = {'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
             'LANG': 'C', 'LC_ALL': 'C', 'RUST_BACKTRACE': '0'}
 
@@ -38,19 +34,14 @@ def require(ok, code):
 
 def authorize(mode, env):
     # Capture before starting any subprocess. Never run Cargo in live mode.
-    values = {k: env.pop(k, '') for k in (*KEYS, *PARAMS, 'TS134_APPROVE')}
+    values = {k: env.pop(k, '') for k in KEYS}
     if mode != '--live':
-        require(not any(values[k] for k in KEYS) and not values['TS134_APPROVE'],
-                'offline_requires_clean_environment')
+        require(not any(values[k] for k in KEYS), 'offline_requires_clean_environment')
         return {}
-    require(values['TS134_APPROVE'] == APPROVAL, 'approval_required')
     require(all(values[k] for k in KEYS), 'two_enrollment_keys_required')
     require(values[KEYS[0]] != values[KEYS[1]], 'independent_keys_required')
     require(all(re.fullmatch(r'tskey-auth-[!-~]{9,501}', values[k]) for k in KEYS),
             'invalid_enrollment_input')
-    require(all(0 < len(values[k]) <= 253 and values[k].isascii() and
-                not any(c.isspace() for c in values[k]) for k in PARAMS),
-            'missing_or_invalid_test_scope')
     return values
 
 
@@ -137,8 +128,6 @@ def classify(msg, live):
     if live:
         if key == 'run' and re.fullmatch('[0-9a-f]{16}', value):
             return key, value
-        if key in ('protocol_a', 'protocol_b') and value in ('pcp', 'pmp', 'upnp', 'none'):
-            return key, value
         if key == 'enrollment' and value == 'begin':
             return key, value
     return None
@@ -148,9 +137,7 @@ def passed(events, live):
     needed = ONLINE if live else OFFLINE
     if any(events.get(k) != 'pass' for k in needed) or 'interrupted' in events:
         return False
-    return not live or ('run' in events and events.get('enrollment') == 'begin' and
-                        all(events.get(k) in ('pcp', 'pmp', 'upnp')
-                            for k in ('protocol_a', 'protocol_b')))
+    return not live or ('run' in events and events.get('enrollment') == 'begin')
 
 
 def probe(binary, secrets, directory):
@@ -192,7 +179,7 @@ def probe(binary, secrets, directory):
             bad = False
             import select
             import time
-            deadline = time.monotonic() + (790 if live else 30)
+            deadline = time.monotonic() + (360 if live else 30)
             buf = bytearray()
             while True:
                 remaining = deadline - time.monotonic()
@@ -261,9 +248,9 @@ def main():
                      and ready.read_text() == fingerprint + ' ' + digest(binary))
         if mode == '--live':
             require(inspected, 'run_offline_check_first')
-            print('live_scope two_ephemeral_nodes_and_gateway', flush=True)
+            print('live_scope two_ephemeral_nodes', flush=True)
             probe(binary, secrets, temp)
-            print('live_verified check_admin_and_gateway', flush=True)
+            print('live_verified check_admin', flush=True)
         elif inspected:
             STAGE['snapshot'](repo)
             print('source_133 pass')
@@ -290,5 +277,5 @@ if __name__ == '__main__':
         print('blocked', str(error) if isinstance(error, Blocked) else
               'source_or_manifest_mismatch' if isinstance(error, ValueError) else 'local_execution_failed')
         if '--live' in sys.argv:
-            print('verify_both_devices_and_gateway_before_retry')
+            print('verify_both_devices_before_retry')
         sys.exit(2 if isinstance(error, Blocked) and str(error) != 'incomplete_or_failed' else 1)

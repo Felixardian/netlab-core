@@ -20,31 +20,24 @@ Blocked = m['Blocked']
 
 
 class Offline(unittest.TestCase):
-    def test_no_approval_no_live_work(self):
-        for env in ({}, {'TS134_APPROVE': '1'}, {'TS134_APPROVE': m['APPROVAL']}):
-            with self.assertRaises(Blocked):
-                authorize('--live', env)
+    def test_no_keys_no_live_work(self):
+        with self.assertRaises(Blocked):
+            authorize('--live', {})
 
     def test_missing_same_and_malformed(self):
         for a, b in (('', 'x'), ('x', ''), ('x', 'x'), ('x', 'y')):
             with self.assertRaises(Blocked):
-                authorize('--live', dict(TS134_APPROVE=m['APPROVAL'],
-                                         TS_AUTH_KEY_A=a, TS_AUTH_KEY_B=b))
+                authorize('--live', dict(TS_AUTH_KEY_A=a, TS_AUTH_KEY_B=b))
 
     def test_offline_never_accepts_credential_environment(self):
         for mode in ('--check', '--test'):
-            for k in m['KEYS'] + ('TS134_APPROVE',):
+            for k in m['KEYS']:
                 with self.assertRaises(Blocked):
                     authorize(mode, {k: 'not-a-credential'})
 
     def test_complete_scope_only_in_memory(self):
         # A shape-only synthetic value generated at runtime, never handed to a probe.
         env = {key: 'tskey-' + 'auth-' + secrets.token_hex(14) for key in m['KEYS']}
-        env.update(TS134_APPROVE=m['APPROVAL'])
-        for key in m['PARAMS']:
-            with self.assertRaises(Blocked):
-                authorize('--live', env.copy())
-            env[key] = 'example'
         env['UNRELATED'] = 'stripped'
         values = authorize('--live', env)
         self.assertEqual(set(env), {'UNRELATED'})
@@ -54,15 +47,14 @@ class Offline(unittest.TestCase):
     def test_no_arbitrary_output(self):
         for raw in (b'gate pass\n', b'complete  pass\n', b'complete pass\r\n',
                     b'run arbitrary\n', b'run ' + b'a' * 65 + b'\n', b'secret\n',
-                    b'protocol_b upnp\x80\n', b'complete fail\ncomplete pass\n'):
+                    b'gateway pass\n', b'complete fail\ncomplete pass\n'):
             self.assertIsNone(classify(raw, True))
         self.assertIsNone(classify(b'register_a pass\n', False))
         self.assertEqual(classify(b'dns_ba pass\n', True), ('dns_ba', 'pass'))
 
     def test_no_partial_or_skipped_success(self):
         status = {k: 'pass' for k in m['ONLINE']}
-        status.update(run='0123456789abcdef', enrollment='begin',
-                      protocol_a='pcp', protocol_b='pmp')
+        status.update(run='0123456789abcdef', enrollment='begin')
         self.assertTrue(passed(status, True))
         for key in status:
             partial = dict(status)
@@ -71,7 +63,6 @@ class Offline(unittest.TestCase):
         for key in m['ONLINE']:
             self.assertFalse(passed(dict(status, **{key: 'fail'}), True))
         self.assertFalse(passed(dict(status, interrupted='fail'), True))
-        self.assertFalse(passed(dict(status, protocol_b='none'), True))
 
     def test_configs_and_pins(self):
         stage = m['STAGE']
@@ -91,13 +82,14 @@ class Offline(unittest.TestCase):
             endpoints.append(ep)
         for k in ('hostname', 'state_directory', 'listen_port', 'tag'):
             self.assertNotEqual(endpoints[0][k], endpoints[1][k])
-        self.assertNotIn('exit_node', endpoints[1])
+        for ep in endpoints:
+            self.assertNotIn('exit_node', ep)
 
     def test_launcher_rejects_before_build_and_hides_inputs(self):
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch) / 'no-build'
             marker = secrets.token_hex(20)
-            for args, extras in [(['--live'], {}), (['--live'], {'TS134_APPROVE':m['APPROVAL']}),
+            for args, extras in [(['--live'], {}),
                                  ([], {'TS_AUTH_KEY_A':marker}), (['--check', marker],{})]:
                 env = dict(PATH='/usr/bin:/bin', TS134_WORK=str(work), **extras)
                 r = subprocess.run([str(HERE / 'run-mac.py'), *args], env=env, cwd=scratch,
@@ -163,9 +155,8 @@ os.write(int(os.environ['TS134_RESULT_FD']), b'parse_a pass\\nunexpected output\
             (cache/'checked').write_text('untrusted')
             # Pass mock strings only to the gate, never invoke a network client.
             values = {k:'tskey-'+'auth-'+secrets.token_hex(16) for k in m['KEYS']}
-            values.update({k:'example' for k in m['PARAMS']})
             env = dict(PATH='/usr/bin:/bin', NETLAB_CORE=str(repo), TS134_WORK=str(cache),
-                       TS134_APPROVE=m['APPROVAL'], **values)
+                       **values)
             result=subprocess.run([str(HERE/'run-mac.py'), '--live'], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
             self.assertEqual(result.returncode,2)

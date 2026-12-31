@@ -2,7 +2,9 @@
 // No logger, no config paths on argv, no subprocess with an enrollment environment.
 use endpoint::tailscale::{self as ts, TailscaleEndpoint as Endpoint, lab134 as lab};
 use singbox::Engine;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::os::fd::FromRawFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -38,45 +40,13 @@ fn random<const N: usize>() -> R<[u8; N]> {
 fn var(k: &str) -> R<String> {
     std::env::var(k).map_err(|_| ())
 }
-fn clean_name(s: &str) -> bool {
-    s.len() <= 253
-        && s.contains('.')
-        && s.parse::<IpAddr>().is_err()
-        && s.split('.').all(|v| {
-            !v.is_empty()
-                && v.len() <= 63
-                && !v.starts_with('-')
-                && !v.ends_with('-')
-                && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-}
-fn usable(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && a != 0
-        && a < 224
-        && !(a == 100 && (64..128).contains(&b))
-        && !(a == 198 && (b == 18 || b == 19))
-        && !(a == 192 && (b == 0 && c == 0 || b == 88 && c == 99))
-}
-
 struct Plan {
     keys: [String; 2],
     names: [String; 2],
-    gateway: Ipv4Addr,
-    exit: String,
-    host: String,
-    probe: Ipv4Addr,
-    expected: Ipv4Addr,
 }
 impl Plan {
     fn from_env() -> R<Self> {
-        require(
-            cfg!(target_os = "macos") && var("TS134_APPROVE")? == "REGISTER_PAIR_EXIT_AND_MAP",
-        )?;
+        require(cfg!(target_os = "macos"))?;
         let keys = [var("TS_AUTH_KEY_A")?, var("TS_AUTH_KEY_B")?];
         require(
             keys[0] != keys[1]
@@ -86,35 +56,10 @@ impl Plan {
                         && k.bytes().all(|c| c.is_ascii_graphic())
                 }),
         )?;
-        let gateway: Ipv4Addr = var("TS134_GATEWAY")?.parse().map_err(|_| ())?;
-        let host = var("TS134_PROBE_HOST")?;
-        let exit = var("TS134_EXIT_ID")?;
-        let probe = var("TS134_PROBE_IPV4")?.parse().map_err(|_| ())?;
-        let expected = var("TS134_EXPECT_IPV4")?.parse().map_err(|_| ())?;
-        require(
-            gateway.is_private()
-                && usable(probe)
-                && usable(expected)
-                && clean_name(&host)
-                && !exit.is_empty()
-                && exit.len() <= 128
-                && !exit.eq_ignore_ascii_case("auto")
-                && exit
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-        )?;
         let id = u64::from_ne_bytes(random()?);
         let names = ["a", "b"].map(|r| format!("ts134-{r}-{id:016x}"));
         event("run", &format!("{id:016x}"));
-        Ok(Self {
-            keys,
-            names,
-            gateway,
-            exit,
-            host,
-            probe,
-            expected,
-        })
+        Ok(Self { keys, names })
     }
 }
 fn prepare(mut plan: Option<&mut Plan>) -> R<[Arc<Engine>; 2]> {
@@ -136,20 +81,12 @@ fn prepare(mut plan: Option<&mut Plan>) -> R<[Arc<Engine>; 2]> {
                 && !o.accept_routes
                 && !o.advertise_exit_node
                 && !o.exit_node_allow_lan_access
-                && o.exit_node
-                    == if i == 0 {
-                        "batch134-exit-placeholder"
-                    } else {
-                        ""
-                    },
+                && o.exit_node.is_empty(),
         )?;
         event(["parse_a", "parse_b"][i], "pass");
         require(ts::preflight(o, &ep.dialer).is_err())?;
         if let Some(p) = plan.as_deref_mut() {
             o.hostname = p.names[i].clone();
-            if i == 0 {
-                o.exit_node = p.exit.clone();
-            }
             o.auth_key = std::mem::take(&mut p.keys[i]);
         } else {
             // This sentinel only reaches pure validation. No device can be constructed here.
@@ -305,101 +242,13 @@ fn verify_dns(reply: &dns::Message, id: u16, kind: u16, ip: IpAddr, fqdn: &str) 
                 .eq_ignore_ascii_case(fqdn),
     )
 }
-fn exit_route(a: &Endpoint, b: &Endpoint, p: &Plan) -> R {
-    let n = a.lab134_node().ok_or(())?;
-    let baseline = b.lab134_node().ok_or(())?;
-    let view = n.snapshot().ok_or(())?;
-    let id = Some(p.exit.as_str());
-    require(
-        view.exit.as_deref() == id
-            && n.exit().active.as_deref() == id
-            && view
-                .peers
-                .iter()
-                .any(|v| v.id == p.exit && v.online && v.offers_exit)
-            && n.route(p.probe.into()).as_deref() == id
-            && baseline.exit().active.is_none()
-            && baseline.route(p.probe.into()).is_none(),
-    )
-}
-
-fn body_size(header: &[u8]) -> R<usize> {
-    let mut fields = std::str::from_utf8(header).map_err(|_| ())?.split("\r\n");
-    let status = fields.next().ok_or(())?;
-    require(status.starts_with("HTTP/1.1 200 ") || status.starts_with("HTTP/1.0 200 "))?;
-    let mut size = None;
-    for line in fields.filter(|s| !s.is_empty()) {
-        let (key, val) = line.split_once(':').ok_or(())?;
-        require(
-            key.trim() == key
-                && !key.eq_ignore_ascii_case("transfer-encoding")
-                && !key.eq_ignore_ascii_case("content-encoding"),
-        )?;
-        if key.eq_ignore_ascii_case("content-length") {
-            let n = val.trim().parse::<usize>().map_err(|_| ())?;
-            require((7..=32).contains(&n) && size.is_none())?;
-            size = Some(n);
-        }
-    }
-    size.ok_or(())
-}
-
-// The user supplies one approved HTTPS IPv4 echo service. No redirect, proxy,
-// general URL, direct client fallback, authorization header or OS route change.
-async fn exit_proof(a: &Endpoint, b: &Endpoint, p: &Plan) -> R {
-    require(wait_for(30, || exit_route(a, b, p).is_ok()).await)?;
-    event("exit_route", "pass");
-    let dst = SocketAddr::new(p.probe.into(), 443);
-    let stream = a.dial_tcp_exit(dst, Some(&p.exit)).await.map_err(|_| ())?;
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| ())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let sni = rustls::pki_types::ServerName::try_from(p.host.clone()).map_err(|_| ())?;
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-        .connect(sni, stream)
-        .await
-        .map_err(|_| ())?;
-    require(
-        tls.get_ref()
-            .1
-            .alpn_protocol()
-            .is_none_or(|s| s == b"http/1.1"),
-    )?;
-    let req = format!(
-        "GET / HTTP/1.1\r\nHost: {}\r\nAccept: text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        p.host
-    );
-    tls.write_all(req.as_bytes()).await.map_err(|_| ())?;
-    tls.flush().await.map_err(|_| ())?;
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        require(header.len() < 8192)?;
-        header.push(tls.read_u8().await.map_err(|_| ())?);
-    }
-    let mut body = vec![0; body_size(&header)?];
-    tls.read_exact(&mut body).await.map_err(|_| ())?;
-    let seen = std::str::from_utf8(&body)
-        .map_err(|_| ())?
-        .trim()
-        .parse::<Ipv4Addr>()
-        .map_err(|_| ())?;
-    require(seen == p.expected)?;
-    exit_route(a, b, p)
-}
-
 async fn measured(name: &str, secs: u64, fut: impl std::future::Future<Output = R>) -> bool {
     record(
         name,
         matches!(timeout(Duration::from_secs(secs), fut).await, Ok(Ok(()))),
     )
 }
-async fn run(pair: &[Arc<Engine>; 2], p: &Plan) -> R {
+async fn run(pair: &[Arc<Engine>; 2]) -> R {
     // The ephemeral status and cleanup ticket must exist before testing data.
     let (ra, rb) = tokio::join!(join(&pair[0], 0), join(&pair[1], 1));
     record("register_a", ra.is_ok());
@@ -418,32 +267,11 @@ async fn run(pair: &[Arc<Engine>; 2], p: &Plan) -> R {
         ok &= measured(u, 20, udp(left, right)).await;
         ok &= measured(d, 12, dns_checks(engine, left, right)).await;
     }
-    ok &= measured("exit_https", 60, exit_proof(&a, &b, p)).await;
-    let _ = wait_for(30, || lab::state(0).0 && lab::state(1).0).await;
-    for i in 0..2 {
-        let (active, _, proto) = lab::state(i);
-        event(["protocol_a", "protocol_b"][i], proto);
-        ok &= record(["lease_a", "lease_b"][i], active);
-    }
-    ok &= record("distinct", lab::distinct());
-    if !ok {
-        return Err(());
-    }
-    // Nominal TTL 600 s. Wait for the actual reply to the scheduled refresh.
-    let _ = wait_for(340, || lab::state(0).1 && lab::state(1).1).await;
-    let renewed = record("renew_a", lab::state(0).1) & record("renew_b", lab::state(1).1);
-    require(renewed && lab::distinct() && peer(&a, &b).is_ok() && peer(&b, &a).is_ok())?;
-    exit_route(&a, &b, p)
+    require(ok && peer(&a, &b).is_ok() && peer(&b, &a).is_ok())
 }
 async fn finish(pair: &[Arc<Engine>; 2]) -> bool {
     lab::halt();
     let mut ok = record("workers", wait_for(14, lab::drained).await);
-    for i in 0..2 {
-        ok &= record(
-            ["delete_a", "delete_b"][i],
-            lab::release_ack(i) == Some(true),
-        );
-    }
     let close = async {
         tokio::join!(pair[0].close_endpoints(), pair[1].close_endpoints());
     };
@@ -470,19 +298,18 @@ async fn live(mut p: Plan) -> R {
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| ())?;
     let mut hangup = signal(SignalKind::hangup()).map_err(|_| ())?;
     let pair = prepare(Some(&mut p))?;
-    require(lab::init(p.gateway, p.names.clone()))?;
-    require(record("gateway", lab::gateway_matches()))?;
+    require(lab::init(p.names.clone()))?;
     event("enrollment", "begin");
     let mut job = tokio::spawn({
         let pair = pair.clone();
-        async move { run(&pair, &p).await }
+        async move { run(&pair).await }
     });
     let completed = tokio::select! {
         r=&mut job => Some(matches!(r,Ok(Ok(())))),
         _=interrupt.recv()=>None,
         _=terminate.recv()=>None,
         _=hangup.recv()=>None,
-        _=sleep(Duration::from_secs(700))=>None
+        _=sleep(Duration::from_secs(300))=>None
     };
     if completed.is_none() {
         event("interrupted", "fail");
@@ -545,47 +372,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn no_hostname_injection_and_no_private_probe() {
-        assert!(clean_name("echo.example.org"));
-        for s in [
-            "192.0.2.19",
-            "x\r\n.example",
-            "-a.example",
-            "q./b",
-            "a..b",
-            "x:3",
-            "a.b#p",
-        ] {
-            assert!(!clean_name(s));
-        }
-        for s in [
-            "192.0.2.19",
-            "127.0.0.1",
-            "100.64.0.4",
-            "172.31.12.9",
-            "169.254.66.2",
-            "192.168.1.1",
-            "224.0.0.1",
-            "0.0.0.0",
-        ] {
-            assert!(!usable(s.parse().unwrap()));
-        }
-    }
-    #[test]
-    fn no_redirect_smuggling_or_unbounded_body() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n";
-        assert_eq!(body_size(raw), Ok(12));
-        for r in [
-            "HTTP/1.1 302 Found\r\nContent-Length: 10",
-            "HTTP/1.1 200 OK\r\nContent-Length: 1048576",
-            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 10",
-            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked",
-        ] {
-            assert!(body_size(r.as_bytes()).is_err());
-        }
-    }
-
     #[tokio::test]
     async fn exact_tcp_transfer_and_no_false_success_on_close() {
         let (mut a, mut b) = tokio::io::duplex(31);
