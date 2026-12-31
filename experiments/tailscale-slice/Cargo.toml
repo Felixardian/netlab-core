@@ -9,15 +9,30 @@ rust-version = "1.92"
 license = "GPL-3.0-only"
 publish = false
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 tailscale = { version = "=0.8.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
-
 ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
+
+# Already in the 0.8.1 dependency graph. Only the CLI consumes these directly.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff = {version = "1", default-features = false}
+rand = "0.10"
+serde_json = "1"
+tracing = "0.1"
+ts_capabilityversion = "=0.8.1"
+ts_control = "=0.8.1"
+ts_control_serde = "=0.8.1"
+ts_http_util = "=0.8.1"
 
 [profile.release]
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# A worker panic must not abort the CLI before both expirations.
+panic = "unwind"

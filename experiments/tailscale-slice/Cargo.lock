@@ -2355,8 +2355,18 @@ dependencies = [
 name = "tailscale-slice"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
+ "jiff 1.1.1",
+ "rand 0.10.5",
+ "serde_json",
  "tailscale",
  "tokio",
+ "tracing",
+ "ts_capabilityversion",
+ "ts_control",
+ "ts_control_serde",
+ "ts_http_util",
  "ts_netstack_smoltcp",
 ]
 

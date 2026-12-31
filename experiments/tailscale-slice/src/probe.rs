@@ -1,5 +1,8 @@
 use crate::Result;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{Duration, Instant},
+};
 use tailscale::netstack::{TcpListener, TcpStream, UdpSocket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -15,11 +18,13 @@ pub async fn tcp<E>(
     connect: impl Future<Output = std::result::Result<TcpStream, E>>,
     src: IpAddr,
     dst: SocketAddr,
-) -> Result {
+) -> Result<Duration> {
+    let start = Instant::now();
     let (mut client, mut server) =
         tokio::try_join!(async { connect.await.map_err(|_| "TCP connect") }, async {
             listener.accept().await.map_err(|_| "TCP accept")
         })?;
+    let connected = start.elapsed();
     if client.local_addr().ip() != src
         || client.remote_addr() != dst
         || server.remote_addr() != client.local_addr()
@@ -47,7 +52,7 @@ pub async fn tcp<E>(
     if data != buf {
         return Err("TCP reply mismatch");
     }
-    Ok(())
+    Ok(connected)
 }
 
 pub async fn udp(client: UdpSocket, server: UdpSocket, src: SocketAddr, dst: SocketAddr) -> Result {
