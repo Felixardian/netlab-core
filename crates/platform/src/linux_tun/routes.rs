@@ -247,13 +247,7 @@ pub(super) fn build_rules(
         // sing-tun tun_linux.go rules: mark mode replaces the ordinary
         // rules. The fallback is separate from the input-mark priority.
         let (input, output, reset) = auto_redirect::effective_marks(options);
-        let mut mask = output;
-        for other in [input, reset] {
-            if other & mask == output {
-                let diff = other ^ output;
-                mask |= diff.isolate_lowest_one();
-            }
-        }
+        let mask = auto_redirect::MarkMasks::new((input, output, reset)).output;
         let output = format!("{output:#x}/{mask:#x}");
         let input = format!("{input:#x}");
         let fallback = match options.auto_redirect_iproute2_fallback_rule_index {

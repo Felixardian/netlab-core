@@ -30,8 +30,8 @@
 //!   peer traffic dial directly — upstream tsnet exposes no
 //!   hook for them (explicit deviation from official, whose
 //!   fork dials all three through the detour).
-//! - `system_interface`, `ssh_server` and `taildrop_directory`
-//!   are explicit start errors listing every unsupported
+//! - SSH service and inbox delivery use the sidecar capabilities. A
+//!   system interface still fails at startup, listing every unsupported
 //!   field at once; nothing is silently ignored. The beta.5
 //!   DERP fields (`derp_region`, `derp_servers`,
 //!   `disable_control_derp_servers`, `derp_dialer`,
@@ -120,7 +120,8 @@ mod tests {
         let mut bad = options();
         bad.system_interface = true;
         bad.ssh_server_enabled = true;
-        bad.taildrop_directory = "/tmp/drop".into();
+        bad.ssh_disable_pty = true;
+        bad.taildrop_directory = " ".into();
         bad.advertise_routes = vec!["0.0.0.0/0".into()];
         bad.advertise_exit_node = true;
         bad.exit_node = "peer".into();

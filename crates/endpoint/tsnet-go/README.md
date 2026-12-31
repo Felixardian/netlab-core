@@ -107,11 +107,17 @@ DNS transport. DNS exchanges go to MagicDNS
 
 - **No system interface**: `system_interface` (and
   name/mtu/gso) is a start error; the node is userspace-only.
-- **No SSH server / Taildrop receive**: `ssh_server` and
-  `taildrop_directory` are start errors; upstream tsnet
-  exposes neither sing-box SSH server semantics nor a
-  Taildrop receiving hook. The client side (SSH to a peer,
-  sending taildrop files) is implemented, see above.
+- **Inbound services** (batch 135). Build the current library together
+  with the CLI. ABI v1 advertises `ssh_server` and `taildrop_receive`.
+  SSH uses the SDK policy server and the executable's `be-child` dispatch.
+  Desktop Linux, macOS, FreeBSD and OpenBSD builds require enabled SDK
+  support. Individual PTY, SFTP or forwarding restrictions are rejected
+  before start. Do not substitute `ListenSSH` for the policy service.
+  The Taildrop worker drains authorized PeerAPI files via LocalAPI into
+  `taildrop_directory` (default `Taildrop`), with no replacement of existing
+  files. Use a dedicated private directory on a filesystem supporting
+  hard links and directory sync. No platform notifications or inbox RPC
+  subscriptions. See `docs/batch135.md` for offline verification limits.
 - **Detour scope**: `detour`/`domain_resolver` apply to
   control-plane dials via `SystemDial`. DERP and WireGuard
   peer traffic dial directly; upstream tsnet has no hook

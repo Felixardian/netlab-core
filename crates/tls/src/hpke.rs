@@ -581,23 +581,35 @@ pub fn hpke_open(
     ciphertext: &[u8],
     secret_key: &[u8],
 ) -> Result<Vec<u8>, common::CoreError> {
-    kem_kdf(kem_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
-    check_kdf(kdf_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
-    check_aead(aead_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
-    let suite = HpkeImpl {
+    hpke_opener(kem_id, kdf_id, aead_id, enc, info, secret_key)?
+        .open(aad, ciphertext)
+        .map_err(|e| common::msg(format!("hpke open: {e}")))
+}
+
+/// One per handshake. RFC 9849 CH2 reuses the CH1 context and next sequence.
+pub(crate) fn hpke_opener(
+    kem_id: u16,
+    kdf_id: u16,
+    aead_id: u16,
+    enc: &[u8],
+    info: &[u8],
+    secret_key: &[u8],
+) -> Result<Box<dyn HpkeOpener>, common::CoreError> {
+    let err = |e| common::msg(format!("hpke open: {e}"));
+    kem_kdf(kem_id).map_err(err)?;
+    check_kdf(kdf_id).map_err(err)?;
+    check_aead(aead_id).map_err(err)?;
+    HpkeImpl {
         kem_id,
         kdf_id,
         aead_id,
-    };
-    suite
-        .open(
-            &EncapsulatedSecret(enc.to_vec()),
-            info,
-            aad,
-            ciphertext,
-            &HpkePrivateKey::from(secret_key.to_vec()),
-        )
-        .map_err(|e| common::msg(format!("hpke open: {e}")))
+    }
+    .setup_opener(
+        &EncapsulatedSecret(enc.to_vec()),
+        info,
+        &HpkePrivateKey::from(secret_key.to_vec()),
+    )
+    .map_err(err)
 }
 
 /// Deterministic seal for tests that must know `enc`

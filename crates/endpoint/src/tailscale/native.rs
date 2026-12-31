@@ -66,6 +66,12 @@ fn preflight(
 ) -> Result<String, CoreError> {
     let mut errors = capability_problems(options);
     errors.extend(dialer_problems(dialer));
+    if options.ssh_server_enabled {
+        errors.push("ssh_server: native endpoint lacks tailssh policy support".into());
+    }
+    if !options.taildrop_directory.is_empty() {
+        errors.push("taildrop_directory: native endpoint lacks PeerAPI inbox".into());
+    }
     for (set, name) in [
         (!cfg!(unix), "host socket protection on this platform"),
         (options.detour.is_some(), "detour"),
@@ -478,6 +484,17 @@ mod tests {
         };
         (**ts).clone()
     }
+    #[test]
+    fn batch135_native_services_fail_before_start() {
+        let opts = parse(
+            r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":true,"taildrop_directory":"inbox"}]}"#,
+        );
+        let err = preflight(&opts, &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ssh_server") && err.contains("taildrop_directory"));
+    }
+
     #[test]
     fn ref1nd_json_defaults_lists_and_inner_resolver() {
         let json = r#"{"endpoints":[{"tag":"ts","type":"tailscale","hostname":"lab",

@@ -480,8 +480,8 @@ pub(crate) fn client_sni(tls: &TlsOptions, server: &str) -> Option<String> {
 }
 
 /// Limited TLS 1.2 full handshake on the existing handwritten TCP path.
-/// Only these two fixed hellos have matching wire profiles for this ALPN.
-/// Keep default ALPN, version-limited profiles and special transports separate.
+/// Preserve default hook selection on unconstrained profiles. An explicit
+/// TLS 1.2 cap, or explicit HTTP ALPN, selects the dual-capable implementation.
 pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
     tls.utls
         .as_ref()
@@ -491,9 +491,13 @@ pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
         && !tls.kernel_rx
         && !tls.reality.as_ref().is_some_and(|r| r.enabled)
         && !tls.ech.as_ref().is_some_and(|e| e.enabled)
-        && tls.alpn == ["http/1.1"]
+        && (tls.max_version == "1.2" || !tls.alpn.is_empty())
+        && tls
+            .alpn
+            .iter()
+            .all(|s| matches!(s.as_str(), "http/1.1" | "h2"))
         && matches!(tls.min_version.as_str(), "" | "1.2")
-        && matches!(tls.max_version.as_str(), "" | "1.3")
+        && matches!(tls.max_version.as_str(), "" | "1.2" | "1.3")
 }
 
 /// Trust and identity restrictions for verified static uTLS ECH.
@@ -825,7 +829,8 @@ pub(crate) fn resolve_for_handshake(
         if client_sni(tls, server).is_some_and(|s| s.len() > u16::MAX as usize - 5) {
             problems.push("oversized ClientHello server name".into());
         }
-        if versions.max.is_some_and(|max| max < TlsVersion::V13) {
+        if versions.max.is_some_and(|max| max < TlsVersion::V13) && !handwritten_tls12(tls, vision)
+        {
             problems.push(format!(
                 "max_version {} with {} backend (TLS 1.3 only; fingerprint/reality/vision cannot move to another backend)",
                 versions.max.unwrap().label(),
@@ -1112,7 +1117,13 @@ mod tests {
                     assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
                     let mut only12 = tls.clone();
                     only12.max_version = "1.2".into();
-                    assert!(resolve_tcp(&only12).is_err());
+                    if matches!(name, "firefox" | "safari") {
+                        let cap = resolve_tcp(&only12).unwrap();
+                        assert_eq!(cap.offered_versions, [TlsVersion::V12]);
+                        assert_eq!(cap.verify_policy, policy);
+                    } else {
+                        assert!(resolve_tcp(&only12).is_err());
+                    }
                     assert_eq!(
                         resolve(&tls, "example.com", &ResolveContext::tcp(true))
                             .unwrap()
@@ -1301,10 +1312,22 @@ mod tests {
     }
 
     #[test]
-    fn custom_tls13_max_12_errors_instead_of_negotiating_13() {
+    fn custom_max_12_never_negotiates_13() {
         // The pre-dispatch bug: utls + max_version 1.2 silently
         // negotiated TLS 1.3 on the hand-written path.
         let mut options = utls("firefox");
+        options.max_version = "1.2".into();
+        let cap = resolve_tcp(&options).unwrap();
+        assert_eq!(cap.offered_versions, [TlsVersion::V12]);
+        assert!(cap
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: None,
+                verification: VerificationOutcome::Verified
+            })
+            .is_err());
+        let mut options = utls("chrome");
         options.max_version = "1.2".into();
         let err = resolve_tcp(&options).unwrap_err().to_string();
         assert!(err.contains("max_version 1.2"), "{err}");
@@ -1631,9 +1654,11 @@ mod tests {
         assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
         // 1.3/1.3 allow.
         assert!(case("1.3", "1.3").is_ok());
-        // 1.2/1.2 reject on the tls13 path (max 1.2 must
-        // never negotiate 1.3); rustls accepts the same range.
-        assert!(case("1.2", "1.2").is_err());
+        // A TLS 1.2 cap excludes 1.3 on both paths.
+        assert_eq!(
+            case("1.2", "1.2").unwrap().offered_versions,
+            [TlsVersion::V12]
+        );
         assert_eq!(
             resolve_tcp(&tls("1.2", "1.2")).unwrap().offered_versions,
             [TlsVersion::V12]
@@ -1758,8 +1783,8 @@ mod tests {
                 name: "utls max1.2",
                 options: utls_max12,
                 vision: false,
-                backend: None,
-                offered: &[],
+                backend: Some(TlsBackend::CustomTls13),
+                offered: &[TlsVersion::V12],
             },
             Row {
                 name: "fingerprint+ech",

@@ -370,9 +370,10 @@ fn endpoint_device_fields_validation() {
 
 #[tokio::test]
 async fn tailscale_start_errors_explicitly() {
-    // Unsupported fields list all at once before the sidecar
-    // library is even looked for (system_interface / ssh /
-    // taildrop have no upstream tsnet equivalent).
+    // system_interface is still unsupported and errors before
+    // the sidecar library is even looked for. ssh_server and
+    // taildrop are served by the Go sidecar (batch 135), so
+    // they no longer appear in the unsupported list.
     let engine = Engine::new(
         option::parse(
             r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
@@ -382,9 +383,8 @@ async fn tailscale_start_errors_explicitly() {
         .unwrap(),
     );
     let err = engine.start_endpoints().await.unwrap_err().to_string();
-    for want in ["system_interface", "ssh_server", "taildrop_directory"] {
-        assert!(err.contains(want), "missing {want} in {err}");
-    }
+    assert!(err.contains("system_interface"), "{err}");
+    assert!(!err.contains("ssh_server"), "{err}");
     // Without the sidecar library the start error names the
     // env override and the paths tried (skipped when a real
     // or mock library is configured for this test run).

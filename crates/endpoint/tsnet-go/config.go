@@ -38,6 +38,8 @@ import (
 // TailscaleEndpointOptions as mapped by the Rust host, plus
 // the host callback for the control-plane system dialer.
 type startConfig struct {
+	SSHServer              bool     `json:"ssh_server"`
+	TaildropDirectory      string   `json:"taildrop_directory"`
 	StateDirectory         string   `json:"state_directory"`
 	AuthKey                string   `json:"auth_key"`
 	ControlURL             string   `json:"control_url"`
@@ -107,6 +109,11 @@ func (d *nestedDialer) nonEmpty() bool {
 
 func (c *startConfig) validate() error {
 	var problems []string
+	if c.SSHServer {
+		if err := checkSSH(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
 	// Official conflict rules first (protocol/tailscale/
 	// endpoint.go NewEndpoint), then the explicit tsnet
 	// capability rejection; mirrors the Rust host.

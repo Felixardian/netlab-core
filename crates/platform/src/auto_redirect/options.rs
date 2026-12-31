@@ -50,3 +50,38 @@ pub fn dns_servers(options: &TunOptions) -> (Option<IpAddr>, Option<IpAddr>) {
         servers.into_iter().find(IpAddr::is_ipv6),
     )
 }
+
+/// Linux sing-tun configureMarks, without the optional TPROXY allocation.
+/// Only output uses a mask on packets. Conntrack has a distinct namespace.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkMasks {
+    pub(crate) output: u32,
+    pub(crate) connection: u32,
+}
+
+impl MarkMasks {
+    pub(crate) fn new((input, output, reset): (u32, u32, u32)) -> Self {
+        let mut mask = output;
+        for other in [input, reset] {
+            if other & mask == output {
+                mask |= (other ^ output).isolate_lowest_one();
+            }
+        }
+        Self {
+            output: mask,
+            connection: input | output,
+        }
+    }
+    pub(crate) fn merge_output(self, previous: u32, output: u32) -> u32 {
+        (previous & !self.output) | output
+    }
+    pub(crate) fn ct_set(self, value: u32) -> String {
+        format!(
+            "ct mark set (ct mark & {:#x}) | {value:#x}",
+            !self.connection
+        )
+    }
+    pub(crate) fn ct_is(self, value: u32) -> String {
+        format!("ct mark & {:#x} == {value:#x}", self.connection)
+    }
+}

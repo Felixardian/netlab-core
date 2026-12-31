@@ -24,6 +24,7 @@ pub(super) struct Sidecar {
     // c-shared library is not supported by the Go runtime.
     pub(super) _lib: *mut c_void,
     pub(super) version: FnVersion,
+    ssh_child: Option<FnStart>,
     pub(super) start: FnStart,
     pub(super) status: FnHandle,
     pub(super) dial: FnHandleReq,
@@ -146,6 +147,7 @@ impl Sidecar {
             path: path.to_path_buf(),
             _lib: lib,
             version: symbol!("SbTsnetVersion", FnVersion),
+            ssh_child: optional_symbol!("SbTsnetSSHChild", FnStart),
             start: symbol!("SbTsnetStart", FnStart),
             status: symbol!("SbTsnetStatus", FnHandle),
             dial: symbol!("SbTsnetDial", FnHandleReq),
@@ -721,6 +723,93 @@ impl adapter::Endpoint for ExitNodeEndpoint {
     }
 }
 
+// The SDK re-execs os.Executable() for its audited session helpers.
+// An embedding host must actually implement this dispatch to enable SSH.
+static SSH_HELPERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call once at executable entry, before starting an async runtime.
+/// A helper invocation must exit immediately with the returned status.
+pub fn tsnet_cli_entry(args: &[String]) -> Option<std::process::ExitCode> {
+    use std::process::ExitCode;
+    if args.first().map(String::as_str) != Some("be-child") {
+        SSH_HELPERS.store(true, std::sync::atomic::Ordering::Release);
+        return None;
+    }
+    if !matches!(
+        args.get(1).map(String::as_str),
+        Some("ssh" | "sftp" | "ssh-monitor" | "ssh-fwd")
+    ) {
+        return Some(ExitCode::FAILURE);
+    }
+    let run = || -> Result<(), CoreError> {
+        let sidecar = load_sidecar()?;
+        let child = sidecar
+            .ssh_child
+            .ok_or_else(|| msg("missing SSH child handler"))?;
+        let request = CString::new(json!(&args[1..]).to_string())
+            .map_err(|_| msg("bad helper parameters"))?;
+        sidecar
+            .take_reply(unsafe { child(request.as_ptr()) })
+            .map_err(msg)?;
+        Ok(())
+    };
+    Some(if run().is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn service_preflight(
+    options: &TailscaleOptions,
+    version: &Value,
+    has_child: bool,
+) -> Result<(), CoreError> {
+    let mut problems = vec![];
+    if options.ssh_server_enabled && (!has_child || version["ssh_server"] != true) {
+        problems.push(
+            "ssh_server requires a policy-capable tsnet sidecar and executable SSH helper support",
+        );
+    }
+    if !options.taildrop_directory.is_empty() && version["taildrop_receive"] != true {
+        problems.push("taildrop_directory requires tsnet Taildrop receive support");
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(msg(problems.join("; ")))
+    }
+}
+
+#[test]
+fn batch135_services_gate_old_and_partial_hosts() {
+    let options = TailscaleOptions {
+        ssh_server_enabled: true,
+        taildrop_directory: "inbox".into(),
+        ..Default::default()
+    };
+    let config = sidecar_config(&options, None).unwrap();
+    assert_eq!(config["ssh_server"], true);
+    assert_eq!(config["taildrop_directory"], "inbox");
+    let old = json!({"abi":1});
+    let new = json!({"abi":1,"ssh_server":true,"taildrop_receive":true});
+    let err = service_preflight(&options, &old, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ssh_server") && err.contains("taildrop_directory"));
+    assert!(service_preflight(&options, &new, false).is_err());
+    service_preflight(&options, &new, true).unwrap();
+    service_preflight(&TailscaleOptions::default(), &old, false).unwrap();
+    assert_eq!(
+        sidecar_config(&TailscaleOptions::default(), None).unwrap()["taildrop_directory"],
+        "Taildrop"
+    );
+    assert_eq!(
+        tsnet_cli_entry(&["be-child".into(), "invalid".into()]),
+        Some(std::process::ExitCode::FAILURE)
+    );
+}
+
 /// Start the endpoint: load the sidecar, start the tsnet
 /// node, register the inbound fallback forwarder. Start does
 /// not block on authentication (official endpoint start does
@@ -745,6 +834,12 @@ pub(super) async fn start_go(
         .await
         .map_err(|e| msg(format!("tailscale sidecar load task: {e}")))??;
 
+    let version = sidecar.call0(sidecar.version).map_err(msg)?;
+    service_preflight(
+        &options,
+        &version,
+        sidecar.ssh_child.is_some() && SSH_HELPERS.load(std::sync::atomic::Ordering::Acquire),
+    )?;
     let mut tasks: Vec<tokio::task::AbortHandle> = Vec::new();
 
     // Control-plane system dial callback (detour /
@@ -836,12 +931,18 @@ pub(super) async fn start_go(
         None
     };
 
-    let config = sidecar_config(
+    let mut config = sidecar_config(
         &options,
         system_dial
             .as_ref()
             .map(|(callback, token)| (callback.as_str(), token.as_str())),
     )?;
+    if version["taildrop_receive"] != true {
+        config.as_object_mut().unwrap().remove("taildrop_directory");
+    }
+    if version.get("ssh_server").is_none() {
+        config.as_object_mut().unwrap().remove("ssh_server");
+    }
     let start_sidecar = sidecar.clone();
     let reply = match tokio::task::spawn_blocking(move || start_sidecar.call_start(&config)).await {
         Ok(Ok(reply)) => reply,

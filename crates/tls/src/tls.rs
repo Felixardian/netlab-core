@@ -383,7 +383,7 @@ mod dispatch_tests {
         }
         // Pre-handshake errors write nothing: utls max 1.2 and
         // fingerprint+ECH fail at resolve, before any byte.
-        let mut options = utls("firefox");
+        let mut options = utls("chrome");
         options.max_version = "1.2".into();
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         assert!(tls_wrap(Box::pin(client_io), &options, "localhost")

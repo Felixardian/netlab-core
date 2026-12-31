@@ -13,7 +13,18 @@ pub(crate) async fn tls13_server_accept(
     hello_message: Vec<u8>,
     hello: HelloParts,
     mode: ServerMode,
+    context: Option<EchContext>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    let (hello_message, hello, retried) =
+        match retry::negotiate(&mut stream, tls, hello_message, hello, &mode, context).await {
+            Ok(result) => result,
+            Err(e) => {
+                if let Some(alert) = e.alert {
+                    send_alert(&mut stream, alert).await;
+                }
+                return Err(e.error);
+            }
+        };
     let flight =
         match build_server_flight(tls, default_alpn, &hello_message, &hello, &mode, &[], false) {
             Ok(flight) => flight,
@@ -29,7 +40,9 @@ pub(crate) async fn tls13_server_accept(
     let mut out = vec![HANDSHAKE, 0x03, 0x03];
     out.extend_from_slice(&(flight.server_hello.len() as u16).to_be_bytes());
     out.extend_from_slice(&flight.server_hello);
-    out.extend_from_slice(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1]);
+    if !retried {
+        out.extend_from_slice(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1]);
+    }
     let server_key = suite.expand_label(&flight.server_hs, "key", &[], suite.key_len());
     let server_iv = suite.expand_label(&flight.server_hs, "iv", &[], 12);
     for (server_seq, chunk) in flight.flight.chunks(16 * 1024 - 64).enumerate() {
@@ -236,8 +249,8 @@ pub(crate) async fn tls13_accept_outer(
             .await
             .map_err(|e| msg(format!("tls: read ClientHello: {e}")))?;
         let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if len > 64 * 1024 {
-            return Err(msg("tls: ClientHello record too large"));
+        if header[0] == HANDSHAKE && (len == 0 || len > 16384) {
+            return Err(msg("tls: invalid ClientHello record size"));
         }
         let mut payload = vec![0u8; len];
         stream
@@ -252,8 +265,10 @@ pub(crate) async fn tls13_accept_outer(
         message.extend_from_slice(&payload);
         if message.len() >= 4 {
             let body_len = u32::from_be_bytes([0, message[1], message[2], message[3]]) as usize;
-            if message.len() >= 4 + body_len {
-                message.truncate(4 + body_len);
+            if body_len + 4 > 256 * 1024 || message.len() > 4 + body_len {
+                return Err(msg("tls: oversized or trailing ClientHello data"));
+            }
+            if message.len() == 4 + body_len {
                 break;
             }
         }
@@ -283,8 +298,10 @@ pub(crate) async fn tls13_accept_outer(
         .await;
     };
     if tls.ech_enabled {
+        let mut context = None;
         if let Some((inner_message, inner)) =
-            decrypt_ech(&message, &outer, &keys).map_err(|e| e.error)?
+            decrypt_with_context(&message, &outer, &keys, None, &mut context)
+                .map_err(|e| e.error)?
         {
             return tls13_server_accept(
                 stream,
@@ -293,6 +310,7 @@ pub(crate) async fn tls13_accept_outer(
                 inner_message,
                 inner,
                 ServerMode::EchAccepted,
+                context,
             )
             .await;
         }
@@ -316,13 +334,22 @@ pub(crate) async fn tls13_accept_outer(
                 ServerMode::EchRejected {
                     retry_configs: ech_config_list(&keys),
                 },
+                None,
             )
             .await;
         }
     }
     if kernel {
-        return tls13_server_accept(stream, tls, default_alpn, message, outer, ServerMode::Plain)
-            .await;
+        return tls13_server_accept(
+            stream,
+            tls,
+            default_alpn,
+            message,
+            outer,
+            ServerMode::Plain,
+            None,
+        )
+        .await;
     }
     // No ECH offer (or a pre-1.3 hello): rustls, verbatim.
     let config = crate::tls::tls_server_config(tls, default_alpn)?;

@@ -319,7 +319,15 @@ pub(crate) fn nfqueue_loop(
                 output_mark,
                 reset_mark,
             );
-            for (id, _) in queued {
+            for (id, previous) in queued {
+                // Coalesced packets may carry different unrelated mark bits.
+                let mark = mark.map(|value| {
+                    if value == output_mark {
+                        MarkMasks::new(marks).merge_output(previous, value)
+                    } else {
+                        value
+                    }
+                });
                 socket.verdict(queue, id, verdict, mark);
             }
         }
@@ -396,7 +404,12 @@ pub(crate) fn nfqueue_loop(
             // iptables address filter (route_*_set has no
             // ipset): filtered destinations bypass.
             if repeat_on_accept && !filter.read().unwrap().allow(packet.destination.ip()) {
-                socket.verdict(queue, id, NF_REPEAT, Some(output_mark));
+                socket.verdict(
+                    queue,
+                    id,
+                    NF_REPEAT,
+                    Some(MarkMasks::new(marks).merge_output(mark, output_mark)),
+                );
                 continue;
             }
             let key: FlowKey = (packet.protocol, packet.source, packet.destination);

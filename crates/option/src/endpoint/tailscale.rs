@@ -71,6 +71,12 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         on_demand: get_bool(obj, "on_demand"),
         ..Default::default()
     };
+    if obj
+        .get("taildrop_directory")
+        .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        problems.push("tailscale.taildrop_directory must be a string".into());
+    }
     parse_device_common(
         obj,
         what,
@@ -253,6 +259,21 @@ fn parse_nested_dialer(
 #[cfg(test)]
 mod batch116_ssh {
     use super::*;
+
+    #[test]
+    fn batch135_service_json() {
+        for ssh in [serde_json::json!(true), serde_json::json!({"enabled":true})] {
+            let cfg = serde_json::json!({"type":"tailscale","ssh_server":ssh,"taildrop_directory":"drop"});
+            let options = parse_tailscale(cfg.as_object().unwrap()).unwrap();
+            assert!(options.ssh_server_enabled);
+            assert_eq!(options.taildrop_directory, "drop");
+        }
+        let bad = serde_json::json!({"type":"tailscale","ssh_server":{"disable_sftp":1},"taildrop_directory":false});
+        let error = parse_tailscale(bad.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disable_sftp") && error.contains("taildrop_directory"));
+    }
 
     #[test]
     fn strict_switches() {

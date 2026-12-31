@@ -18,11 +18,7 @@
 //! Deviations, stated explicitly:
 //! - The separate priority-1 connected route table of redirect_route_linux.go
 //!   is not implemented.
-//! - Netfilter still compares exact marks. Linux policy routing masks the output mark.
-//!   Conntrack marks carry the verdict to later packets of a
-//!   flow instead of re-queueing them.
-//! - DNS hijack DNAT (nft) covers UDP; TCP DNS is judged and
-//!   redirected, the L4 hijack-dns rule decides. The
+//! - Masked output/conntrack marks and TCP + UDP DNS DNAT. The
 //!   iptables DNS source check approximates
 //!   `isIPTablesDNSHijackSource` with loopback / link-local /
 //!   private / tun-prefix sources.
@@ -70,3 +66,6 @@ pub use run_helpers::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+include!("rule_tests.rs");
