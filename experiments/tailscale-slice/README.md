@@ -1,6 +1,6 @@
-# Tailscale Rust 探针 · 第 120 批
+# Tailscale Rust 探针 · 第 121 批
 
-独立 Cargo 工作区，根工作区 CI 不会运行本目录。默认只做内存 TCP/UDP 往返。真连已经证明能注册、交换数据并逐端过期，原版依赖在关闭时仍会 panic。详见仓根 `docs/batch120-tailscale.md`。这里没有改动主仓 endpoint 或 Go 侧车。
+独立 Cargo 工作区。默认只做内存 TCP/UDP 往返。关闭补丁经本地路径覆盖生效，详见 [fork 来源和差异](forks/README.md)。持久身份只供显式调用的 Unix 实验 API 使用。双端真连仍为纯内存临时身份。主仓与 Go 侧车均不依赖本实验。
 
 ## 无凭据复核
 
@@ -13,21 +13,32 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked --bin tailscale-slice --example runtime
 "${CARGO_TARGET_DIR:-target}/release/tailscale-slice" --mock
-python3 upstream/check_shutdown.py
+SLICE_BUILD_TIMEOUT=5400 python3 upstream/check_shutdown.py
 ```
 
 - 无参数或 `--mock` 通过 `piped_pair` 连接两套内存栈，5 秒限时，不创建 Device。TCP 校验四元组和双向 4096 字节，UDP 校验两种长度的完整报文、地址与端口。
-- 最后一条需要 Git、Python 3.9+、Rust 和本机 Cargo 缓存。脚本核验两个锁定发布包的 SHA-256，在临时目录分别构建原版、候选版。仅在临时副本内接入 `actor_cases.rs` 和路径依赖。若没有缓存，可先在无凭据环境运行上面的构建。脚本没有控制面访问、注册或注销动作。
-- 观察值 `sites` 是位掩码，1、2、4 分别指 kameo 锁定版 `src/error.rs` 第 186、308、305 行，8 为其他位置。原版的异常是预期对照。补丁版要求零异常，正常请求和迟到的注册须成功，缺失、退出与容量不足须返回相应错误。两个版本都会检查 CLI 能否编译。补丁在 `upstream/shutdown.patch`，默认构建仍使用未改的发布包。
+- 最后一条需要 Git、Python 3.9+、Rust 和本机 Cargo 缓存。脚本核验两个锁定发布包的 SHA-256，在临时目录分别构建原版、候选版。脚本还校验本地 fork 和依赖树。只在临时副本内注入 `actor_cases.rs`。冷缓存需另行获取两个原始 .crate 归档，路径依赖构建不会下载它们。脚本没有控制面访问、注册或注销动作。
+- 观察值 `sites` 是位掩码，1、2、4 分别指 kameo 锁定版 `src/error.rs` 第 186、308、305 行，8 为其他位置。原版的异常是预期对照。补丁版要求零异常，正常请求和迟到的注册须成功，缺失、退出与容量不足须返回相应错误。两个版本都会检查 CLI 能否编译。补丁版额外验证并发停止、超时取消、等待中注册表退出、回复一致性及弱引用释放。
+
+## 持久身份的宿主契约
+
+在可信父目录下为每个实例分配独立目录。宿主在安全存储中保管每目录独立的随机 32 字节包裹密钥，通过内存传递，不能用登录授权材料代替。不得将它与快照放在同一目录。此处没有接入平台密钥库。Unix 以外平台不导出该模块。
+
+1. 首次显式调用 `Identity::create`，重启只能 `resume`。保持独占租约直到 Device 已停止。文件锁覆盖整个使用期，持久化走同目录加密暂存、文件同步、原子改名和目录同步。目录与普通文件分别要求属主权限 0700 和 0600。错误密钥、损坏快照或不安全路径均拒绝打开，不自动重置。
+2. `begin` 取出持久 Config 以便注册。按单一在途会话顺序输入已验证的 `registration` 回复和 `self_map`，只能在 `access` 成功后转发。重启总要重新核验授权，不能复用旧授权结果。宿主须在截止时间再次检查，失效时阻断流量、关闭 Device 并丢弃旧 Config。断线时调用 `stop`，普通离线不发注销。
+3. 过期持久化后仅允许显式 `rotate_expired_node`，保留机器和网络锁身份，替换节点并重新授权。确认撤销调用 `revoke`，落盘无可用身份的终态。拒绝、登录提示及网络错误不能单独证明撤销。写入失败的租约禁止复用。
+4. 包含完整有效认证的暂存记录可恢复提交。部分写入且旧记录完整时退回旧记录并强制重新授权。无法验证主记录时拒绝覆盖。应用须保证父目录可信且密钥稳定。此格式没有外部防回滚计数器，不能防御整目录恢复旧备份。控制端持续撤权订阅、平台托管和按需重认证仍需宿主接入。
+
+`src/identity/tests.rs` 使用一次性离线身份和匿名管道，实际强杀子进程，验证运行中、写入中、同步后及提交后的恢复。没有给持久身份注册真实节点。
 
 ## 仅在另获授权时真连
 
-本批一对名额已用完。以后新授权应使用允许两台临时设备互访的隔离测试网络。先无凭据构建，再由安全的环境注入器只给已构建的命令行进程提供 `TS_AUTH_KEY`，参数为 `--live`。不使用命令行密钥、文件、shell 回显、core dump 或通用调试日志。无凭据、额外参数、需交互、超时、注销缺确认或 panic 都会非零退出。禁止在带密钥的环境里启动 Cargo、打包或测试。
+每次运行都需要单独授权。新授权应使用允许两台临时设备互访的隔离测试网络。先无凭据构建，再由安全的环境注入器只给已构建的命令行进程提供 `TS_AUTH_KEY`，参数为 `--live`。不使用命令行密钥、文件、shell 回显、core dump 或通用调试日志。无凭据、额外参数、需交互、超时、注销缺确认或 panic 都会非零退出。禁止在带密钥的环境里启动 Cargo、打包或测试。
 
 - 每端独立内存身份、随机临时主机标识、官方控制面。要求双向核验节点公钥及获址，TCP/UDP 服务端端口 43120，UDP 客户端端口 43119。注册与自视图共用每端 45 秒，互见、TCP、UDP 各 45 秒。
 - 每个已返回的 Device 尝试 5 秒关闭。已确认授权的端点独立等待 400 毫秒观察后台任务，再限时 20 秒发起不带授权密钥的过期请求。首端结束后可由另端观察最多 12 秒。仅明确过期且无错误、无登录跳转算成功。未拿到授权回执、进程被强杀、断网等情况需另核管理端，不能从本地关闭推断远端状态。
-- 默认打印固定阶段和异常分类。可选 `TS_SLICE_METRICS=1` 输出匿名 JSON。时间均为微秒，注册和自视图从同一时刻累计。控制掩码 1/2/4/8/16/32 依次表示 TCP 失败、TCP 成功、TLS 失败、开始 Noise 升级、HTTP/2 建立、收到注册响应。路径掩码 1/2/4/8 表示出站 UDP、出站 DERP、入站 UDP、入站 DERP。观测按时间窗聚合，无法证明某个包的路径。行号绑定 0.8.1，升级需重审。
-- 生产替换仍被关闭问题和 Android 真机验证阻塞。仅 CLI 进程安装全局 hook。不要将其复制到宿主。release 使用 unwind，若外部强制 abort，CLI 拒绝真连。
+- 默认打印固定阶段和异常分类。第 121 批真连后增加每阶段首个未分类异常的固定来源标签和行号，来源表外统一输出 `unlisted`，不输出实际路径。可选 `TS_SLICE_METRICS=1` 输出匿名 JSON。时间均为微秒，注册和自视图从同一时刻累计。控制掩码 1/2/4/8/16/32 依次表示 TCP 失败、TCP 成功、TLS 失败、开始 Noise 升级、HTTP/2 建立、收到注册响应。路径掩码 1/2/4/8 表示出站 UDP、出站 DERP、入站 UDP、入站 DERP。观测按时间窗聚合，无法证明某个包的路径。行号绑定 0.8.1，升级需重审。
+- 实验不放行生产替换。Android 见 [接口设计](android/UNDERLAY.md)。仅 CLI 进程安装全局 hook。不要将其复制到宿主。release 使用 unwind，若外部强制 abort，CLI 拒绝真连。
 
 ## Android arm64 离线 APK
 
@@ -56,4 +67,4 @@ APK 仅装入离线 JNI 库和界面，无网络或 VPN 权限。JNI 返回 0 �
 
 ## 来源
 
-[锁定的 Tailscale Rust 发布源码](https://github.com/tailscale/tailscale-rs/tree/b6775217e8b2180dea9cc1c5dc55b117505de6ca) 与 [Kameo 对应提交](https://github.com/tqwewe/kameo/tree/9a35f4b9e73792d0e9057df6180d41df615d46dd)。上游声明见 `upstream/LICENSE`、`upstream/PATENTS` 和 Kameo 发布包的 MIT 或 Apache-2.0 许可。实验沿用主仓 GPL-3.0-only，未打包依赖源码树。
+[锁定的 Tailscale Rust 发布源码](https://github.com/tailscale/tailscale-rs/tree/b6775217e8b2180dea9cc1c5dc55b117505de6ca) 与 [Kameo 对应提交](https://github.com/tqwewe/kameo/tree/9a35f4b9e73792d0e9057df6180d41df615d46dd)。上游声明见 `upstream/LICENSE`、`upstream/PATENTS` 和 Kameo 发布包的 MIT 或 Apache-2.0 许可。实验沿用主仓 GPL-3.0-only。两份本地依赖的许可与差异见 `forks/README.md`。

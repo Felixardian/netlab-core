@@ -1,0 +1,12 @@
+# 可复现的关闭修复
+
+仅 `experiments/tailscale-slice/Cargo.toml` 使用两个本地路径覆盖。上游版本、公开签名、默认特性、注册和正常请求路径不变。主工作区不使用这些 fork。两个目录由对应 crates.io 归档中的 `src/**`、规范化后的 `Cargo.toml` 和编译需要的 `README.md` 组成。排除发布元数据、原始清单和包内锁文件。未修改 Cargo 注册表缓存。
+
+| 包 | 发布归档 SHA-256 | 变更说明 |
+|---|---|---|
+| [ts_runtime 0.8.1](https://crates.io/crates/ts_runtime/0.8.1) | `92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476` | `src/env.rs` 的 `Env::ask` 分开处理注册表错误与内部转发错误，等待时拒绝已经失效的注册 |
+| [kameo 0.21.1](https://crates.io/crates/kameo/0.21.1) | `aea00bfc3709c5b95be7c9a93289d0c3ff42cf9a3b77d532387242992705bca7` | `src/request/ask.rs` 的 `try_forward` 分别取回消息和回复通道，按原错误返回满队列或已关闭 |
+
+补丁原件是 `../upstream/shutdown.patch`。运行 `python3 upstream/check_shutdown.py` 时，脚本在临时目录展开已校验的发布包，应用补丁，逐字节对照本地构建输入，再用 Cargo 依赖树检查实际路径。只在临时副本注入 actor 探针。升级时要同时复核摘要、路径、错误位置和等待语义。上游合入后再移除相应覆盖。
+
+ts_runtime 遵循 BSD-3-Clause，见 [LICENSE](../upstream/LICENSE) 与 [PATENTS](../upstream/PATENTS)。Kameo 上游许可为 MIT 或 Apache-2.0，本副本按 [Apache-2.0](LICENSE-APACHE) 分发。上表和随附补丁标示了本地修改。

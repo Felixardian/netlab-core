@@ -1,0 +1,126 @@
+﻿套件,用例,方向,main@9388a54,第121批,逐行对照
+difftest,empty,check,0/0 agree err_same=yes start=up/up,0/0 agree err_same=yes start=up/up,一致
+difftest,log-debug,check,0/0 agree err_same=yes start=up/up,0/0 agree err_same=yes start=up/up,一致
+difftest,log-level-invalid,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,log-disabled-bogus-level,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,unknown-top-key,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,ntp-default-server,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,direct-outbound,check,0/0 agree err_same=yes start=up/up,0/0 agree err_same=yes start=up/up,一致
+difftest,unknown-outbound-type,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,duplicate-outbound-tag,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,unknown-inbound-type,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,listen-port-overflow,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,route-final-dangling,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,route-final-ok,check,0/0 agree err_same=yes start=up/up,0/0 agree err_same=yes start=up/up,一致
+difftest,dns-final-dangling,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,dns-rule-dangling-server,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,selector-default-not-member,check,0/1 known-diff err_same=no,0/1 known-diff err_same=no,一致
+difftest,rule-outbound-dangling,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,rule-set-dangling,check,0/1 known-diff err_same=no,0/1 known-diff err_same=no,一致
+difftest,mixed-inbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,socks-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,http-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,shadowsocks-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,shadowsocks-bad-method,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,vless-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,vless-bad-uuid,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,vmess-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,trojan-outbound,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,tls-min-version-1.0,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,tls-curve-p521,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,dns-hosts-predefined,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,dns-fakeip,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,certificate-store-none,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,certificate-store-bogus,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,acme-provider-missing-domain,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,tailscale-endpoint,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,unknown-field-in-outbound,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,route-rule-domain-suffix,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,experimental-cache-file,check,0/0 agree err_same=yes,0/0 agree err_same=yes,一致
+difftest,removed-mitm-scripts-modules,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+difftest,removed-fields-inert,check,1/0 known-diff err_same=no,1/0 known-diff err_same=no,一致
+difftest,removed-ebpf-inbound,check,1/1 agree err_same=no,1/1 agree err_same=no,一致
+interop,ss2022,rust_to_go,pass,pass,一致
+interop,ss2022,go_to_rust,pass,pass,一致
+interop,ss-aes128,rust_to_go,pass,pass,一致
+interop,ss-aes128,go_to_rust,pass,pass,一致
+interop,ss-aes256,rust_to_go,pass,pass,一致
+interop,ss-aes256,go_to_rust,pass,pass,一致
+interop,ss-chacha,rust_to_go,pass,pass,一致
+interop,ss-chacha,go_to_rust,pass,pass,一致
+interop,ss2022-aes256,rust_to_go,pass,pass,一致
+interop,ss2022-aes256,go_to_rust,pass,pass,一致
+interop,ss2022-chacha,rust_to_go,pass,pass,一致
+interop,ss2022-chacha,go_to_rust,pass,pass,一致
+interop,trojan,rust_to_go,pass,pass,一致
+interop,trojan,go_to_rust,pass,pass,一致
+interop,vmess,rust_to_go,pass,pass,一致
+interop,vmess,go_to_rust,pass,pass,一致
+interop,vless,rust_to_go,pass,pass,一致
+interop,vless,go_to_rust,pass,pass,一致
+interop,vless-vision,rust_to_go,pass,pass,一致
+interop,vless-vision,go_to_rust,pass,pass,一致
+interop,vless-ws,rust_to_go,pass,pass,一致
+interop,vless-ws,go_to_rust,pass,pass,一致
+interop,vmess-ws,rust_to_go,pass,pass,一致
+interop,vmess-ws,go_to_rust,pass,pass,一致
+interop,trojan-ws,rust_to_go,pass,pass,一致
+interop,trojan-ws,go_to_rust,pass,pass,一致
+interop,hysteria,rust_to_go,pass,pass,一致
+interop,hysteria,go_to_rust,pass,pass,一致
+interop,hysteria-xplus,rust_to_go,pass,pass,一致
+interop,hysteria-xplus,go_to_rust,pass,pass,一致
+interop,hysteria2,rust_to_go,pass,pass,一致
+interop,hysteria2,go_to_rust,pass,pass,一致
+interop,hysteria2-disable-sni,rust_to_go,pass,pass,一致
+interop,hysteria2-disable-sni,go_to_rust,pass,pass,一致
+interop,hysteria2-salamander,rust_to_go,pass,pass,一致
+interop,hysteria2-salamander,go_to_rust,pass,pass,一致
+interop,hysteria2-gecko,rust_to_go,pass,pass,一致
+interop,hysteria2-gecko,go_to_rust,pass,pass,一致
+interop,tuic,rust_to_go,pass,pass,一致
+interop,tuic,go_to_rust,pass,pass,一致
+interop,anytls,rust_to_go,pass,pass,一致
+interop,anytls,go_to_rust,pass,pass,一致
+interop,socks,rust_to_go,pass,pass,一致
+interop,socks,go_to_rust,pass,pass,一致
+interop,http,rust_to_go,pass,pass,一致
+interop,http,go_to_rust,pass,pass,一致
+interop,naive,rust_to_go,pass,pass,一致
+interop,naive,go_to_rust,pass,pass,一致
+interop,snell,rust_to_go,pass,pass,一致
+interop,snell,go_to_rust,pass,pass,一致
+interop,snell-raw,rust_to_go,pass,pass,一致
+interop,snell-raw,go_to_rust,pass,pass,一致
+interop,snell-shaped,rust_to_go,pass,pass,一致
+interop,snell-shaped,go_to_rust,pass,pass,一致
+interop,vless-grpc,rust_to_go,pass,pass,一致
+interop,vless-grpc,go_to_rust,pass,pass,一致
+interop,vmess-grpc,rust_to_go,pass,pass,一致
+interop,vmess-grpc,go_to_rust,pass,pass,一致
+interop,trojan-grpc,rust_to_go,pass,pass,一致
+interop,trojan-grpc,go_to_rust,pass,pass,一致
+interop,vless-httpupgrade,rust_to_go,pass,pass,一致
+interop,vless-httpupgrade,go_to_rust,pass,pass,一致
+interop,vmess-httpupgrade,rust_to_go,pass,pass,一致
+interop,vmess-httpupgrade,go_to_rust,pass,pass,一致
+interop,ss-uot,rust_to_go,pass,pass,一致
+interop,ss-uot,go_to_rust,pass,pass,一致
+interop,vless-http,rust_to_go,pass,pass,一致
+interop,vless-http,go_to_rust,pass,pass,一致
+interop,vless-quic,rust_to_go,pass,pass,一致
+interop,vless-quic,go_to_rust,pass,pass,一致
+interop,shadowtls,rust_to_go,pass,pass,一致
+interop,shadowtls,go_to_rust,pass,pass,一致
+interop,vless-reality,rust_to_go,pass,pass,一致
+interop,vless-reality,go_to_rust,pass,pass,一致
+interop,wireguard,rust_to_go,pass,pass,一致
+interop,wireguard,go_to_rust,pass,pass,一致
+interop,ss-mux-h2mux,rust_to_go,pass,pass,一致
+interop,ss-mux-h2mux,go_to_rust,pass,pass,一致
+interop,ss-mux-smux,rust_to_go,pass,pass,一致
+interop,ss-mux-smux,go_to_rust,pass,pass,一致
+interop,ss-mux-yamux,rust_to_go,pass,pass,一致
+interop,ss-mux-yamux,go_to_rust,pass,pass,一致
+interop,ss-mux-padding,rust_to_go,pass,pass,一致
+interop,ss-mux-padding,go_to_rust,pass,pass,一致

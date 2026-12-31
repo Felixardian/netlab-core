@@ -9,6 +9,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+# Shared build queues can take much longer than an individual actor case.
+BUILD_TIMEOUT = int(os.environ.get("SLICE_BUILD_TIMEOUT", "1200"))
 CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry" / "cache"
 PACKAGES = {
     "ts_runtime-0.8.1": "92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476",
@@ -34,24 +36,48 @@ def unpack(directory, package, digest):
             dest.write_bytes(tar.extractfile(entry).read())
 
 
+def sources(root):
+    return {
+        path.relative_to(root): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and path.relative_to(root).parts[0] in ("src", "Cargo.toml", "README.md")
+    }
+
+
+def verify(directory):
+    # Apply the exact upstream diff to *fresh*, checksum-verified releases.
+    # Reject local drift before adding any test-only instrumentation.
+    subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch")],
+                   cwd=directory, check=True)
+    for package in PACKAGES:
+        local = ROOT / "forks" / package
+        if sources(directory / package) != sources(local):
+            raise SystemExit("Local fork differs from release + shutdown.patch: " + package)
+        name = package.rsplit("-", 1)[0]
+        tree = subprocess.check_output(
+            ["cargo", "tree", "--offline", "--locked", "--depth", "0", "-i", name],
+            cwd=ROOT, text=True)
+        if f"({local})" not in tree:
+            raise SystemExit("Local fork not selected: " + package)
+        print("verified", package, flush=True)
+
+
 def run(directory, mode):
     directory.mkdir()
     for package, digest in PACKAGES.items():
         unpack(directory, package, digest)
     if mode == "fixed":
-        subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch")],
-                       cwd=directory, check=True)
+        verify(directory)
+        # Build the local files, not just the reference patch.
+        for package in PACKAGES:
+            shutil.copytree(ROOT / "forks" / package, directory / package, dirs_exist_ok=True)
     app = directory / "app"
     app.mkdir()
     shutil.copytree(ROOT / "src", app / "src")
     shutil.copyfile(ROOT / "Cargo.lock", app / "Cargo.lock")
     manifest = (ROOT / "Cargo.toml").read_text()
     manifest = manifest.replace("[dependencies]", '[dependencies]\nts_runtime = "=0.8.1"', 1)
-    manifest += """
-[patch.crates-io]
-ts_runtime = { path = "../ts_runtime-0.8.1" }
-kameo = { path = "../kameo-0.21.1" }
-"""
+    manifest = manifest.replace('path = "forks/', 'path = "../')
     (app / "Cargo.toml").write_text(manifest)
     src = directory / "ts_runtime-0.8.1" / "src"
     shutil.copyfile(HERE / "actor_cases.rs", src / "actor_cases.rs")
@@ -61,11 +87,11 @@ kameo = { path = "../kameo-0.21.1" }
     (app / "src/bin/actor-cases.rs").write_text(
         '#[tokio::main(flavor = "current_thread")]\nasync fn main() { ts_runtime::actor_cases::run().await; }\n')
     print(mode, flush=True)
-    # Only the temporary lock needs the two path sources.
+    # Only the temporary lock gets a direct dependency for the harness.
     subprocess.run(["cargo", "run", "--offline", "--bin", "actor-cases", "--", mode],
-                   cwd=app, check=True, timeout=1200)
+                   cwd=app, check=True, timeout=BUILD_TIMEOUT)
     subprocess.run(["cargo", "check", "--offline", "--locked", "--bin", "tailscale-slice"],
-                   cwd=app, check=True, timeout=1200)
+                   cwd=app, check=True, timeout=BUILD_TIMEOUT)
 
 
 if __name__ == "__main__":

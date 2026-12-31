@@ -62,6 +62,54 @@ async fn scenario(case: &str) -> Result<u32, crate::Error> {
     env.ask::<Echo, _>(None, 7u32, case == "closed-wait").await
 }
 
+// Catch mismatched replies, hung lookups and stale strong references during teardown.
+// Only run on the fixed fork. A timed-out lookup must tolerate late registration.
+async fn teardown() {
+    let env = Env::new(ts_keys::PersistState::default().into());
+    assert!(
+        timeout(
+            Duration::from_millis(10),
+            env.ask::<Echo, _>(None, 0u32, true)
+        )
+        .await
+        .is_err()
+    );
+    let target = Echo::spawn(());
+    env.register(None, &target).await.unwrap();
+    assert_eq!(env.ask::<Echo, _>(None, 1u32, true).await.unwrap(), 1);
+    let weak = target.downgrade();
+    let requests = futures_util::future::join_all((1..=32u32).map(|n| {
+        let env = &env;
+        async move {
+            match env.ask::<Echo, _>(None, n, n % 2 == 0).await {
+                Ok(reply) => assert_eq!(reply, n),
+                Err(err) => assert_eq!(err.kind, ErrorKind::ActorGone),
+            }
+        }
+    }));
+    let stop = async {
+        target.stop_gracefully().await.unwrap();
+        target.wait_for_shutdown().await;
+        env.registry.stop_gracefully().await.unwrap();
+        env.registry.wait_for_shutdown().await;
+    };
+    tokio::join!(biased; requests, stop);
+    drop(target);
+    assert!(!weak.is_alive());
+    assert!(weak.upgrade().is_none());
+    // Stopping a registry with pending waiters must release all their reply channels.
+    let env = Env::new(ts_keys::PersistState::default().into());
+    let wait = env.ask::<Echo, _>(None, 7u32, true);
+    let stop = async {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        env.registry.stop_gracefully().await.unwrap();
+        env.registry.wait_for_shutdown().await;
+    };
+    let (res, ()) = tokio::join!(biased; wait, stop);
+    assert_eq!(res.unwrap_err().kind, ErrorKind::ActorGone);
+}
+
 /// Exercise real registry requests with deterministic mailbox states.
 pub async fn run() {
     std::panic::set_hook(Box::new(|info| {
@@ -103,5 +151,14 @@ pub async fn run() {
             assert_eq!(observed & mask, mask);
             assert_eq!(observed & !(mask | 1), 0);
         }
+    }
+    if fixed {
+        for _ in 0..32 {
+            timeout(Duration::from_secs(3), teardown())
+                .await
+                .expect("teardown timed out");
+            assert_eq!(PANICS.load(SeqCst), 0);
+        }
+        println!("teardown rounds=32 sites=0");
     }
 }
