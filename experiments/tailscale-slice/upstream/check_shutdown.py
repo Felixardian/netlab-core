@@ -1,5 +1,6 @@
 """Run offline comparisons in scratch copies, never modify Cargo's registry or the real lock."""
 from pathlib import Path
+import argparse
 import hashlib
 import os
 import shutil
@@ -64,15 +65,16 @@ def verify(directory):
         print("verified", package, flush=True)
 
 
-def run(directory, mode):
+def run(directory, mode, repeat):
     directory.mkdir()
     for package, digest in PACKAGES.items():
         unpack(directory, package, digest)
     if mode == "fixed":
         verify(directory)
-        # Build the local files, not just the reference patch.
+        # Build only the verified source inputs. Never copy build output or local state.
         for package in PACKAGES:
-            shutil.copytree(ROOT / "forks" / package, directory / package, dirs_exist_ok=True)
+            for path, data in sources(ROOT / "forks" / package).items():
+                (directory / package / path).write_bytes(data)
     app = directory / "app"
     app.mkdir()
     shutil.copytree(ROOT / "src", app / "src")
@@ -83,22 +85,40 @@ def run(directory, mode):
     (app / "Cargo.toml").write_text(manifest)
     src = directory / "ts_runtime-0.8.1" / "src"
     shutil.copyfile(HERE / "actor_cases.rs", src / "actor_cases.rs")
+    (src / "actor_cases").mkdir()
+    shutil.copyfile(HERE / "order_cases.rs", src / "actor_cases/order_cases.rs")
     with (src / "lib.rs").open("a") as f:
         f.write('\n#[doc(hidden)] pub mod actor_cases;\n')
     (app / "src/bin").mkdir()
     (app / "src/bin/actor-cases.rs").write_text(
-        '#[tokio::main(flavor = "current_thread")]\nasync fn main() { ts_runtime::actor_cases::run().await; }\n')
+        'fn main() { ts_runtime::actor_cases::run(); }\n')
     print(mode, flush=True)
     # Only the temporary lock gets a direct dependency for the harness.
-    subprocess.run(["cargo", "run", "--offline", "--bin", "actor-cases", "--", mode],
-                   cwd=app, check=True, timeout=BUILD_TIMEOUT)
+    # Execute through Cargo in the corresponding source tree, even when both
+    # variants share a build cache. Never pick a binary by its filename alone.
+    command = ["cargo", "run", "--offline", "--quiet", "--bin", "actor-cases", "--", mode]
+    first = subprocess.check_output(command, cwd=app, timeout=BUILD_TIMEOUT)
+    print(first.decode(), end="", flush=True)
+    if mode == "fixed":
+        if b"threaded runtime-drop rounds=32 released=32 panics=0" not in first:
+            raise SystemExit("missing post-drop verdict")
+        for _ in range(1, repeat):
+            result = subprocess.check_output(command, cwd=app, timeout=BUILD_TIMEOUT)
+            if result != first:
+                raise SystemExit("inconsistent candidate results")
+        print(f"candidate runs={repeat} identical post-drop verdicts", flush=True)
     subprocess.run(["cargo", "check", "--offline", "--locked", "--bin", "tailscale-slice"],
                    cwd=app, check=True, timeout=BUILD_TIMEOUT)
 
 
 if __name__ == "__main__":
     [os.environ.pop(k,None) for k in list(os.environ) if k.startswith("TS_") and k.endswith("KEY")]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repeat", type=int, default=1, help="candidate runs including the first")
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
     with tempfile.TemporaryDirectory(prefix="slice-check-") as tmp:
         os.environ.setdefault("CARGO_TARGET_DIR", str(Path(tmp) / "target"))
         for variant in ("original", "fixed"):
-            run(Path(tmp) / variant, variant)
+            run(Path(tmp) / variant, variant, args.repeat)

@@ -220,7 +220,10 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
             return;
         }
 
-        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
+        if let Some(reply) = self.resp.take() {
+            // The caller may already have timed out.
+            let _ = reply.send((addr, Instant::now()));
+        }
         ctx.stop();
     }
 }

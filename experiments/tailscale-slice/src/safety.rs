@@ -32,7 +32,11 @@ const SOURCES: &[&str] = &[
     "ts_runtime-0.8.1/src/multiderp/mod.rs",
     "ts_runtime-0.8.1/src/multiderp/uniderp.rs",
     "kameo-0.21.1/src/error.rs",
-    "kameo-0.21.1/src/actor/lifecycle.rs",
+    "kameo-0.21.1/src/actor/spawn.rs",
+    "kameo-0.21.1/src/actor/kind.rs",
+    "kameo-0.21.1/src/registry.rs",
+    "kameo-0.21.1/src/supervision.rs",
+    "kameo-0.21.1/src/reply.rs",
     "kameo-0.21.1/src/request/ask.rs",
     "kameo-0.21.1/src/actor/actor_ref.rs",
     "ts_tunnel-0.8.1/src/ids.rs",
@@ -42,6 +46,11 @@ const SOURCES: &[&str] = &[
     "ts_runtime-0.8.1/src/stunner.rs",
     "ts_dataplane-0.8.1/src/async_tokio.rs",
     "ts_derp-0.8.1/src/dial.rs",
+    "ts_derp-0.8.1/src/client.rs",
+    "ts_runtime-0.8.1/src/retained_bus.rs",
+    "ts_runtime-0.8.1/src/netstack_actor.rs",
+    "src/observe.rs",
+    "src/probe.rs",
     "ts_runtime-0.8.1/src/disco.rs",
     "ts_runtime-0.8.1/src/derp_latency.rs",
     "ts_http_util-0.8.1/src/http1.rs",
@@ -169,6 +178,14 @@ mod tests {
         let code = source_code("private/ts_runtime-0.8.1/src/task.rs", 130);
         assert_eq!(SOURCES[code >> 16], "ts_runtime-0.8.1/src/task.rs");
         assert_eq!(code & 0xffff, 130);
+        for name in [
+            "kameo-0.21.1/src/actor/kind.rs",
+            "kameo-0.21.1/src/actor/spawn.rs",
+            "ts_derp-0.8.1/src/client.rs",
+            "src/probe.rs",
+        ] {
+            assert_eq!(SOURCES[source_code(name, 1) >> 16], name);
+        }
         assert_eq!(source_code("private/unrecognized.rs", u32::MAX), 65535);
     }
     #[test]

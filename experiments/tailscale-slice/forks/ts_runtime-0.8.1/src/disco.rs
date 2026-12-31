@@ -47,7 +47,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let cmm = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>().unwrap();
+                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
+                    tracing::error!("invalid discovery payload");
+                    return;
+                };
 
                 for ep in &cmm.endpoints {
                     let addr = ep.socket_addr();
@@ -55,7 +58,7 @@ impl Message<IncomingDiscoMsg> for Disco {
 
                     let tx_id = rand::random();
 
-                    let buf = Self::mk_pkt::<Ping>(
+                    let buf = match Self::mk_pkt::<Ping>(
                         Ping::size_with_padding(0),
                         &self.env.keys.disco_keys,
                         pkt.sender_pubkey(),
@@ -63,7 +66,13 @@ impl Message<IncomingDiscoMsg> for Disco {
                             ping.node_key = self.env.keys.node_keys.public;
                             ping.tx_id = tx_id;
                         },
-                    );
+                    ) {
+                        Ok(buf) => buf,
+                        Err(e) => {
+                            tracing::error!(error = %e, "building discovery response");
+                            continue;
+                        }
+                    };
 
                     tracing::debug!(
                         %addr,
@@ -85,7 +94,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                 }
             }
             Some(MessageType::Ping) => {
-                let ping = pkt.as_msg::<Ping>().unwrap();
+                let Some(ping) = pkt.as_msg::<Ping>() else {
+                    tracing::error!("invalid discovery payload");
+                    return;
+                };
                 tracing::debug!(?ping, "got ping");
 
                 let Some(sender) = msg.sender.as_udp() else {
@@ -93,7 +105,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let buf = Self::mk_pkt::<Pong>(
+                let buf = match Self::mk_pkt::<Pong>(
                     Pong::size(),
                     &self.env.keys.disco_keys,
                     pkt.sender_pubkey(),
@@ -101,7 +113,13 @@ impl Message<IncomingDiscoMsg> for Disco {
                         pong.tx_id = ping.tx_id;
                         pong.src = sender.into();
                     },
-                );
+                ) {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        tracing::error!(error = %e, "building discovery response");
+                        return;
+                    }
+                };
 
                 if let Err(e) = self
                     .env
@@ -133,7 +151,7 @@ impl Disco {
         disco_keys: &DiscoKeyPair,
         rcpt_key: &DiscoPublicKey,
         f: impl FnOnce(&mut Msg),
-    ) -> Bytes
+    ) -> Result<Bytes, ts_disco_protocol::Error>
     where
         Msg: ?Sized
             + ts_disco_protocol::Message
@@ -145,11 +163,10 @@ impl Disco {
         let msg_size = ts_disco_protocol::Packet::size_for_message(payload_size);
         let mut buf = BytesMut::zeroed(msg_size);
 
-        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f).unwrap();
+        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f)?;
 
-        resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())
-            .unwrap();
+        resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())?;
 
-        buf.freeze()
+        Ok(buf.freeze())
     }
 }

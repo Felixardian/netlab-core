@@ -27,9 +27,15 @@ impl Message<u32> for Echo {
     }
 }
 
+fn make_env() -> Env {
+    Env::new(ts_keys::PersistState::default().into())
+}
+
+mod order_cases;
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 async fn scenario(case: &str) -> Result<u32, crate::Error> {
-    let env = Env::new(ts_keys::PersistState::default().into());
+    let env = make_env();
     if case == "drop" {
         // Batch 122: runtime teardown can stop the retained bus before
         // PathDiscoverer::on_stop publishes the cleared best paths.
@@ -78,7 +84,7 @@ async fn scenario(case: &str) -> Result<u32, crate::Error> {
 // Catch mismatched replies, hung lookups and stale strong references during teardown.
 // Only run on the fixed fork. A timed-out lookup must tolerate late registration.
 async fn teardown() {
-    let env = Env::new(ts_keys::PersistState::default().into());
+    let env = make_env();
     assert!(
         timeout(
             Duration::from_millis(10),
@@ -111,7 +117,7 @@ async fn teardown() {
     assert!(!weak.is_alive());
     assert!(weak.upgrade().is_none());
     // Stopping a registry with pending waiters must release all their reply channels.
-    let env = Env::new(ts_keys::PersistState::default().into());
+    let env = make_env();
     let wait = env.ask::<Echo, _>(None, 7u32, true);
     let stop = async {
         tokio::task::yield_now().await;
@@ -123,7 +129,7 @@ async fn teardown() {
     assert_eq!(res.unwrap_err().kind, ErrorKind::ActorGone);
     // Two discoverers closing normally (bus alive) must publish cleanly.
     for _ in 0..2 {
-        let env = Env::new(ts_keys::PersistState::default().into());
+        let env = make_env();
         let discoverer = crate::path_discoverer::PathDiscoverer::spawn(env);
         discoverer.wait_for_startup_result().await.unwrap();
         discoverer.stop_gracefully().await.unwrap();
@@ -132,7 +138,7 @@ async fn teardown() {
 }
 
 /// Exercise real registry requests with deterministic mailbox states.
-pub async fn run() {
+pub fn run() {
     std::panic::set_hook(Box::new(|info| {
         let bit = match info.location() {
             Some(p) if p.file().ends_with("kameo-0.21.1/src/error.rs") => match p.line() {
@@ -143,9 +149,24 @@ pub async fn run() {
             },
             _ => 8,
         };
+        TOTAL.fetch_add(1, SeqCst);
         PANICS.fetch_or(bit, SeqCst);
     }));
     let fixed = std::env::args().nth(1).as_deref() == Some("fixed");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(scenarios(fixed));
+    drop(rt);
+    if fixed {
+        assert_eq!(TOTAL.load(SeqCst), 0);
+        println!("runtime-drop panics=0");
+        order_cases::drop_runtimes();
+    }
+}
+
+async fn scenarios(fixed: bool) {
     for (case, expected, mask) in [
         ("ok", Ok(7), 0),
         ("late", Ok(7), 0),
@@ -175,12 +196,13 @@ pub async fn run() {
         }
     }
     if fixed {
+        order_cases::run().await;
         // Batch 123: a pending Task stopped normally, and a dataplane publish
         // after the bus stops, must both close without panic.
         let task = crate::Task::spawn(std::future::pending::<()>());
         task.stop_gracefully().await.unwrap();
         assert!(task.wait_for_shutdown_result().await.is_ok());
-        let env = Env::new(ts_keys::PersistState::default().into());
+        let env = make_env();
         let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
         dataplane.wait_for_startup_result().await.unwrap();
         env.bus.kill();

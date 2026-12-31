@@ -20,6 +20,23 @@ use crate::{
 
 use super::{WithRequestTimeout, WithoutRequestTimeout};
 
+// Forwarding stores the two halves separately. Keep both on every send failure
+// so Context can restore the reply channel and return the original error.
+fn recover_forward<A: Actor, M: 'static, R>(signal: Signal<A>) -> Option<(M, ReplySender<R>)> {
+    let Signal::Message {
+        message,
+        reply: Some(reply),
+        ..
+    } = signal
+    else {
+        return None;
+    };
+    Some((
+        *message.as_any().downcast::<M>().ok()?,
+        ReplySender::new(reply),
+    ))
+}
+
 /// A request to send a message to an actor, waiting for a reply.
 #[allow(missing_debug_implementations)]
 #[must_use = "request won't be sent without awaiting, or calling a send method"]
@@ -266,15 +283,20 @@ where
 
         let tx = self.actor_ref.mailbox_sender();
         match self.mailbox_timeout.into() {
-            Some(timeout) => {
-                tx.send_timeout(signal, timeout).await?;
-            }
-            None => {
-                tx.send(signal).await?;
-            }
+            Some(timeout) => tx.send_timeout(signal, timeout).await.map_err(|err| {
+                use tokio::sync::mpsc::error::SendTimeoutError;
+                match err {
+                    SendTimeoutError::Timeout(signal) => {
+                        SendError::Timeout(recover_forward(signal))
+                    }
+                    SendTimeoutError::Closed(signal) => recover_forward(signal)
+                        .map_or(SendError::ActorStopped, SendError::ActorNotRunning),
+                }
+            }),
+            None => tx.send(signal).await.map_err(|err| {
+                recover_forward(err.0).map_or(SendError::ActorStopped, SendError::ActorNotRunning)
+            }),
         }
-
-        Ok(())
     }
 }
 
@@ -304,27 +326,14 @@ where
         };
 
         let tx = self.actor_ref.mailbox_sender();
-        // Message and reply sender occupy separate fields in the original signal.
-        // The generic TrySendError conversion expects a single tuple and panics.
         tx.try_send(signal).map_err(|err| {
             use tokio::sync::mpsc::error::TrySendError;
-            let full = matches!(err, TrySendError::Full(_));
-            let Signal::Message {
-                message,
-                reply: Some(reply),
-                ..
-            } = err.into_inner()
-            else {
-                return SendError::ActorStopped;
-            };
-            let Ok(message) = message.as_any().downcast::<M>() else {
-                return SendError::ActorStopped;
-            };
-            let pair = (*message, ReplySender::new(reply));
-            if full {
-                SendError::MailboxFull(pair)
-            } else {
-                SendError::ActorNotRunning(pair)
+            match err {
+                TrySendError::Full(signal) => {
+                    recover_forward(signal).map_or(SendError::ActorStopped, SendError::MailboxFull)
+                }
+                TrySendError::Closed(signal) => recover_forward(signal)
+                    .map_or(SendError::ActorStopped, SendError::ActorNotRunning),
             }
         })
     }
@@ -497,9 +506,9 @@ where
         };
 
         let tx = self.actor_ref.mailbox_sender();
-        tx.blocking_send(signal)?;
-
-        Ok(())
+        tx.blocking_send(signal).map_err(|err| {
+            recover_forward(err.0).map_or(SendError::ActorStopped, SendError::ActorNotRunning)
+        })
     }
 
     /// Enqueues the message into the actors mailbox in a blocking context,

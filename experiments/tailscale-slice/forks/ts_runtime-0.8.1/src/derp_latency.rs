@@ -68,6 +68,9 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
             txn.DerpLatency
                 .insert(result.id, result.latency.as_secs_f64());
         }
-        txn.commit().unwrap();
+        if let Err(e) = txn.commit() {
+            tracing::error!(error = %e, "DERP latency commit failed");
+            ctx.stop();
+        }
     }
 }

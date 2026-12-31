@@ -26,11 +26,18 @@ pub async fn offline() -> Result {
         probe::udp(tx, rx, src, dst).await
     })
     .await;
+    let mut worker_failed = false;
     for task in tasks {
         task.abort();
-        let _ = task.await;
+        if let Err(e) = task.await {
+            worker_failed |= e.is_panic();
+        }
     }
-    result.map_err(|_| "offline timeout")?
+    result.map_err(|_| "offline timeout")??;
+    if worker_failed {
+        return Err("offline worker panic");
+    }
+    Ok(())
 }
 
 /// Identical JNI entry on the host JVM and on Android. No Java references are retained.

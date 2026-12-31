@@ -18,6 +18,20 @@ use crate::{
 pub static ACTOR_REGISTRY: LazyLock<Mutex<ActorRegistry>> =
     LazyLock::new(|| Mutex::new(ActorRegistry::new()));
 
+// A previous panic must not trigger a second unwind while unregistering actors.
+// Keep the poison flag set: the original failure is still observable.
+#[cfg(not(feature = "remote"))]
+pub(crate) fn lock_local() -> std::sync::MutexGuard<'static, ActorRegistry> {
+    match ACTOR_REGISTRY.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            #[cfg(feature = "tracing")]
+            tracing::error!("recovering poisoned local actor registry");
+            poisoned.into_inner()
+        }
+    }
+}
+
 /// A local actor registry storing actor refs by name.
 #[derive(Debug, Default)]
 pub struct ActorRegistry {

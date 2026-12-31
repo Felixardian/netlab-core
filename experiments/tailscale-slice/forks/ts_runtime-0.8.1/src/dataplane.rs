@@ -187,7 +187,8 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
                     |buf| unsafe { Packet::from_bytes_unchecked(buf) },
                 )
-                .unwrap();
+                .map_err(|_| tracing::error!("invalid disco packet after queue handoff"))
+                .ok()?;
 
                 let pkt = IncomingDiscoMsg {
                     transport: transport_id,

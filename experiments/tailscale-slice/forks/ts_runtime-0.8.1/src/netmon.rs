@@ -156,7 +156,7 @@ impl Actor for NetmonActor {
 
         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
             .await
-            .unwrap();
+            .map_err(io::Error::other)?;
 
         Ok(Self {
             env,

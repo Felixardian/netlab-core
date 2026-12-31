@@ -283,30 +283,26 @@ where
 
                 unregister_actor(&id).await;
 
-                match on_stop_res {
-                    Ok(()) => {
-                        actor_ref
-                            .shutdown_result
-                            .set(Ok(reason.clone()))
-                            .expect("nothing else should set the shutdown result");
-                    }
-                    Err(err) => {
-                        invoke_actor_error_hook(&err);
-
-                        actor_ref
-                            .shutdown_result
-                            .set(Err(err))
-                            .expect("nothing else should set the shutdown result");
-                    }
+                if let Err(err) = &on_stop_res {
+                    invoke_actor_error_hook(err);
+                }
+                // A repeated completion must not overwrite the original verdict.
+                if actor_ref
+                    .shutdown_result
+                    .set(on_stop_res.map(|()| reason.clone()))
+                    .is_err()
+                {
+                    #[cfg(feature = "tracing")]
+                    error!("shutdown result already set");
                 }
 
                 Ok((actor, reason))
             }
             Err(err) => {
-                actor_ref
-                    .startup_result
-                    .set(Err(err.clone()))
-                    .expect("nothing should set the startup result");
+                if actor_ref.startup_result.set(Err(err.clone())).is_err() {
+                    #[cfg(feature = "tracing")]
+                    error!("startup result already set after startup failure");
+                }
 
                 let reason = ActorStopReason::Panicked(err);
                 log_actor_stop_reason(id, name, &reason);
@@ -329,10 +325,10 @@ where
                     unreachable!()
                 };
 
-                actor_ref
-                    .shutdown_result
-                    .set(Err(err.clone()))
-                    .expect("nothing should set the startup result");
+                if actor_ref.shutdown_result.set(Err(err.clone())).is_err() {
+                    #[cfg(feature = "tracing")]
+                    error!("shutdown result already set after startup failure");
+                }
 
                 Err(err)
             }
@@ -499,10 +495,7 @@ where
 #[allow(unused_variables)]
 async fn unregister_actor(id: &ActorId) {
     #[cfg(not(feature = "remote"))]
-    crate::registry::ACTOR_REGISTRY
-        .lock()
-        .unwrap()
-        .remove_by_id(id);
+    crate::registry::lock_local().remove_by_id(id);
     #[cfg(feature = "remote")]
     if let Some(entry) = remote::REMOTE_REGISTRY.lock().await.remove(id)
         && let Some(registered_name) = entry.name

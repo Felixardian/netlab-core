@@ -116,21 +116,13 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?slf, ?reason, "task stopping");
 
-        // Unwrap is safe: on_stop is called exactly once and the option is always populated by
-        // actor construction.
-        //
-        // This ensures that the task is aborted at the end of this scope if it's not already
-        // finished (checked in the next block).
-        let handle = self.0.take().unwrap();
-
-        if handle.is_finished()
-            && let Err(e) = handle.detach().await
-        {
-            // The abort handle is not the only way the worker can be canceled:
-            // runtime teardown cancels pending tasks before on_stop runs, so a
-            // finished handle can also report cancellation. Only a real worker
-            // panic is rethrown here to make it appear as this actor's panic to
-            // kameo; into_panic() on a cancelled task would itself panic.
+        let Some(handle) = self.0.take() else {
+            return Ok(());
+        };
+        // Join even when termination races shutdown. Abort is a no-op for
+        // completed tasks and cannot overwrite an already recorded panic.
+        handle.abort();
+        if let Err(e) = handle.detach().await {
             rethrow_worker_panic(e);
         }
 
@@ -141,8 +133,8 @@ where
 /// Rethrow a worker task's panic, if it panicked. Cancellation (e.g. runtime
 /// teardown aborting a pending worker before `on_stop`) is not an error here.
 fn rethrow_worker_panic(e: tokio::task::JoinError) {
-    if e.is_panic() {
-        std::panic::resume_unwind(e.into_panic())
+    if let Ok(payload) = e.try_into_panic() {
+        std::panic::resume_unwind(payload)
     }
 }
 

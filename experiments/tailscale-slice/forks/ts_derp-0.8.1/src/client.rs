@@ -34,7 +34,10 @@ pub struct Client<Io> {
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
+        .await
+        .map_err(std::io::Error::other)?
+    else {
         return Ok(None);
     };
 
@@ -187,7 +190,12 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
+                    let (gone, _rest) = frame.as_type::<PeerGone>().ok_or_else(|| {
+                        frame::Error::InvalidFrameBody(
+                            frame.header.typ,
+                            "missing or truncated body".into(),
+                        )
+                    })?;
 
                     tracing::debug!(
                         peer = %gone.key,
@@ -196,7 +204,13 @@ where
                     );
                 }
                 FrameType::RecvPacket => {
-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
+                    let (recv, payload) =
+                        frame.as_type::<frame::RecvPacket>().ok_or_else(|| {
+                            frame::Error::InvalidFrameBody(
+                                frame.header.typ,
+                                "missing or truncated body".into(),
+                            )
+                        })?;
 
                     return Ok((recv.src, payload.into()));
                 }
@@ -214,7 +228,9 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        let conn = connect(region).await?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
+        })?;
 
         Client::handshake(conn, node_keypair).await
     }

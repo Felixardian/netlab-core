@@ -252,15 +252,13 @@ impl DataPlane {
             } = &mut *poll_state;
 
             tokio::select! {
-                overlay_pkts = overlay_down.recv() => {
-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
+                Some((overlay_id, overlay_pkts)) = overlay_down.recv() => {
                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
 
                     SelectResult::OverlayDown((overlay_id, overlay_pkts))
                 }
 
-                underlay_pkts = underlay_up.recv() => {
-                    let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
+                Some((id, ep, underlay_pkts)) = underlay_up.recv() => {
                     tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
 
                     SelectResult::UnderlayUp((id, ep, underlay_pkts))
@@ -423,8 +421,7 @@ mod tests {
             stun_out,
             peer_activity_out,
         };
-        let ep: DynEndpoint =
-            ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
+        let ep: DynEndpoint = ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
         write_to_underlay(
             &core,
             HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),

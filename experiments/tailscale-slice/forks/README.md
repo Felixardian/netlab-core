@@ -1,6 +1,6 @@
 # 可复现的关闭修复
 
-仅 `experiments/tailscale-slice/Cargo.toml` 使用四个本地路径覆盖。上游版本、公开签名、默认特性、注册和正常请求路径不变。主工作区不使用这些 fork。四个目录由对应 crates.io 归档中的 `src/**`、规范化后的 `Cargo.toml` 和编译需要的 `README.md` 组成。排除发布元数据、原始清单和包内锁文件。未修改 Cargo 注册表缓存。
+仅 `experiments/tailscale-slice/Cargo.toml` 使用四个本地路径覆盖。保持发布版本、实验对外接口和默认特性。主工作区不使用这些 fork。四个目录由对应 crates.io 归档中的 `src/**`、规范化后的 `Cargo.toml` 和编译需要的 `README.md` 组成。排除发布元数据、原始清单和包内锁文件。未修改 Cargo 注册表缓存。
 
 | 包 | 发布归档 SHA-256 | 变更说明 |
 |---|---|---|
@@ -12,3 +12,10 @@
 补丁原件是 `../upstream/shutdown.patch`。运行 `python3 upstream/check_shutdown.py` 时，脚本在临时目录展开已校验的发布包，应用补丁，逐字节对照本地构建输入，再用 Cargo 依赖树检查实际路径。只在临时副本注入 actor 探针。升级时要同时复核摘要、路径、错误位置和等待语义。上游合入后再移除相应覆盖。
 
 ts_runtime、ts_dataplane 与 ts_derp 遵循 BSD-3-Clause，见 [LICENSE](../upstream/LICENSE) 与 [PATENTS](../upstream/PATENTS)。Kameo 上游许可为 MIT 或 Apache-2.0，本副本按 [Apache-2.0](LICENSE-APACHE) 分发。上表和随附补丁标示了本地修改。
+
+## 第 128 批增量
+
+- Kameo 的异步、超时、非阻塞和阻塞转发分别恢复消息及回复通道，区分目标已停、容量已满和等待超时。清理时处理本地锁中毒、缺失的子邮箱和重复完成通知。
+- ts_runtime 的路径探测在发布失败时终止本轮，发送成功后才写入在途表。注册表使用真实的弱引用类型，已停止的目标不会被复用。网络监视器注册、UDP 收包、控制面地址构造、事务提交及发现包解析遇错分别返回、记录或停止受监督组件。单区 DERP 的队列关闭和空闲重连分开处理。
+- ts_dataplane 接收分支只处理实际收到的批次。ts_derp 将空连接、拨号和帧错误交还调用方。任务和拨号竞速只在确有 panic 载荷时传播，取消由正常关闭路径处理。
+- 发布包重建、依赖选择和原版对照使用 `upstream/check_shutdown.py`。三个 ts 包的独立单测使用 `upstream/check_forks.py`。路径相对于实验根目录。

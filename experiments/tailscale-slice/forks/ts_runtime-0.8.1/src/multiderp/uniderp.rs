@@ -1,4 +1,5 @@
 use std::{
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -219,38 +220,54 @@ struct Runner {
     keys: NodeKeyPair,
 }
 
+enum Activity {
+    Home,
+    Packet(DynEndpoint, Vec<PacketMut>),
+}
+
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
         loop {
-            let pending = self.wait_for_activity().await;
+            let pending = match self.wait_for_activity().await {
+                Some(Activity::Packet(ep, packets)) => Some((ep, packets)),
+                Some(Activity::Home) => None,
+                None => return Ok(()),
+            };
             let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            if self.run_transport(transport).await?.is_break() {
+                return Ok(());
+            }
         }
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(&mut self) -> Option<Activity> {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
         let mut from_dataplane = self.from_dataplane.lock().await;
 
-        while !*self.home_derp_rx.borrow_and_update() {
+        loop {
+            if self.home_derp_rx.has_changed().is_err() || from_dataplane.is_closed() {
+                return None;
+            }
+            if *self.home_derp_rx.borrow_and_update() {
+                return Some(Activity::Home);
+            }
             tokio::select! {
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    changed.ok()?;
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
                 from_net = from_dataplane.recv() => {
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    return from_net.map(|(ep, packets)| Activity::Packet(ep, packets));
                 }
             }
         }
-
-        None
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -274,7 +291,7 @@ impl Runner {
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
-    ) -> Result<(), ts_derp::Error> {
+    ) -> Result<ControlFlow<()>, ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
 
@@ -296,7 +313,7 @@ impl Runner {
 
                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
+                            return Ok(ControlFlow::Break(()));
                         };
                     }
                 },
@@ -306,7 +323,7 @@ impl Runner {
 
                     let Some((ep, pkts)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        return Ok(ControlFlow::Break(()));
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
@@ -317,11 +334,12 @@ impl Runner {
                 _ = option_timeout(inactivity_timeout) => {
                     if !*self.home_derp_rx.borrow_and_update() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
-                        return Ok(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() { return Ok(ControlFlow::Break(())); }
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
             }
@@ -333,5 +351,51 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[tokio::test]
+    async fn closure_ends_runner_but_no_servers_is_an_error() {
+        let env = Env::new(ts_keys::PersistState::default().into());
+        for first in 0..3 {
+            let (watch_tx, home_derp_rx) = watch::channel(first != 1);
+            let (tx, rx) = unbounded_channel();
+            let (to_dataplane, _down) = unbounded_channel();
+            let mut runner = Runner {
+                region_id: RegionId(std::num::NonZeroU32::MIN),
+                region: DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: String::new(),
+                        code: String::new(),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![],
+                },
+                transport_id: 0.into(),
+                home_derp_rx,
+                to_dataplane,
+                from_dataplane: Arc::new(Mutex::new(rx)),
+                keys: env.keys.node_keys.clone(),
+            };
+            match first {
+                0 => drop(watch_tx),
+                1 => drop(tx),
+                _ => {}
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(1), runner.run())
+                .await
+                .expect("runner stuck");
+            if first == 2 {
+                assert!(matches!(outcome, Err(ts_derp::Error::IoFailure(e))
+                    if e.kind() == std::io::ErrorKind::NotConnected));
+            } else {
+                assert!(outcome.is_ok());
+            }
+        }
     }
 }
