@@ -1,0 +1,70 @@
+--- a/ts_runtime-0.8.1/src/env.rs
++++ b/ts_runtime-0.8.1/src/env.rs
+@@ -194,21 +194,23 @@
+ 
+             match result {
+                 Ok(x) => return Ok(x),
+-                Err(e) => match e.unwrap_err() {
+-                    SendError::ActorNotRunning(m) if wait => {
+-                        msg = m;
+-                    }
+-                    e => {
+-                        return Err(e).with_actor_info(&self.registry);
+-                    }
+-                },
++                Err(SendError::HandlerError(SendError::ActorNotRunning(m))) if wait => {
++                    msg = m;
++                }
++                Err(SendError::HandlerError(e)) => return Err(e).with_actor_info(&self.registry),
++                // The registry itself can stop while a forwarded request is pending.
++                Err(e) => return Err(e).with_actor_info(&self.registry),
+             }
+ 
+             tracing::trace!("in ask: actor not available, wait until register");
+-            self.registry
++            let next = self.registry
+                 .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
+                 .await
+                 .with_actor_info(&self.registry)?;
++            // A dead registration can outlive its receiver. Do not retry it forever.
++            if !next.is_some_and(|actor| actor.is_alive() && actor.upgrade().is_some()) {
++                return Err(SendError::<M, ()>::ActorNotRunning(msg)).with_actor_info(&self.registry);
++            }
+         }
+     }
+ 
+--- a/kameo-0.21.1/src/request/ask.rs
++++ b/kameo-0.21.1/src/request/ask.rs
+@@ -304,9 +304,29 @@
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
+-
+-        Ok(())
++        // Message and reply sender occupy separate fields in the original signal.
++        // The generic TrySendError conversion expects a single tuple and panics.
++        tx.try_send(signal).map_err(|err| {
++            use tokio::sync::mpsc::error::TrySendError;
++            let full = matches!(err, TrySendError::Full(_));
++            let Signal::Message {
++                message,
++                reply: Some(reply),
++                ..
++            } = err.into_inner()
++            else {
++                return SendError::ActorStopped;
++            };
++            let Ok(message) = message.as_any().downcast::<M>() else {
++                return SendError::ActorStopped;
++            };
++            let pair = (*message, ReplySender::new(reply));
++            if full {
++                SendError::MailboxFull(pair)
++            } else {
++                SendError::ActorNotRunning(pair)
++            }
++        })
+     }
+ }
+ 

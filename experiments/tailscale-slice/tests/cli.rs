@@ -31,3 +31,11 @@ fn no_implicit_live_or_credential_arguments() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("unexpected"));
     }
 }
+
+#[test]
+fn missing_credential_fails_before_registration() {
+    let output = run(&["--live"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, b"credential FAIL\n");
+    assert!(output.stdout.is_empty());
+}
