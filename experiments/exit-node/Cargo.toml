@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "netlab-exit-node"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Pure logic for exit-node selection and switching decisions (experiment)"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
