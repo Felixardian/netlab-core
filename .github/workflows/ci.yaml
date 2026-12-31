@@ -28,6 +28,20 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+  magicdns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: experiments/magicdns
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all-targets
   clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
