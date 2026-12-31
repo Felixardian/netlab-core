@@ -26,6 +26,13 @@ impl kameo::Actor for DerpLatencyMeasurer {
 
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
+        if env.network.managed() {
+            slf.attach_stream(
+                tokio_stream::wrappers::WatchStream::from_changes(env.network.subscribe()),
+                (),
+                (),
+            );
+        }
         env.register(None, &slf).await?;
 
         tracing::trace!("derp latency measurer running");
@@ -52,13 +59,43 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
             _ => {}
         }
 
-        tracing::trace!("new derp map: beginning measurement");
+        self.measure(ctx).await;
+    }
+}
+
+impl Message<StreamMessage<slice_underlay::NetworkState, (), ()>> for DerpLatencyMeasurer {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        msg: StreamMessage<slice_underlay::NetworkState, (), ()>,
+        ctx: &mut Context<Self, ()>,
+    ) {
+        if let StreamMessage::Next(state) = msg
+            && state == self.env.network.state()
+        {
+            self.measure(ctx).await;
+        }
+    }
+}
+
+impl DerpLatencyMeasurer {
+    async fn measure(&self, ctx: &mut Context<Self, ()>) {
+        let state = self.env.network.state();
 
         let derp_map: ts_control::DerpMap = self.env.kv_store().DerpMap.with_iter(KV_OWNER, |it| {
             it.map(|(id, region)| (*id, region.clone())).collect()
         });
         // TODO(nrc): would be nice for this to use the kv store directly so we don't need to clone the derp map.
-        let latencies = ts_netcheck::measure_derp_map(&derp_map, &Default::default()).await;
+        let config = Default::default();
+        let latencies = if state.online {
+            tokio::select! {
+                biased;
+                _ = self.env.network.invalidated(state.epoch) => return,
+                samples = ts_netcheck::measure_derp_map_with_underlay(&self.env.network, &derp_map, &config) => samples,
+            }
+        } else {
+            Vec::new()
+        };
 
         tracing::trace!(?latencies, "measurement complete");
 

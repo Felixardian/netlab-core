@@ -1,5 +1,5 @@
 //! CLI only. No endpoint, enrollment material file or host echo service.
-mod cleanup;
+use tailscale_slice::cleanup;
 mod live;
 mod observe;
 mod safety;

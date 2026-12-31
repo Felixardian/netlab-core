@@ -50,6 +50,8 @@ pub struct Runtime {
 /// Configuration for starting a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Network shared by this runtime only.
+    pub network: slice_underlay::Underlay,
     /// The control configuration to use.
     pub control_config: ts_control::Config,
     /// Extra local restrictions for this device, installed before any I/O.
@@ -68,6 +70,7 @@ impl kameo::Actor for Runtime {
         let mut env = Env::new(config.keys);
         env.policy = config.policy;
 
+        env.network = config.network;
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
         env.registry.link(&slf).await;
@@ -109,7 +112,9 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        if let Some(mon) = ts_netmon::platform_mon() {
+        if !env.network.managed()
+            && let Some(mon) = ts_netmon::platform_mon()
+        {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
                 .spawn()
                 .await;

@@ -295,6 +295,9 @@ impl PeerPd {
     }
 
     async fn try_start_probes(&mut self) -> Result<(), ProbeError> {
+        if !self.env.network.state().online {
+            return Ok(());
+        }
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
             return Ok(());
@@ -473,6 +476,7 @@ impl kameo::Actor for PeerPd {
         env.subscribe::<IncomingDiscoMsg>(&slf).await?;
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<NewEndpoints>(&slf).await?;
+        env.subscribe::<slice_underlay::NetworkState>(&slf).await?;
 
         env.scheduler
             .ask(
@@ -498,6 +502,34 @@ impl kameo::Actor for PeerPd {
             endpoints_ctrl: Default::default(),
             seen_peer_endpoints: Default::default(),
         })
+    }
+}
+
+impl Message<slice_underlay::NetworkState> for PeerPd {
+    type Reply = ();
+    async fn handle(&mut self, state: slice_underlay::NetworkState, _: &mut Context<Self, ()>) {
+        if self.env.network.state() != state {
+            return;
+        }
+        self.current_probes.clear();
+        self.tx_lookup.clear();
+        self.previous_probe_latencies.clear();
+        self.endpoints_cmm.clear();
+        self.seen_peer_endpoints.clear();
+        self.started_probing = false;
+        if let Err(e) = self
+            .env
+            .publish_noretain(PeerBestPath {
+                peer: self.peer_id,
+                ep: None,
+            })
+            .await
+        {
+            tracing::error!(error=%e,"invalidating peer path");
+        }
+        if state.online {
+            self.start_probes().await;
+        }
     }
 }
 

@@ -2,7 +2,9 @@
 
 **决策**　每个 Device 绑定一个宿主管理的网络上下文。该上下文同时提供网络监测、按网络解析、底层套接字工厂和撤销通知。全隧道模式缺少任何必需接口时，在注册及首个网络请求前一次列出缺项并失败。未启用此模式的桌面调用保留上游默认路径。
 
-**落地边界**　第 121 批只在实验依赖中修复关闭。下述 Android 改动是下一阶段的设计。`android/contract/AndroidUnderlay.java` 已有 `publish / prepare / resolve / revoke` 样例，尚无完整快照、JNI 桥、运行时注入或真机验证。离线 APK 不创建 VPN。
+**第 131 批实现状态**　现已在本实验内接通实例级事件源、套接字保护和按代解析。见 \`bridge/src\`、\`src/android.rs\`、\`android/contract/UnderlayBridge.java\` 以及交付报告。调用方把 \`android::network(id)\` 返回的同一实例交给 \`Device::new_with_underlay\` 和 \`cleanup::expire_with_underlay\`。运行时在断网时停用旧连接，在有效代次重绑并刷新。portmap 复用相邻实验的决策状态机。网关协议执行、完整接口快照、系统回调选择和设备侧验证仍由宿主接入。下文为第 121 批原始设计，不能据此推断全部方案已落地。
+
+**第 121 批落地边界**　第 121 批只在实验依赖中修复关闭。下述 Android 改动是下一阶段的设计。`android/contract/AndroidUnderlay.java` 已有 `publish / prepare / resolve / revoke` 样例，尚无完整快照、JNI 桥、运行时注入或真机验证。离线 APK 不创建 VPN。
 
 ## 1. 实例和类型边界
 

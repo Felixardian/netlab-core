@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-exclude = ["forks/tailscale-0.8.1", "forks/ts_runtime-0.8.1", "forks/kameo-0.21.1", "forks/ts_dataplane-0.8.1", "forks/ts_derp-0.8.1"]
+members = ["bridge"]
+exclude = ["forks/ts_netcheck-0.8.1", "forks/ts_control-0.8.1", "forks/tailscale-0.8.1", "forks/ts_runtime-0.8.1", "forks/kameo-0.21.1", "forks/ts_dataplane-0.8.1", "forks/ts_derp-0.8.1"]
 
 [package]
 name = "tailscale-slice"
@@ -13,7 +14,11 @@ publish = false
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+bridge-checks = []
+
 [dependencies]
+slice-underlay = { path = "bridge" }
 netlab-acl = { path = "../acl" }
 netlab-endpoint-config = { path = "../endpoint-config" }
 netlab-exit-node = { path = "../exit-node" }
@@ -47,9 +52,13 @@ ts_http_util = "=0.8.1"
 ts_dataplane = "=0.8.1"
 ts_packet = "=0.8.1"
 ts_runtime = { version = "=0.8.1", features = ["offline-node"] }
+socket2 = "0.6"
+ts_derp = "=0.8.1"
+ts_netcheck = "=0.8.1"
 
 # Persistent identity is opt-in. The live probe never opens this store.
 [target.'cfg(unix)'.dependencies]
+jni = "0.21.1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 crc = "3"
 serde = { version = "1", features = ["derive"] }
@@ -58,11 +67,14 @@ zeroize = "1"
 
 # Local to the experiment. Keep the exact published versions and features.
 [patch.crates-io]
+ts_netcheck = { path = "forks/ts_netcheck-0.8.1" }
+ts_control = { path = "forks/ts_control-0.8.1" }
 tailscale = { path = "forks/tailscale-0.8.1" }
 ts_runtime = { path = "forks/ts_runtime-0.8.1" }
 kameo = { path = "forks/kameo-0.21.1" }
 ts_dataplane = { path = "forks/ts_dataplane-0.8.1" }
 ts_derp = { path = "forks/ts_derp-0.8.1" }
+
 
 [profile.release]
 opt-level = "s"
