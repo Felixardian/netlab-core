@@ -39,7 +39,7 @@ Go 侧车 21.7 MiB 取自需求，未同平台重编，无相同功能和链接�
 ## 验证与复现
 
 - 基线 `main@8dc3997462c340b1361ceea827abcc0a29731efd`。sccache 0.23.0 与共享 CARGO_TARGET_DIR 在构建前设置。交付无 trial profile。独立锁文件固定 `tailscale` 及 `ts_netstack_smoltcp` 0.8.1。发布包 SHA-256 为 `d24ff7bfeedaf9bf8c3b198a9d306843f939df610bbc8c6b97d104a7c4f7a6da`。BSD-3-Clause 和 PATENTS 两份原文均与发布包逐字节一致。
-- 在 `experiments/tailscale-slice/` 下，`cargo test --locked --all-targets` 3 项通过，覆盖重复或空地址拒绝、默认和显式离线模式、缺凭据与额外参数拒绝。`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --all --check` 通过。release 直接运行 `--mock` 通过。真连必须显式指定 `--live` 并只向已构建进程注入环境变量 `TS_AUTH_KEY`，同一密钥需能注册两台临时设备。完整复现说明见 `experiments/tailscale-slice/README.md`。
+- 在 `experiments/tailscale-slice/` 下，`cargo test --locked --all-targets` 3 项通过，覆盖重复或空地址拒绝、默认和显式离线模式、缺凭据与额外参数拒绝。`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --all --check` 通过。release 直接运行 `--mock` 通过。真连必须显式指定 `--live` 并只向已构建进程注入注册凭据环境变量，同一密钥需能注册两台临时设备。完整复现说明见 `experiments/tailscale-slice/README.md`。
 - 根目录 `cargo fmt --all --check` 通过。`cargo test --locked --workspace --no-fail-fast -j 4` 汇总为 1937 通过，17 失败，55 忽略，0 测量，0 过滤。未触发远程 CI。整仓未全绿。并行首轮另有测试进程异常中止，计数只含已输出汇总的测试组。串行复跑 1961 通过、13 失败、57 忽略。将两次涉及的 18 个用例在干净基线及恢复实验后分别串行精确重跑，两边均为 5 通过、13 失败，失败用例集合一致。详见报告末表。
 - 仓内 `scripts/difftest/run_difftest.py` 与 `scripts/interop/run_matrix.py` 原样运行两轮，对照官方 sing-box v1.15.0-beta.6。macOS 系统 Python 的 LibreSSL 不支持 TLS 1.3，第一次互通在启动握手辅助端时中止。改用 Python 3.12.16 和 OpenSSL 3.5.10，从头重跑两轮，未改 TLS 条件。未修改任何脚本。
 - `docs/batch119-matrix.csv` 按仓内用例清单顺序校验数量、唯一性和身份，逐行对照。difftest 的两个数字为官方/Rust 退出码，err_same 表示归一化错误文本是否相同，start 为官方/Rust 启动结果。已知差异为 selector-default-not-member、rule-set-dangling、removed-fields-inert。interop 逐方向核验状态。该表只证明本批在已测范围无新增退化。
