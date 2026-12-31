@@ -1,0 +1,33 @@
+use std::process::Command;
+
+fn run(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tailscale-slice"))
+        .env_remove("TS_AUTH_KEY")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn default_and_explicit_mock_use_the_in_memory_pair() {
+    for args in [&[][..], &["--mock"]] {
+        let output = run(args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(
+            output
+                .stdout
+                .starts_with(b"MOCK in-memory TCP + UDP passed")
+        );
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn no_implicit_live_or_credential_arguments() {
+    for args in [&["--live"][..], &["--live", "unexpected"], &["--other"]] {
+        let output = run(args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("unexpected"));
+    }
+}
