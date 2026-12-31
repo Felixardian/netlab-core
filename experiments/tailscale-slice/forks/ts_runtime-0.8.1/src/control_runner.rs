@@ -145,7 +145,7 @@ impl kameo::Actor for ControlRunner {
                         .await;
 
                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
+                            tracing::warn!("machine not authorized");
                             followup = Some(u.clone());
 
                             let Some(aref) = aref.upgrade() else {
@@ -485,6 +485,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             tracing::trace!(new_dial_plan = ?dial_plan);
         }
 
+        if let (Some(policy), Some(dns)) = (&self.params.env.policy, &msg.dns) {
+            policy.dns(dns.clone());
+        }
         if let Some(node) = msg.node.as_ref() {
             self.self_node = Some(node.clone());
         }

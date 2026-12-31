@@ -80,9 +80,80 @@ pub enum PeerUpdate {
 /// These can't be merged into a single map due to the update rules.
 pub type FilterUpdate = (Option<pf::Ruleset>, BTreeMap<String, Option<pf::Ruleset>>);
 
+/// An owned copy of the DNS routing fields, separate from the peer list.
+/// Missing DNSConfig on a delta means retain, an empty object replaces it.
+#[derive(Clone, Debug, Default)]
+pub struct DnsView {
+    /// Whether control enabled MagicDNS.
+    pub magic: bool,
+    /// Search domains, in control order.
+    pub search: Vec<String>,
+    /// Default resolvers.
+    pub resolvers: Vec<String>,
+    /// Longest suffix first. Empty lists select local resolution.
+    pub routes: Vec<(String, Vec<String>)>,
+    /// Additional address records.
+    pub extra: Vec<(String, std::net::IpAddr)>,
+}
+
+impl From<ts_control_serde::DnsConfig<'_>> for DnsView {
+    fn from(config: ts_control_serde::DnsConfig<'_>) -> Self {
+        use ts_control_serde::{DnsRecord, DnsResolver, DnsResolverAddr};
+        fn list(entries: Vec<Option<DnsResolver>>) -> Vec<String> {
+            entries
+                .into_iter()
+                .flatten()
+                .map(|r| match r.addr {
+                    DnsResolverAddr::Plaintext(addr) => addr.to_string(),
+                    DnsResolverAddr::Https(url)
+                    | DnsResolverAddr::Tls(url)
+                    | DnsResolverAddr::HttpWireguard(url) => url,
+                })
+                .collect()
+        }
+        let mut resolvers = list(config.resolvers);
+        if resolvers.is_empty() {
+            resolvers = list(config.fallback_resolvers);
+        }
+        let mut routes: Vec<_> = config
+            .routes
+            .into_iter()
+            .map(|(suffix, r)| {
+                (
+                    suffix.trim_end_matches('.').to_ascii_lowercase(),
+                    list(r.unwrap_or_default()),
+                )
+            })
+            .collect();
+        routes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        let extra = config
+            .extra_records
+            .into_iter()
+            .filter_map(|record| match record {
+                DnsRecord::A { name, value } => Some((name.to_owned(), value.into())),
+                DnsRecord::AAAA { name, value } => Some((name.to_owned(), value.into())),
+                DnsRecord::Other { .. } => None, // only A and AAAA are implemented
+            })
+            .collect();
+        Self {
+            magic: config.magic_dns,
+            search: config
+                .search_domains
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            resolvers,
+            routes,
+            extra,
+        }
+    }
+}
+
 /// An update to the netmap state produced from a mapresponse.
 #[derive(Debug)]
 pub struct StateUpdate {
+    /// DNS configuration from this frame, when present.
+    pub dns: Option<DnsView>,
     /// New derp map is available (the control runner in ts_runtime feeds this into the kv store,
     /// other users should subscribe to the kv store rather than use this directly. Note(nrc): I
     /// didn't see a good way to separate this out from the rest of `StateUpdate`, but I feel
@@ -130,7 +201,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
             })
             .ok()?;
 
-        tracing::trace!(?msg_len, ?map_response);
+        tracing::trace!(?msg_len, "received netmap update");
 
         let packetfilter = packet_filter(&map_response);
 
@@ -201,6 +272,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
 
         Some((
             StateUpdate {
+                dns: map_response.dns_config.map(Into::into),
                 peer_update,
                 node: map_response.node.as_ref().map(Into::into),
                 derp: map_response

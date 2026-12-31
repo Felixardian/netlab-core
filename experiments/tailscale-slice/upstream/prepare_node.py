@@ -15,6 +15,10 @@ def main():
         unpack(work, package, PACKAGES[package])
         subprocess.run(["git", "apply", "--no-index", "--include=" + package + "/*",
                         str(HERE / "node.patch")], cwd=work, check=True)
+        for patch in ("android.patch", "endpoint.patch"):
+            subprocess.run(["git", "apply", "--no-index", "--allow-empty",
+                            "--include=" + package + "/*", str(HERE / patch)],
+                           cwd=work, check=True)
         built = sources(work / package)
         if b"pub async fn new_with_policy(" not in built[Path("src/lib.rs")]:
             raise SystemExit("SDK patch did not apply")

@@ -19,10 +19,13 @@ members = [
     "crates/service",
     "crates/proto",
     "crates/endpoint",
+    "crates/endpoint/tailscale-node",
     "crates/engine",
     "crates/box",
     "crates/ffi",
 ]
+
+exclude = ["experiments"]
 
 [workspace.package]
 edition = "2021"
@@ -89,3 +92,12 @@ x25519-dalek = { path = "vendor/x25519-dalek" }
 tor-keymgr = { path = "vendor/tor-keymgr" }
 tor-key-forge = { path = "vendor/tor-key-forge" }
 tor-llcrypto = { path = "vendor/tor-llcrypto" }
+
+# One SDK graph, including the reviewed runtime, policy and underlay changes.
+ts_netcheck = { path = "experiments/tailscale-slice/forks/ts_netcheck-0.8.1" }
+ts_control = { path = "experiments/tailscale-slice/forks/ts_control-0.8.1" }
+tailscale = { path = "experiments/tailscale-slice/forks/tailscale-0.8.1" }
+ts_runtime = { path = "experiments/tailscale-slice/forks/ts_runtime-0.8.1" }
+kameo = { path = "experiments/tailscale-slice/forks/kameo-0.21.1" }
+ts_dataplane = { path = "experiments/tailscale-slice/forks/ts_dataplane-0.8.1" }
+ts_derp = { path = "experiments/tailscale-slice/forks/ts_derp-0.8.1" }

@@ -22,8 +22,8 @@ mod node;
 use std::fmt;
 
 pub use client::{
-    FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, connect_with_underlay,
-    register,
+    DnsView, FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect,
+    connect_with_underlay, register,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};

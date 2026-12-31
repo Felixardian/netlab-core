@@ -94,9 +94,13 @@ impl kameo::Actor for Runtime {
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
-        direct::DirectActor::supervise(&slf, env.clone())
+        let direct = direct::DirectActor::supervise(&slf, env.clone())
             .spawn()
             .await;
+        // The endpoint must own its requested port before registration.
+        if env.policy.is_some() && env.network.managed() {
+            direct.ask(direct::Bound).await?;
+        }
 
         route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
             .spawn()
@@ -112,7 +116,7 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        if !env.network.managed()
+        if (!env.network.managed() || (env.policy.is_some() && !cfg!(target_os = "android")))
             && let Some(mon) = ts_netmon::platform_mon()
         {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))

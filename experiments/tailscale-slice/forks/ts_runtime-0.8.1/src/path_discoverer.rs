@@ -65,6 +65,15 @@ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
 #[derive(Clone)]
 pub struct BestPaths(pub Arc<BestPathMap>);
 
+/// One completed generation of authenticated DISCO probes, never DERP latency.
+#[derive(Clone)]
+pub(crate) struct PeerRtt {
+    pub peer: PeerId,
+    pub disco: DiscoPublicKey,
+    pub epoch: u64,
+    pub sample: Option<Duration>,
+}
+
 #[derive(Clone)]
 struct PeerBestPath {
     peer: PeerId,
@@ -145,7 +154,7 @@ impl Message<ActivePeers> for PathDiscoverer {
         let mut any_deleted = false;
         for to_delete in self.active_peers.difference(&msg) {
             // deletions are handled by the PeerPds themselves
-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
+            any_deleted |= self.best_paths.remove(to_delete).is_some();
         }
 
         if any_deleted {
@@ -233,6 +242,9 @@ struct PeerPd {
     previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
+    // Pin probes to their send generation even if a new network event is
+    // queued behind a timer or a pong in this actor's mailbox.
+    probe_epoch: u64,
 
     /// Peer's endpoints learned from control which can be used for disco coordination, i.e. which
     /// can be used to send `CallMeMaybe` messages.
@@ -316,9 +328,9 @@ impl PeerPd {
         self.started_probing = true;
 
         self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
-
         let latencies_was_empty = self.previous_probe_latencies.is_empty();
+        let had_probes = !self.current_probes.is_empty();
+        self.previous_probe_latencies.clear();
 
         for (ep, state) in self.current_probes.drain() {
             let ProbeState::Success { latency, transport } = state else {
@@ -331,7 +343,17 @@ impl PeerPd {
                 .insert((transport, ep), latency);
         }
 
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
+        if had_probes && self.env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
+            self.env
+                .publish_noretain(PeerRtt {
+                    peer: self.peer_id,
+                    disco: disco_key,
+                    epoch: self.probe_epoch,
+                    sample: self.previous_probe_latencies.values().min().copied(),
+                })
+                .await?;
+        }
+        if !latencies_was_empty || !self.previous_probe_latencies.is_empty() {
             let best = self
                 .previous_probe_latencies
                 .iter()
@@ -345,6 +367,7 @@ impl PeerPd {
                 .await?;
         }
 
+        self.probe_epoch = self.env.network.state().epoch;
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
         for ep in &self.coord_endpoints_ctrl {
@@ -494,6 +517,7 @@ impl kameo::Actor for PeerPd {
             started_probing: false,
             previous_probe_latencies: Default::default(),
             this_node_endpoints: Default::default(),
+            probe_epoch: 0,
             disco_key: Default::default(),
             tx_lookup: Default::default(),
             current_probes: Default::default(),
@@ -592,6 +616,11 @@ impl Message<Arc<PeerState>> for PeerPd {
             return;
         };
 
+        if self.disco_key != disco_key {
+            self.tx_lookup.clear();
+            self.current_probes.clear();
+            self.previous_probe_latencies.clear();
+        }
         self.disco_key = disco_key;
         self.coord_endpoints_ctrl = coord_endpoints;
         self.endpoints_ctrl = endpoints;

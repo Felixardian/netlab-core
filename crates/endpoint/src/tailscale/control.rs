@@ -278,11 +278,11 @@ pub(super) fn expand_env(value: &str) -> String {
 /// Map endpoint options to the sidecar start config, listing
 /// every unsupported/invalid field at once (official
 /// NewEndpoint validation + explicit residuals).
-pub fn sidecar_config(
-    options: &TailscaleOptions,
-    system_dial: Option<(&str, &str)>,
-) -> Result<Value, CoreError> {
+pub(super) fn capability_problems(options: &TailscaleOptions) -> Vec<String> {
     let mut problems = Vec::new();
+    if !options.tcp_congestion_control.is_empty() {
+        problems.push("tcp_congestion_control: neither tsnet nor the native stack exposes a per-endpoint congestion controller".to_string());
+    }
     if options.system_interface {
         problems.push(
             "system_interface is unimplemented (the tsnet sidecar runs userspace-only; \
@@ -440,6 +440,14 @@ pub fn sidecar_config(
             ));
         }
     }
+    problems
+}
+
+pub fn sidecar_config(
+    options: &TailscaleOptions,
+    system_dial: Option<(&str, &str)>,
+) -> Result<Value, CoreError> {
+    let problems = capability_problems(options);
     if !problems.is_empty() {
         return Err(msg(format!("tailscale endpoint: {}", problems.join("; "))));
     }

@@ -188,7 +188,11 @@ pub async fn register(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    if !register_resp.machine_authorized {
+    // An authorized flag alone is not sufficient to resume a stored node.
+    if !register_resp.error.is_empty() || register_resp.node_key_expired {
+        return Err(RegistrationError::MachineNotAuthorized(None));
+    }
+    if !register_resp.machine_authorized || !register_resp.auth_url.is_empty() {
         if !register_resp.auth_url.is_empty() {
             Err(RegistrationError::MachineNotAuthorized(Some(
                 register_resp.auth_url.parse()?,

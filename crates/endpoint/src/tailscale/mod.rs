@@ -1,13 +1,12 @@
 //! Tailscale endpoint (official: `protocol/tailscale/endpoint.go`,
 //! `option/tailscale.go`).
 //!
-//! Upstream embeds the Go Tailscale stack; there is no Rust
-//! equivalent. Following the Concord principle (a Go tsnet
-//! shared library loaded on demand — structure only, no code
-//! or model shared), the runtime lives in a self-written Go
-//! sidecar (`crates/endpoint/tsnet-go/`, built on the public
-//! `tailscale.com/tsnet` API) that this module loads with
-//! dlopen at endpoint start:
+//! The public endpoint delegates to exactly one backend. The existing
+//! Go ABI remains the default until native live verification is complete.
+//! Set SING_BOX_TAILSCALE_BACKEND=rust to opt into the native node.
+//! There is no retry through a different backend after a failure.
+//!
+//! Go backend:
 //!
 //! - Library search: `$SING_BOX_TSNET_LIB` (exact path) or
 //!   `libsbtsnet.so` / `libsbtsnet.dylib` / `sbtsnet.dll`
@@ -61,6 +60,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod backend;
+pub use backend::{start_endpoint, TailscaleEndpoint, BACKEND_ENV};
+#[cfg(feature = "with_tailscale")]
+mod native;
 mod node;
 #[allow(unused_imports)]
 pub use node::*;
@@ -309,7 +312,7 @@ mod tests {
             assert_eq!(e.to_string(), expected);
         }
     }
-    struct StubEngine {}
+    pub(super) struct StubEngine {}
 
     impl DialContext for StubEngine {
         fn dial_detour<'a>(
