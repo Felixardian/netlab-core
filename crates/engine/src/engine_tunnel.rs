@@ -114,6 +114,12 @@ impl Engine {
         self.tunnel.shutdown_bridges();
     }
 
+    /// Active connections only, like trafficcontrol.Manager.ConnectionsLen.
+    /// Status polling needs no per-connection metadata or traffic snapshots.
+    pub fn connection_count(&self) -> usize {
+        self.tunnel.connection_count()
+    }
+
     pub fn udp_session_count(&self) -> usize {
         self.tunnel.udp_session_count()
     }
