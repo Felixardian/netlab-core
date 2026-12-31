@@ -31,7 +31,8 @@
 //! - Fragments are reassembled before dispatch (existing TUN
 //!   behavior), so the dispatcher's fragment table /
 //!   fragment-at-judging path is not reproduced; a reassembled
-//!   packet is judged/forwarded whole.
+//!   packet is judged/forwarded whole. Return traffic is reassembled
+//!   per attachment before the reverse mapping lookup.
 //! - No batch/GSO relay buffers (packet-IO batch); oversized
 //!   TCP is segmented, oversized IPv4 non-DF fragmented, other
 //!   oversized packets answer ICMP Packet Too Big.
@@ -396,6 +397,7 @@ impl Default for DispatcherConfig {
 }
 
 pub struct FlowDispatcher {
+    fragment_id: std::sync::atomic::AtomicU32,
     config: DispatcherConfig,
     host_tx: mpsc::Sender<Vec<u8>>,
     inner: Mutex<Inner>,
@@ -438,6 +440,9 @@ impl IcmpRateLimiter {
 }
 
 struct PortReturn {
+    // Scope IDs to this attachment, not a global table: the same IP tuple
+    // and identification can occur on independent tunnels.
+    fragments: Mutex<crate::tun::FragmentCache>,
     dispatcher: Weak<FlowDispatcher>,
     port_id: usize,
 }
@@ -445,7 +450,24 @@ struct PortReturn {
 impl FlowReturn for PortReturn {
     fn return_packet(&self, packet: &[u8]) -> bool {
         match self.dispatcher.upgrade() {
-            Some(dispatcher) => dispatcher.handle_return(self.port_id, packet),
+            Some(dispatcher) => {
+                if !parse_ip(packet).is_some_and(|p| p.fragmented) {
+                    return dispatcher.handle_return(self.port_id, packet);
+                }
+                let result = self.fragments.lock().unwrap().ingest(packet, |_| {});
+                // A FlowPort can feed several dispatchers. Do not claim a
+                // fragment until a complete datagram matches this mapping.
+                let Ok(Some(whole)) = result else {
+                    return false;
+                };
+                let Some(info) = parse_ip(&whole) else {
+                    return false;
+                };
+                let Some(whole) = crate::tun::validated_datagram(whole, &info) else {
+                    return false;
+                };
+                dispatcher.handle_return(self.port_id, &whole)
+            }
             None => false,
         }
     }
@@ -548,6 +570,7 @@ impl FlowDispatcher {
         icmp_limiter: Arc<Mutex<IcmpRateLimiter>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            fragment_id: std::sync::atomic::AtomicU32::new(0),
             config,
             host_tx,
             inner: Mutex::new(Inner {
@@ -1339,9 +1362,35 @@ impl FlowDispatcher {
                 payload,
             )
         };
-        if !packet.is_empty() && self.send_host(packet) {
+        if !packet.is_empty() && self.send_udp_datagram(packet) {
             StatsInner::bump(&self.stats.udp_returned);
         }
+    }
+
+    // Originated here, unlike forwarded IPv6, which must still generate PTB.
+    // Reserve space for the entire datagram before publishing any pieces.
+    fn send_udp_datagram(&self, packet: Vec<u8>) -> bool {
+        let mtu = self.config.mtu as usize;
+        if mtu == 0 || packet.len() <= mtu {
+            return self.send_host(packet);
+        }
+        let id = self
+            .fragment_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let Some(fragments) = local_udp_fragments(packet, mtu, id) else {
+            StatsInner::bump(&self.stats.host_queue_dropped);
+            return false;
+        };
+        let Ok(slots) = self.host_tx.try_reserve_many(fragments.len()) else {
+            StatsInner::bump(&self.stats.host_queue_dropped);
+            return false;
+        };
+        for (slot, fragment) in slots.zip(fragments) {
+            slot.send(fragment);
+            StatsInner::bump(&self.stats.host_enqueued);
+        }
+        true
     }
 
     fn allow_icmp(&self) -> bool {
@@ -1747,6 +1796,7 @@ impl FlowDispatcher {
             return Ok(id);
         }
         let return_path: Arc<dyn FlowReturn> = Arc::new(PortReturn {
+            fragments: Mutex::default(),
             dispatcher: Arc::downgrade(self),
             port_id: id,
         });

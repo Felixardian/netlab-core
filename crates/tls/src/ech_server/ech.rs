@@ -92,6 +92,14 @@ pub(crate) fn reconstruct_inner(
     }
     let ciphers = r.vec16()?.to_vec();
     let compression = r.vec8()?.to_vec();
+    if version != [3, 3]
+        || compression != [0]
+        || ciphers.is_empty()
+        || ciphers.len() % 2 != 0
+        || outer.session_id.len() > 32
+    {
+        return Err(msg("tls ech: malformed inner legacy fields"));
+    }
     let extensions_raw = r.vec16()?.to_vec();
     let body_len = r.pos;
     if encoded[body_len..].iter().any(|b| *b != 0) {
@@ -127,15 +135,18 @@ pub(crate) fn reconstruct_inner(
             // outer hello, in the listed order (§5.1).
             let mut lr = Reader::new(&data);
             let list = lr.vec8()?.to_vec();
-            if lr.pos != data.len() || list.len() % 2 != 0 {
+            if lr.pos != data.len() || list.is_empty() || list.len() % 2 != 0 {
                 return Err(msg("tls ech: outer_extensions malformed"));
             }
             let mut lr = Reader::new(&list);
+            let mut available = outer.extensions.iter();
             while lr.pos < list.len() {
                 let copied_type = lr.u16()?;
-                let copied = outer
-                    .extensions
-                    .iter()
+                if matches!(copied_type, EXT_ECH | EXT_ECH_OUTER_EXTENSIONS) {
+                    return Err(msg("tls ech: invalid copied extension"));
+                }
+                let copied = available
+                    .by_ref()
                     .find(|e| e.ext_type == copied_type)
                     .ok_or_else(|| msg("tls ech: outer_extensions references missing extension"))?;
                 // 113: expansion must not create a duplicate
@@ -205,6 +216,21 @@ pub fn decrypt_ech(
     outer: &HelloParts,
     keys: &[EchKey],
 ) -> Result<Option<(Vec<u8>, HelloParts)>, FlightError> {
+    decrypt_with_context(outer_message, outer, keys, None, &mut None)
+}
+
+pub(crate) struct EchContext {
+    suite: (u16, u16, u8),
+    opener: Box<dyn rustls::crypto::hpke::HpkeOpener>,
+}
+
+pub(crate) fn decrypt_with_context(
+    outer_message: &[u8],
+    outer: &HelloParts,
+    keys: &[EchKey],
+    retry: Option<&mut EchContext>,
+    save: &mut Option<EchContext>,
+) -> Result<Option<(Vec<u8>, HelloParts)>, FlightError> {
     let Some(ech) = outer.extensions.iter().find(|e| e.ext_type == EXT_ECH) else {
         return Ok(None);
     };
@@ -246,44 +272,57 @@ pub fn decrypt_ech(
     }
     // 120: duplicate config_id (rotation overlap): try
     // every candidate key, not just the first.
-    let candidates: Vec<&EchKey> = keys
+    // Offsets are derived from the parsed extension vector, not a byte
+    // search (the same sequence could occur inside an unrelated extension).
+    let tail: usize = outer
+        .extensions
         .iter()
-        .filter(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))
-        .collect();
-    if candidates.is_empty() {
-        return Ok(None);
+        .rev()
+        .take_while(|e| e.ext_type != EXT_ECH)
+        .map(|e| e.raw.len())
+        .sum();
+    let mut aad = outer_message
+        .get(4..)
+        .ok_or_else(|| decode_err("ech"))?
+        .to_vec();
+    let start = aad
+        .len()
+        .checked_sub(tail + ech.raw.len())
+        .ok_or_else(|| decode_err("ech"))?;
+    if aad.get(start..start + ech.raw.len()) != Some(ech.raw.as_slice()) {
+        return Err(decode_err("ech"));
     }
-    // AAD: ClientHelloOuterAAD (§5.2): the serialized
-    // ClientHello structure with the payload zeroed, WITHOUT
-    // the four-byte Handshake header (Go crypto/tls ech.go
-    // decryptECHPayload: hello[4:]).
-    // Locate the payload inside the handshake message: the
-    // extension raw bytes appear verbatim in the message.
-    let Some(ext_pos) = outer_message
-        .windows(ech.raw.len())
-        .position(|w| w == ech.raw.as_slice())
-    else {
-        return Ok(None);
-    };
-    let payload_pos = ext_pos + 4 + payload_offset_in_ext;
-    let mut aad = outer_message[4..].to_vec();
-    aad[payload_pos - 4..payload_pos - 4 + payload.len()].fill(0);
+    let at = start + 4 + payload_offset_in_ext;
+    aad[at..at + payload.len()].fill(0);
+    let suite = (kdf_id, aead_id, config_id);
+    if let Some(ctx) = retry {
+        if ctx.suite != suite || !enc.is_empty() {
+            return Err(FlightError::new(47, "tls ech: changed retry parameters"));
+        }
+        let encoded = ctx
+            .opener
+            .open(&aad, &payload)
+            .map_err(|_| FlightError::new(51, "tls ech: retry authentication failed"))?;
+        return reconstruct_inner(&encoded, outer)
+            .map(Some)
+            .map_err(FlightError::plain);
+    }
+    let candidates = keys
+        .iter()
+        .filter(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)));
     for key in candidates {
         // HPKE info: "tls ech" || 0x00 || ECHConfig (§6.1).
         let mut info = b"tls ech\0".to_vec();
         info.extend_from_slice(&key.config);
-        let Ok(encoded) = crate::hpke::hpke_open(
-            key.kem_id,
-            kdf_id,
-            aead_id,
-            &enc,
-            &info,
-            &aad,
-            &payload,
-            &key.private_key,
-        ) else {
+        let Ok(mut opener) =
+            crate::hpke::hpke_opener(key.kem_id, kdf_id, aead_id, &enc, &info, &key.private_key)
+        else {
             continue;
         };
+        let Ok(encoded) = opener.open(&aad, &payload) else {
+            continue;
+        };
+        *save = Some(EchContext { suite, opener });
         return reconstruct_inner(&encoded, outer)
             .map(Some)
             .map_err(FlightError::plain);

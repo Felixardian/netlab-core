@@ -49,6 +49,9 @@ pub(crate) fn iptables_install(
     context: &AutoRedirectContext,
 ) -> Result<(), CoreError> {
     let (input_mark, output_mark, reset_mark) = effective_marks(options);
+    let masks = MarkMasks::new(effective_marks(options));
+    let output_packet = format!("{output_mark:#x}/{:#x}", masks.output);
+    let input_packet = format!("{input_mark:#x}");
     let queue = effective_nfqueue(options).to_string();
     let mark_mode = !options.auto_redirect_disable_mark_mode;
     let hijack = dns_mode(options) == "hijack";
@@ -90,18 +93,12 @@ pub(crate) fn iptables_install(
                     "RETURN",
                 ],
             )?;
-            for mark in [output_mark, input_mark] {
+            for (mark, packet) in [(output_mark, &output_packet), (input_mark, &input_packet)] {
+                let connection = format!("{mark:#x}/{:#x}", masks.connection);
                 add(
                     "mangle",
                     pre,
-                    &[
-                        "-m",
-                        "mark",
-                        "--mark",
-                        &format!("{mark:#x}"),
-                        "-j",
-                        "RETURN",
-                    ],
+                    &["-m", "mark", "--mark", packet, "-j", "RETURN"],
                 )?;
                 add(
                     "mangle",
@@ -110,43 +107,37 @@ pub(crate) fn iptables_install(
                         "-m",
                         "connmark",
                         "--mark",
-                        &format!("{mark:#x}"),
+                        &connection,
                         "-j",
                         "MARK",
                         "--set-xmark",
-                        &format!("{mark:#x}"),
+                        packet,
                     ],
                 )?;
                 add(
                     "mangle",
                     pre,
-                    &[
-                        "-m",
-                        "connmark",
-                        "--mark",
-                        &format!("{mark:#x}"),
-                        "-j",
-                        "RETURN",
-                    ],
+                    &["-m", "connmark", "--mark", &connection, "-j", "RETURN"],
                 )?;
             }
-            add("mangle", pre, &["-i", name, "-j", "RETURN"])?;
-            for bridge in &context.bridge_interfaces {
-                add("mangle", pre, &["-i", bridge, "-j", "RETURN"])?;
+            if !output_hook {
+                add("mangle", pre, &["-i", name, "-j", "RETURN"])?;
+                for bridge in &context.bridge_interfaces {
+                    add("mangle", pre, &["-i", bridge, "-j", "RETURN"])?;
+                }
             }
             add(
                 "mangle",
                 pre,
                 &["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"],
             )?;
-            // Interface / MAC / UID excludes. OUTPUT-only matches
-            // (owner) and PREROUTING-only matches (mac) are added
-            // to the shared chain guarded by hook-specific
-            // conditions iptables tolerates: owner matches nothing
-            // for forwarded packets, mac matches nothing locally.
+            // Only emit matches supported by the hook.
             for iface in &options.exclude_interface {
-                add("mangle", pre, &["-i", iface, "-j", "RETURN"])?;
-                add("mangle", pre, &["-o", iface, "-j", "RETURN"])?;
+                add(
+                    "mangle",
+                    pre,
+                    &[if output_hook { "-o" } else { "-i" }, iface, "-j", "RETURN"],
+                )?;
             }
             if !output_hook && !options.include_interface.is_empty() {
                 // Included interfaces jump over the return via a
@@ -154,14 +145,8 @@ pub(crate) fn iptables_install(
                 // approximate with one return per non-included
                 // known interface is wrong, so use the upstream
                 // includeOnly shape: a sub-chain.
-                run(
-                    binary,
-                    &["-w", "-t", "mangle", "-N", "sing-box-include"],
-                    None,
-                )?;
                 for iface in &options.include_interface {
                     add("mangle", pre, &["-i", iface, "-j", "sing-box-include"])?;
-                    add("mangle", pre, &["-o", iface, "-j", "sing-box-include"])?;
                 }
                 add("mangle", pre, &["-j", "RETURN"])?;
                 // Continue judging inside the include chain by
@@ -236,7 +221,6 @@ pub(crate) fn iptables_install(
                 )?;
             }
             if !output_hook && !options.include_mac_address.is_empty() {
-                run(binary, &["-w", "-t", "mangle", "-N", "sing-box-mac"], None)?;
                 for mac in &options.include_mac_address {
                     add(
                         "mangle",
@@ -378,7 +362,7 @@ pub(crate) fn iptables_install(
                         "mark",
                         "!",
                         "--mark",
-                        &format!("{output_mark:#x}"),
+                        &output_packet,
                         "-m",
                         "mark",
                         "!",
@@ -402,7 +386,7 @@ pub(crate) fn iptables_install(
                     "-j",
                     "CONNMARK",
                     "--set-xmark",
-                    &format!("{input_mark:#x}"),
+                    &format!("{input_mark:#x}/{:#x}", masks.connection),
                 ],
             )?;
         }
@@ -410,36 +394,31 @@ pub(crate) fn iptables_install(
         add(
             "nat",
             "sing-box-nat",
-            &[
-                "-m",
-                "mark",
-                "--mark",
-                &format!("{output_mark:#x}"),
-                "-j",
-                "RETURN",
-            ],
+            &["-m", "mark", "--mark", &output_packet, "-j", "RETURN"],
         )?;
         add("nat", "sing-box-nat", &["-i", name, "-j", "RETURN"])?;
         if hijack {
             if let Some(dns) = dns {
                 let dns = dns.to_string();
-                add(
-                    "nat",
-                    "sing-box-nat",
-                    &[
-                        "-p",
-                        "udp",
-                        "--dport",
-                        "53",
-                        "!",
-                        "-d",
-                        &dns,
-                        "-j",
-                        "DNAT",
-                        "--to-destination",
-                        &dns,
-                    ],
-                )?;
+                for protocol in ["tcp", "udp"] {
+                    add(
+                        "nat",
+                        "sing-box-nat",
+                        &[
+                            "-p",
+                            protocol,
+                            "--dport",
+                            "53",
+                            "!",
+                            "-d",
+                            &dns,
+                            "-j",
+                            "DNAT",
+                            "--to-destination",
+                            &dns,
+                        ],
+                    )?;
+                }
             }
         }
         let port_s = port.to_string();

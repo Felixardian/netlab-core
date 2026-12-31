@@ -30,10 +30,8 @@
 //! client-flight verifier are shared with the QUIC ECH
 //! crypto session (ech_quic.rs).
 //!
-//! Deviations (explicit): no HelloRetryRequest is generated
-//! (a key share for x25519 / X25519MLKEM768 / secp256r1 /
-//! secp384r1 / secp521r1 must be present, as Go/rustls
-//! clients send); no session tickets are issued on this
+//! The TCP server supports one key-share HelloRetryRequest, including
+//! ECH confirmation. QUIC still requires an initial share. No tickets on this
 //! path (no resumption/0-RTT acceptance, early data records
 //! are skipped); kernel TLS is TLS 1.3-only here.
 
@@ -52,6 +50,7 @@ mod flight;
 #[allow(unused_imports)]
 pub use flight::*;
 mod accept;
+mod retry;
 #[allow(unused_imports)]
 pub use accept::*;
 const EXT_ECH: u16 = 0xfe0d;
@@ -524,6 +523,24 @@ pub(crate) mod tests {
             fingerprint: fingerprint.into(),
         });
         tls
+    }
+
+    #[tokio::test]
+    async fn batch135_verified_ech_hrr() {
+        for fingerprint in ["chrome", "firefox"] {
+            let (key, pem, _) = ech_key_material();
+            let mut server = ech_server_tls(key);
+            server.curve_preferences = vec!["P384".into()];
+            let mut client = verified_chrome(pem, &server, fingerprint);
+            client.alpn = vec!["h2".into()];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                echo_round_trip(server, client),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
     }
 
     #[tokio::test]

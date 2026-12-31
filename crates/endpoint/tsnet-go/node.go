@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,9 @@ type node struct {
 	listeners       map[int64]*listenerEntry
 	nextListenerID  int64
 	closed          bool
+	inbox           *os.Root
+	inboxWG         sync.WaitGroup
+	inboxError      bool
 }
 
 func startNode(config startConfig) (*node, error) {
@@ -60,6 +64,25 @@ func startNode(config startConfig) (*node, error) {
 	if config.SystemDialCallback != "" {
 		server.SystemDial = n.systemDial
 	}
+	// Set up local resources before any control-plane traffic.
+	if err := prepareStore(server); err != nil {
+		n.cancel()
+		return nil, err
+	}
+	if config.TaildropDirectory != "" {
+		root, err := openInbox(config.TaildropDirectory)
+		if err != nil {
+			n.cancel()
+			return nil, err
+		}
+		n.inbox = root
+	}
+	started := false
+	defer func() {
+		if !started && n.inbox != nil {
+			n.inbox.Close()
+		}
+	}()
 	n.server = server
 	if err := server.Start(); err != nil {
 		n.cancel()
@@ -72,6 +95,21 @@ func startNode(config startConfig) (*node, error) {
 		return nil, fmt.Errorf("tsnet local client: %w", err)
 	}
 	n.client = client
+	if config.SSHServer {
+		// Synchronous admission before exposing this endpoint to the router.
+		ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
+		defer cancel()
+		if err := enableSSH(ctx, client); err != nil {
+			n.cancel()
+			_ = server.Close()
+			return nil, err
+		}
+	}
+	started = true
+	if n.inbox != nil {
+		n.inboxWG.Add(1)
+		go n.receiveLoop()
+	}
 	// Prefs (routes/exit node/relay) apply through the local
 	// API; before login completes EditPrefs may fail, so keep
 	// retrying in the background and surface the last error
@@ -159,6 +197,7 @@ func (n *node) applyPrefs() error {
 		WantRunningSet:            true,
 		AdvertiseRoutesSet:        true,
 	}
+	prefs.RunSSHSet, prefs.RunSSH = true, n.config.SSHServer
 	prefs.RouteAll = n.config.AcceptRoutes
 	prefs.ExitNodeAllowLANAccess = n.config.ExitNodeAllowLANAccess
 	// CorpDNS on so the netmap DNS config (resolvers, split
@@ -288,6 +327,9 @@ func (n *node) status(handle int64) statusReply {
 	reply.AuthURL = n.authURL
 	reply.State = n.backendState
 	reply.PrefsError = n.prefsErr
+	if n.inboxError {
+		reply.Health = append(reply.Health, "taildrop: local delivery pending")
+	}
 	reply.ExitNodeApplied = n.exitNodeApplied
 	n.mu.Unlock()
 
@@ -307,7 +349,7 @@ func (n *node) status(handle int64) statusReply {
 		if status.CurrentTailnet != nil {
 			reply.MagicDNSSuffix = status.CurrentTailnet.MagicDNSSuffix
 		}
-		reply.Health = status.Health
+		reply.Health = append(reply.Health, status.Health...)
 	}
 	if len(reply.IPs) == 0 {
 		if ip4, ip6 := n.server.TailscaleIPs(); ip4.IsValid() || ip6.IsValid() {
@@ -731,5 +773,9 @@ func (n *node) close() {
 		entry.close()
 	}
 	n.cancel()
+	n.inboxWG.Wait()
+	if n.inbox != nil {
+		_ = n.inbox.Close()
+	}
 	_ = n.server.Close()
 }

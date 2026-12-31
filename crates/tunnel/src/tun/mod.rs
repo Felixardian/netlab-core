@@ -2938,6 +2938,30 @@ mod dns_hijack_tests {
     }
 
     #[test]
+    fn batch135_fragment_header_rules() {
+        let mut cache = FragmentCache::default();
+        let mut head = ipv4_fragment(1, 0, true, &[0; 16]);
+        head[6] |= 0x40;
+        head[10..12].fill(0);
+        let sum = super::packet_checksum(&head[..20]);
+        head[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert!(cache.ingest(&head, |_| {}).is_err());
+        for next in [44, 6, 60] {
+            let mut bad = ipv6_ext_fragment(9, 0, true, &[0; 8]);
+            bad[56] = next;
+            assert!(cache.ingest(&bad, |_| {}).is_err());
+        }
+        assert!(cache.sets.is_empty());
+        let head = ipv6_ext_fragment(9, 0, true, &[0; 16]);
+        let tail = ipv6_ext_fragment(9, 16, false, &[1; 5]);
+        assert_eq!(cache.ingest(&head, |_| {}), Ok(None));
+        assert!(cache
+            .ingest(&ipv6_ext_fragment(9, 0, false, &[2; 8]), |_| {})
+            .is_err());
+        assert!(cache.ingest(&tail, |_| {}).unwrap().is_some());
+    }
+
+    #[test]
     fn fragment_reassembly_ipv6_extension_chain() {
         let mut cache = FragmentCache::default();
         let payload: Vec<u8> = (0..24u8).collect();

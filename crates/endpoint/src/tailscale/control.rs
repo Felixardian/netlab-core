@@ -310,19 +310,18 @@ pub(super) fn capability_problems(options: &TailscaleOptions) -> Vec<String> {
         .into_iter()
         .filter_map(|(set, name)| set.then_some(name))
         .collect::<Vec<_>>();
-        let detail = if disabled.is_empty() {
-            String::new()
-        } else {
-            format!(" (cannot enforce {})", disabled.join(", "))
-        };
-        problems.push(format!("tailscale.ssh_server: SSH server unavailable: tsnet has no tailssh server backend{detail}"));
+        if !disabled.is_empty() {
+            problems.push(format!(
+                "tailscale.ssh_server: SSH server unavailable: tsnet cannot enforce {}",
+                disabled.join(", ")
+            ));
+        }
     }
     if !options.taildrop_directory.is_empty() {
-        problems.push(
-            "taildrop_directory is unimplemented (upstream tsnet exposes no Taildrop \
-             file-receiving hook)"
-                .to_string(),
-        );
+        let path = expand_env(&options.taildrop_directory);
+        if path.trim().is_empty() || path.contains('\0') {
+            problems.push("taildrop_directory: empty or invalid expanded path".into());
+        }
     }
     // beta.5 DERP surface (official protocol/tailscale/
     // endpoint.go NewEndpoint + tailcat_derp.go
@@ -461,6 +460,10 @@ pub fn sidecar_config(
     let (callback, token) = system_dial.unwrap_or(("", ""));
     Ok(json!({
         "state_directory": state_directory,
+        "ssh_server": options.ssh_server_enabled,
+        "taildrop_directory": if options.taildrop_directory.is_empty() {
+            "Taildrop".to_owned()
+        } else {expand_env(&options.taildrop_directory)},
         "auth_key": options.auth_key,
         "control_url": options.control_url,
         "hostname": options.hostname,

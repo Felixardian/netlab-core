@@ -1271,3 +1271,157 @@ fn reverse_ptb_quotes_port_tuple_and_uses_same_budget() {
     assert_eq!(dispatcher.stats().icmp_rate_limited, 1);
     assert_eq!(dispatcher.stats().flow_returned, 0);
 }
+
+// Simulate a real FlowPort, including selector allocation, out-of-order
+// delivery, duplicate arrival, reverse translation and transport checksums.
+fn fragmented_udp_return(v6: bool) {
+    let (dispatcher, mut rx) = dispatcher();
+    let port = FakePort::new();
+    let (client, server): (IpAddr, IpAddr) = if v6 {
+        (
+            "2001:db8:1::2".parse().unwrap(),
+            "2001:db8:2::7".parse().unwrap(),
+        )
+    } else {
+        (CLIENT.into(), SERVER.into())
+    };
+    let original = common::build_udp_packet(client, 18000, server, 443, b"query");
+    judge(&dispatcher, original, flow_verdict(&port, None));
+    let info = packet_info(&port.written()[0]).unwrap();
+    let data = [0x35; 31];
+    let reply = common::build_udp_packet(server, 443, info.source.ip(), info.source.port(), &data);
+    let fragment = |start: usize, end: usize, more: bool| {
+        if v6 {
+            let mut out = reply[..40].to_vec();
+            out[6] = 44;
+            out[4..6].copy_from_slice(&((end - start + 8) as u16).to_be_bytes());
+            out.extend([17, 0]);
+            out.extend(((start as u16) | u16::from(more)).to_be_bytes());
+            out.extend(135u32.to_be_bytes());
+            out.extend(&reply[40 + start..40 + end]);
+            out
+        } else {
+            let mut out = reply[..20].to_vec();
+            out[2..4].copy_from_slice(&((end - start + 20) as u16).to_be_bytes());
+            out[4..6].copy_from_slice(&135u16.to_be_bytes());
+            out[6..8]
+                .copy_from_slice(&(((start / 8) as u16) | (u16::from(more) << 13)).to_be_bytes());
+            out[10..12].fill(0);
+            let sum = checksum(&out);
+            out[10..12].copy_from_slice(&sum.to_be_bytes());
+            out.extend(&reply[20 + start..20 + end]);
+            out
+        }
+    };
+    let head = fragment(0, 16, true);
+    let tail = fragment(16, 39, false);
+    let mut corrupt = tail.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(!port.deliver_return(&head));
+    assert!(!port.deliver_return(&corrupt));
+    assert!(rx.try_recv().is_err());
+    assert!(!port.deliver_return(&tail));
+    assert!(!port.deliver_return(&tail));
+    assert!(rx.try_recv().is_err());
+    assert!(port.deliver_return(&head));
+    let received = rx.try_recv().unwrap();
+    let packet = packet_info(&received).unwrap();
+    assert_eq!(packet.destination, SocketAddr::new(client, 18000));
+    assert_eq!(packet.source, SocketAddr::new(server, 443));
+    assert_eq!(&received[packet.payload_offset + 8..], &data);
+    assert!(crate::tun::transport_checksum_valid(
+        server,
+        client,
+        17,
+        &received[packet.payload_offset..]
+    ));
+    assert_eq!(dispatcher.stats().flow_returned, 1);
+}
+#[test]
+fn batch135_ipv4_fragmented_reverse_nat() {
+    fragmented_udp_return(false);
+}
+#[test]
+fn batch135_ipv6_fragmented_reverse_nat() {
+    fragmented_udp_return(true);
+}
+
+fn local_fragment_flow(v6: bool) {
+    let (client, server): (IpAddr, IpAddr) = if v6 {
+        (
+            "2001:db8:1::2".parse().unwrap(),
+            "2001:db8:2::7".parse().unwrap(),
+        )
+    } else {
+        (CLIENT.into(), SERVER.into())
+    };
+    let mtu = if v6 { 1280 } else { 576 };
+    let (tx, mut rx) = mpsc::channel(16);
+    let d = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu,
+            ..Default::default()
+        },
+        tx,
+    );
+    let original = common::build_udp_packet(client, 18000, server, 443, b"query");
+    let out = judge(&d, original, accept_verdict(None, false));
+    let DispatchOutput::Udp {
+        session: Some(id), ..
+    } = out[0]
+    else {
+        panic!("missing session")
+    };
+    let data = vec![0x35; 2999];
+    for round in 1..=2 {
+        d.udp_reply(id, common::UdpAddr::new(server.to_string(), 443), &data);
+        let mut packets = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            assert!(p.len() <= mtu as usize);
+            assert!(parse_ip(&p).unwrap().fragmented);
+            let (key, _, _, more, bytes) = crate::tun::parse_fragment(&p).unwrap();
+            assert_eq!(key.2, round);
+            assert!(!more || bytes.len() % 8 == 0);
+            packets.push(p);
+        }
+        assert!(packets.len() >= 3);
+        let mut cache = crate::tun::FragmentCache::default();
+        let assembled = packets
+            .iter()
+            .rev()
+            .filter_map(|p| cache.push(p))
+            .collect::<Vec<_>>();
+        assert_eq!(assembled.len(), 1);
+        let p = &assembled[0];
+        let info = packet_info(p).unwrap();
+        assert_eq!(info.destination, SocketAddr::new(client, 18000));
+        assert_eq!(info.source, SocketAddr::new(server, 443));
+        assert!(crate::tun::transport_checksum_valid(
+            server,
+            client,
+            17,
+            &p[info.payload_offset..]
+        ));
+        assert_eq!(&p[info.payload_offset + 8..], &data);
+        assert_eq!(d.stats().udp_returned, u64::from(round));
+    }
+    let (tx, mut rx) = mpsc::channel(1);
+    let d = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu,
+            ..Default::default()
+        },
+        tx,
+    );
+    assert!(!d.send_udp_datagram(common::build_udp_packet(server, 443, client, 18000, &data)));
+    assert_eq!(d.stats().host_queue_dropped, 1);
+    assert!(rx.try_recv().is_err());
+}
+#[test]
+fn batch135_ipv4_local_mtu() {
+    local_fragment_flow(false)
+}
+#[test]
+fn batch135_ipv6_local_mtu() {
+    local_fragment_flow(true)
+}

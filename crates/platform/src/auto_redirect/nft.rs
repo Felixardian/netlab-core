@@ -17,27 +17,46 @@ pub(crate) fn nft_exclude_rules(
     prematch: bool,
 ) -> String {
     let (input_mark, output_mark, reset_mark) = effective_marks(options);
+    let masks = MarkMasks::new(effective_marks(options));
+    let out_mask = masks.output;
+    let out_keep = !out_mask;
+    let ct_output = masks.ct_set(output_mark);
+    let ct_input = masks.ct_set(input_mark);
+    let is_output = masks.ct_is(output_mark);
+    let is_input = masks.ct_is(input_mark);
     let mut out = String::new();
     if prematch {
         out.push_str(&format!(
             "    meta mark {reset_mark:#x} meta l4proto tcp counter reject with tcp reset\n"
         ));
-        out.push_str(&format!(
-            "    ct mark {reset_mark:#x} meta l4proto tcp counter reject with tcp reset\n"
-        ));
     }
     out.push_str(&format!(
-        "    meta mark {output_mark:#x} ct mark set {output_mark:#x} return\n"
+        "    meta mark & {out_mask:#x} == {output_mark:#x} {ct_output} return\n"
     ));
     out.push_str(&format!(
-        "    meta mark {input_mark:#x} ct mark set {input_mark:#x} return\n"
+        "    {is_output} meta mark set (meta mark & {out_keep:#x}) | {output_mark:#x} return\n"
+    ));
+    // DNS goes through the same interface, user and route exclusions even
+    // when NFQUEUE already assigned the input verdict. The NAT hook owns it.
+    let dns = dns_mode(options) == "hijack"
+        && (hook == "prerouting" || !options.auto_redirect_disable_mark_mode);
+    let skip_dns = if dns {
+        "meta l4proto { tcp, udp } th dport != 53 "
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "    {skip_dns}meta mark {input_mark:#x} {ct_input} return\n"
     ));
     out.push_str(&format!(
-        "    ct mark {output_mark:#x} meta mark set {output_mark:#x} return\n"
+        "    {skip_dns}{is_input} meta mark set {input_mark:#x} return\n"
     ));
-    out.push_str(&format!(
-        "    ct mark {input_mark:#x} meta mark set {input_mark:#x} return\n"
-    ));
+    if dns {
+        out.push_str(&format!(
+            "    meta l4proto {{ icmp, ipv6-icmp }} meta mark {input_mark:#x} {ct_input} return\n"
+        ));
+        out.push_str(&format!("    meta l4proto {{ icmp, ipv6-icmp }} {is_input} meta mark set {input_mark:#x} return\n"));
+    }
     if hook == "prerouting" {
         out.push_str(&format!("    iifname \"{name}\" return\n"));
         for bridge in &context.bridge_interfaces {
@@ -136,6 +155,9 @@ pub fn render_nft(
     local: &(Vec<String>, Vec<String>),
 ) -> String {
     let (input_mark, _, _) = effective_marks(options);
+    let masks = MarkMasks::new(effective_marks(options));
+    let ct_input = masks.ct_set(input_mark);
+    let is_input = masks.ct_is(input_mark);
     let queue = effective_nfqueue(options);
     let mark_mode = !options.auto_redirect_disable_mark_mode;
     let addresses = route_addresses(options, context);
@@ -178,7 +200,7 @@ pub fn render_nft(
         if hook == "output" {
             // Reply traffic of tun flows keeps the input mark.
             rules.push_str(&format!(
-                "    ct direction reply ct mark {input_mark:#x} meta mark set {input_mark:#x} return\n"
+                "    ct direction reply {is_input} meta mark set {input_mark:#x} return\n"
             ));
         }
         rules.push_str("    ct direction reply return\n");
@@ -198,6 +220,9 @@ pub fn render_nft(
         rules.push_str(&nft_exclude_rules(
             options, name, context, &addresses, hook, true,
         ));
+        if hijack && (hook == "prerouting" || mark_mode) {
+            rules.push_str("    meta l4proto { tcp, udp } th dport 53 return\n");
+        }
         rules.push_str(&format!(
             "    meta l4proto tcp counter queue num {queue} bypass\n"
         ));
@@ -226,7 +251,7 @@ pub fn render_nft(
         ));
     }
 
-    // NAT chains: DNS DNAT (UDP hijack) + TCP redirect.
+    // NAT chains: DNS DNAT precedes the generic TCP redirect.
     let nat_rules = |hook: &str| -> String {
         let mut rules = nft_exclude_rules(options, name, context, &addresses, hook, false);
         if !options.exclude_mptcp {
@@ -234,25 +259,40 @@ pub fn render_nft(
             // (nftablesCreateExcludeRules NAT verdict).
             rules.push_str("    tcp option mptcp exists counter drop\n");
         }
-        if hijack {
-            if let Some(dns) = dns4 {
-                rules.push_str(&format!(
-                    "    meta nfproto ipv4 meta l4proto udp th dport 53 ip daddr != {dns} counter dnat ip to {dns}\n"
-                ));
-            }
-            if let Some(dns) = dns6 {
-                rules.push_str(&format!(
-                    "    meta nfproto ipv6 meta l4proto udp th dport 53 ip6 daddr != {dns} counter dnat ip6 to {dns}\n"
-                ));
+        if hijack && (hook == "prerouting" || mark_mode) {
+            let mark = if mark_mode {
+                format!("meta mark set {input_mark:#x} {ct_input} ")
+            } else {
+                String::new()
+            };
+            for (enabled, family, ip, dns) in [
+                (enable4, "ipv4", "ip", dns4),
+                (enable6, "ipv6", "ip6", dns6),
+            ] {
+                let Some(dns) = dns.filter(|_| enabled) else {
+                    continue;
+                };
+                let scope = if hook == "output" {
+                    "oifname \"lo\" return\n".to_owned()
+                } else if ip == "ip" {
+                    "ip saddr 169.254.0.0/16 return\n".to_owned()
+                } else {
+                    "ip6 saddr fe80::/10 return\n".to_owned()
+                };
+                let prefix =
+                    format!("    meta nfproto {family} meta l4proto {{ tcp, udp }} th dport 53 ");
+                rules.push_str(&format!("{prefix}{scope}"));
+                rules.push_str(&format!("{prefix}{ip} daddr {dns} return\n"));
+                rules.push_str(&format!("{prefix}counter {mark}dnat {ip} to {dns}\n"));
             }
         }
         if hook == "output" && !mark_mode {
             rules.push_str(&format!(
-                "    oifname \"{name}\" meta l4proto tcp ct mark set {input_mark:#x} counter redirect to :{port}\n"
+                "    oifname \"{name}\" meta l4proto tcp {ct_input} counter redirect to :{port}\n"
             ));
         } else {
             rules.push_str(&format!(
-                "    meta l4proto tcp ct mark set {input_mark:#x} counter redirect to :{port}\n"
+                "    meta l4proto tcp {ct_input} counter redirect to :{port}\n"
             ));
         }
         rules
@@ -275,19 +315,22 @@ pub fn render_nft(
             let (loop4, loop6) = split_family(&options.loopback_address);
             if !loop4.is_empty() {
                 rules.push_str(&format!(
-                    "    ip daddr @inet4_loopback_address_set meta mark set {input_mark:#x} ct mark set {input_mark:#x} return\n"
+                    "    ip daddr @inet4_loopback_address_set meta mark set {input_mark:#x} {ct_input} return\n"
                 ));
             }
             if !loop6.is_empty() {
                 rules.push_str(&format!(
-                    "    ip6 daddr @inet6_loopback_address_set meta mark set {input_mark:#x} ct mark set {input_mark:#x} return\n"
+                    "    ip6 daddr @inet6_loopback_address_set meta mark set {input_mark:#x} {ct_input} return\n"
                 ));
             }
             rules.push_str(&nft_exclude_rules(
                 options, name, context, &addresses, hook, false,
             ));
+            if hijack {
+                rules.push_str("    meta l4proto { tcp, udp } th dport 53 return\n");
+            }
             rules.push_str(&format!(
-                "    meta l4proto {{ udp, icmp, ipv6-icmp }} counter meta mark set {input_mark:#x} ct mark set {input_mark:#x}\n"
+                "    meta l4proto {{ udp, icmp, ipv6-icmp }} counter meta mark set {input_mark:#x} {ct_input}\n"
             ));
             rules
         };

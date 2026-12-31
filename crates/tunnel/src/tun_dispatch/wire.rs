@@ -460,3 +460,47 @@ pub(crate) fn relay_packets(packet: Vec<u8>, info: &PacketInfo, mtu: u32) -> Rel
     }
     Relay::TooBig
 }
+
+/// Source fragmentation for locally synthesized UDP only (sing-tun
+/// stack_go_io.go writeDeviceDatagram and flow_mtu.go). The transport
+/// checksum already covers the complete datagram before it is split.
+pub(super) fn local_udp_fragments(
+    mut packet: Vec<u8>,
+    mtu: usize,
+    id: u32,
+) -> Option<Vec<Vec<u8>>> {
+    match packet.first().copied()? {
+        0x45 if packet.len() >= 28 && packet[9] == PROTO_UDP => {
+            let info = packet_info(&packet)?;
+            packet[4..6].copy_from_slice(&(id as u16).to_be_bytes());
+            packet[6..8].fill(0);
+            match relay_packets(packet, &info, mtu as u32) {
+                Relay::Packets(packets) => Some(packets),
+                _ => None,
+            }
+        }
+        0x60..=0x6f if packet.len() >= 48 && packet[6] == PROTO_UDP => {
+            let chunk = mtu.checked_sub(48)? & !7;
+            if chunk == 0 {
+                return None;
+            }
+            let bytes = &packet[40..];
+            let mut parts = Vec::with_capacity(bytes.len().div_ceil(chunk));
+            for (index, part) in bytes.chunks(chunk).enumerate() {
+                let offset = index * chunk;
+                let more = offset + part.len() < bytes.len();
+                let mut frame = Vec::with_capacity(48 + part.len());
+                frame.extend(&packet[..40]);
+                frame[4..6].copy_from_slice(&((8 + part.len()) as u16).to_be_bytes());
+                frame[6] = 44;
+                frame.extend([PROTO_UDP, 0]);
+                frame.extend(((offset as u16) | u16::from(more)).to_be_bytes());
+                frame.extend(id.to_be_bytes());
+                frame.extend(part);
+                parts.push(frame);
+            }
+            Some(parts)
+        }
+        _ => None,
+    }
+}

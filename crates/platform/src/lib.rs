@@ -66,6 +66,20 @@ mod linux_rule_tests {
     mod auto_redirect {
         use super::*;
         include!("auto_redirect/options.rs");
+        use common::inbound::AutoRedirectContext;
+        use std::{io::Write, process::Command};
+        mod run_helpers {
+            include!("auto_redirect/run_helpers.rs");
+        }
+        use run_helpers::*;
+        mod nft {
+            include!("auto_redirect/nft.rs");
+        }
+        use nft::*;
+        mod iptables {
+            include!("auto_redirect/iptables.rs");
+        }
+        include!("auto_redirect/rule_tests.rs");
     }
     #[allow(dead_code)]
     mod routes {

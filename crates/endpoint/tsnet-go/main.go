@@ -12,6 +12,15 @@ import (
 	"unsafe"
 )
 
+//export SbTsnetSSHChild
+func SbTsnetSSHChild(raw *C.char) *C.char {
+	var args []string
+	if raw == nil || json.Unmarshal([]byte(C.GoString(raw)), &args) != nil {
+		return replyJSON(nil, fmt.Errorf("invalid SSH helper request"))
+	}
+	return replyJSON(true, runSSHChild(args))
+}
+
 // ABI version; the Rust host refuses a library whose version
 // does not match exactly.
 const abiVersion = 1
@@ -63,8 +72,10 @@ func decodeRequest[T any](raw *C.char) (T, error) {
 //export SbTsnetVersion
 func SbTsnetVersion() *C.char {
 	return replyJSON(map[string]any{
-		"abi":     abiVersion,
-		"sidecar": "sing-box tsnet sidecar",
+		"abi":              abiVersion,
+		"ssh_server":       checkSSH() == nil,
+		"taildrop_receive": canReceive(),
+		"sidecar":          "sing-box tsnet sidecar",
 	}, nil)
 }
 

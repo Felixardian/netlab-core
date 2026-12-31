@@ -13,8 +13,10 @@
 extern "C" {
 #endif
 
-/* {"abi":1,"sidecar":"..."} */
+/* {"abi":1,"sidecar":"...","ssh_server":bool,"taildrop_receive":bool} */
 char *SbTsnetVersion(void);
+/* Optional in ABI v1, invoked only by the CLI on SDK helper re-exec. */
+char *SbTsnetSSHChild(const char *args_json);
 /* config JSON -> status JSON including "handle" */
 char *SbTsnetStart(const char *config_json);
 char *SbTsnetStatus(int64_t handle);

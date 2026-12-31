@@ -259,10 +259,27 @@ pub(crate) fn checksum_sum(a: &[u8], b: &[u8]) -> u16 {
 /// the packet. Fragments are reassembled before reaching this
 /// point, so transport checksums cover a complete segment.
 pub(crate) fn validate_ingress_packet(
-    mut packet: Vec<u8>,
+    packet: Vec<u8>,
     parsed: &netstack::stack::ParsedPacket,
     stats: &Arc<StatsInner>,
 ) -> Option<Vec<u8>> {
+    let protocol = parsed.protocol;
+    let result = validated_datagram(packet, parsed);
+    if result.is_none() && protocol == PROTO_UDP {
+        stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+/// Also used after reassembly on a FlowPort, before accepting a reverse
+/// mapping. In particular a corrupt UDP datagram cannot be repaired by NAT.
+pub(crate) fn validated_datagram(
+    mut packet: Vec<u8>,
+    parsed: &netstack::stack::ParsedPacket,
+) -> Option<Vec<u8>> {
+    if parsed.fragmented {
+        return None;
+    }
     let header_len = parsed.payload_offset;
     let total_len = match parsed.src {
         IpAddr::V4(_) => {
@@ -356,13 +373,7 @@ pub(crate) fn validate_ingress_packet(
         }
         _ => true,
     };
-    if !valid {
-        if parsed.protocol == PROTO_UDP {
-            stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        return None;
-    }
-    Some(packet)
+    valid.then_some(packet)
 }
 
 /// Bounded IP fragment reassembly (sing-tun
@@ -459,6 +470,19 @@ impl FragmentCache {
         // (RFC 791 / RFC 8200 section 4.5).
         if more && data.len() % 8 != 0 {
             return Err(());
+        }
+        // Atomic fragments are independent datagrams, never pieces
+        // of a concurrent set that happens to reuse their identifier.
+        if offset == 0 && !more {
+            return Err(());
+        }
+        if key.0.is_ipv6() && offset == 0 {
+            // RFC 7112: the complete upper-layer header must fit in the
+            // first fragment, even behind fragmentable extensions.
+            if !complete_first_v6_header(key.3, data) {
+                self.sets.remove(&key);
+                return Err(());
+            }
         }
         // An expired set under this key must not merge
         // with a new datagram reusing the identification.
@@ -610,6 +634,29 @@ impl FragmentCache {
     }
 }
 
+fn complete_first_v6_header(mut next: u8, mut data: &[u8]) -> bool {
+    for _ in 0..16 {
+        let len = match next {
+            0 | 44 => return false,
+            43 | 60 if data.len() >= 2 => (usize::from(data[1]) + 1) * 8,
+            51 if data.len() >= 2 => (usize::from(data[1]) + 2) * 4,
+            43 | 51 | 60 => return false,
+            PROTO_TCP => {
+                return data.len() >= 20
+                    && (20..=data.len()).contains(&(usize::from(data[12] >> 4) * 4))
+            }
+            PROTO_UDP | PROTO_ICMPV6 => return data.len() >= 8,
+            _ => return !data.is_empty(),
+        };
+        if len > data.len() {
+            return false;
+        }
+        next = data[0];
+        data = &data[len..];
+    }
+    false
+}
+
 /// (key, header template, offset, more-fragments, data)
 #[allow(clippy::type_complexity)]
 pub(crate) fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, bool, &[u8])> {
@@ -624,6 +671,10 @@ pub(crate) fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, 
                 return None;
             }
             let field = u16::from_be_bytes([packet[6], packet[7]]);
+            // DF and reserved bits cannot describe a fragmented datagram.
+            if field & 0xc000 != 0 {
+                return None;
+            }
             let more = field & 0x2000 != 0;
             let offset = (field & 0x1fff) as usize * 8;
             let src = IpAddr::V4(Ipv4Addr::new(
@@ -697,6 +748,9 @@ pub(crate) fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, 
                 packet[frag_offset + 6],
                 packet[frag_offset + 7],
             ]);
+            if matches!(frag_next, 0 | 44) {
+                return None;
+            }
             let mut header = packet[..frag_offset].to_vec();
             header[next_header_field] = frag_next;
             Some((

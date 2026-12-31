@@ -126,6 +126,13 @@ fn version_matrix_six_cases() {
         fingerprinted.min_version = min.into();
         fingerprinted.max_version = max.into();
         let result = tcp(&fingerprinted);
+        if (min, max) == ("1.2", "1.2") {
+            assert_eq!(result.unwrap().offered_versions, [TlsVersion::V12]);
+            let mut unsupported = utls("chrome");
+            unsupported.max_version = "1.2".into();
+            assert!(tcp(&unsupported).is_err());
+            continue;
+        }
         assert_eq!(result.is_ok(), tls13_ok, "tls13 {min}/{max}: {result:?}");
         if let Ok(resolved) = result {
             assert_eq!(resolved.backend, TlsBackend::CustomTls13);

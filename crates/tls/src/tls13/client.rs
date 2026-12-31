@@ -230,7 +230,15 @@ pub(crate) async fn dial_tls13_inner(
             *version == common::utls_catalog::GREASE_PLACEHOLDER
                 || (*version >= min_wire && *version <= max_wire)
         });
-        if !shape.versions.contains(&0x0304) {
+        if allow12 && tls.max_version == "1.2" {
+            // A 1.2-only offer must not advertise 1.3 or unsupported suites.
+            shape
+                .ciphers
+                .retain(|id| matches!(*id, 0xc02b | 0xc02c | 0xc02f | 0xc030));
+            if shape.ciphers.is_empty() || !shape.versions.contains(&0x0303) {
+                return Err(msg("tls12: fingerprint has no compatible offer"));
+            }
+        } else if !shape.versions.contains(&0x0304) {
             return Err(msg(
                 "tls13: fingerprint hello offers no TLS 1.3 within the configured version bounds",
             ));
@@ -364,7 +372,7 @@ pub(crate) async fn dial_tls13_inner(
                 r.take(34)?;
                 r.vec8()?;
                 let id = r.u16()?;
-                if first[0] == 2 && matches!(id, 0xc02b | 0xc02c) {
+                if first[0] == 2 && matches!(id, 0xc02b | 0xc02c | 0xc02f | 0xc030) {
                     if early_ccs {
                         return Err(msg("tls12: premature ChangeCipherSpec"));
                     }
@@ -380,6 +388,9 @@ pub(crate) async fn dial_tls13_inner(
                         bytes,
                     )
                     .await;
+                }
+                if tls.max_version == "1.2" {
+                    return Err(msg("tls12: server selected an unoffered suite or version"));
                 }
                 if !bytes.is_empty() {
                     return Err(msg("tls13: trailing bytes after ServerHello"));
@@ -1685,6 +1696,8 @@ fn hello12<'a>(
     let rustls::SupportedCipherSuite::Tls12(suite) = (match id {
         0xc02c => TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         0xc02b => TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        0xc02f => TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        0xc030 => TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
         _ => return Err(msg("tls12: unsupported cipher suite")),
     }) else {
         return Err(msg("tls12: invalid suite provider"));
@@ -1695,9 +1708,19 @@ fn hello12<'a>(
     offer.vec8()?;
     let mut extensions = Reader::new(offer.vec16()?);
     let mut offered = Vec::new();
+    let mut protocols = Vec::new();
     while extensions.pos < extensions.data.len() {
-        offered.push(extensions.u16()?);
-        extensions.vec16()?;
+        let id = extensions.u16()?;
+        offered.push(id);
+        let ext = extensions.vec16()?;
+        if id == 16 {
+            let mut list = Reader::new(ext);
+            let mut names = Reader::new(list.vec16()?);
+            exhausted12(&list)?;
+            while names.pos < names.data.len() {
+                protocols.push(names.vec8()?);
+            }
+        }
     }
     let mut ex = Reader::new(r.vec16()?);
     exhausted12(&r)?;
@@ -1716,7 +1739,21 @@ fn hello12<'a>(
             11 if !data.is_empty()
                 && data[0] as usize + 1 == data.len()
                 && data[1..].contains(&0) => {}
-            16 if data == b"\x00\x09\x08http/1.1" => alpn = Some("http/1.1".into()),
+            16 => {
+                let mut ext = Reader::new(data);
+                let mut names = Reader::new(ext.vec16()?);
+                let protocol = names.vec8()?;
+                exhausted12(&names)?;
+                exhausted12(&ext)?;
+                if protocol.is_empty() || !protocols.contains(&protocol) {
+                    return Err(msg("tls12: unoffered ALPN"));
+                }
+                alpn = Some(
+                    std::str::from_utf8(protocol)
+                        .map_err(|_| msg("tls12: invalid ALPN"))?
+                        .to_owned(),
+                );
+            }
             _ => {
                 return Err(msg(format!(
                     "tls12: unsupported or invalid ServerHello extension {tag}"
@@ -1805,6 +1842,7 @@ fn verify12(
 
 fn exchange12(
     body: &[u8],
+    suite: &rustls::Tls12CipherSuite,
     leaf: &[u8],
     shape: &Shape,
     cr: &[u8],
@@ -1821,22 +1859,35 @@ fn exchange12(
     let sig = r.vec16()?;
     exhausted12(&r)?;
     if !shape.groups.contains(&group)
-        || !matches!(group, 29 | 23)
+        || !matches!(group, 29 | 23 | 24)
         || (group == 23 && (point.len() != 65 || point[0] != 4))
+        || (group == 24 && (point.len() != 97 || point[0] != 4))
         || !shape.sigalgs.contains(&scheme)
-        || scheme != 0x0403
+        || !suite.sign.contains(&rustls::SignatureScheme::from(scheme))
+        || !matches!(
+            scheme,
+            0x0403 | 0x0503 | 0x0804 | 0x0805 | 0x0806 | 0x0401 | 0x0501 | 0x0601
+        )
     {
         return Err(msg("tls12: unsupported group or server signature scheme"));
     }
     // Proof of possession is mandatory even under explicit insecure or pins.
     let der = rustls::pki_types::CertificateDer::from(leaf);
     let ee = webpki::EndEntityCert::try_from(&der).map_err(|_| msg("tls12: malformed leaf"))?;
-    ee.verify_signature(
-        webpki::aws_lc_rs::ECDSA_P256_SHA256,
-        &[cr, sr, params].concat(),
-        sig,
-    )
-    .map_err(|_| msg("tls12: invalid ServerKeyExchange signature"))?;
+    let signed = [cr, sr, params].concat();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let valid = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(id, _)| *id == rustls::SignatureScheme::from(scheme))
+        .is_some_and(|(_, algs)| {
+            algs.iter()
+                .any(|alg| ee.verify_signature(*alg, &signed, sig).is_ok())
+        });
+    if !valid {
+        return Err(msg("tls12: invalid ServerKeyExchange signature"));
+    }
     let share = gen_key_share_with_x25519(group, None)?;
     let mut ckx = vec![share.public.len() as u8];
     ckx.extend_from_slice(&share.public);
@@ -1945,7 +1996,7 @@ async fn finish12(
     if ske[0] != 12 {
         return Err(msg("tls12: expected ServerKeyExchange"));
     }
-    let (ckx, shared) = exchange12(&ske[4..], &leaf, shape, &cr, sr)?;
+    let (ckx, shared) = exchange12(&ske[4..], suite, &leaf, shape, &cr, sr)?;
     log.extend_from_slice(&ske);
     let mut done = message12(&mut stream, &mut pending).await?;
     let requested = done[0] == 13;
@@ -2286,6 +2337,71 @@ mod server_hello_tests {
 mod u3_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn batch135_tls12_verified_http() {
+        for (name, alpn, max) in [
+            ("firefox", "h2", "1.2"),
+            ("safari", "http/1.1", "1.2"),
+            ("firefox", "h2", "1.3"),
+            ("safari", "h2", "1.2"),
+        ] {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let server = common::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert.cert.pem()],
+                key: vec![cert.key_pair.serialize_pem()],
+                min_version: "1.2".into(),
+                max_version: "1.2".into(),
+                ..Default::default()
+            };
+            let options = TlsOptions {
+                enabled: true,
+                server_name: Some("localhost".into()),
+                certificate: server.certificate.clone(),
+                alpn: vec!["h2".into(), "http/1.1".into()],
+                max_version: max.into(),
+                utls: Some(common::UtlsOptions {
+                    enabled: true,
+                    fingerprint: name.into(),
+                }),
+                ..Default::default()
+            };
+            let config = crate::tls::tls_server_config(&server, &[alpn]).unwrap();
+            let (a, b) = tokio::io::duplex(65536);
+            let peer = tokio::spawn(async move {
+                let mut socket = tokio_rustls::TlsAcceptor::from(config)
+                    .accept(b)
+                    .await
+                    .unwrap();
+                let tls = socket.get_ref().1;
+                assert_eq!(
+                    tls.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_2)
+                );
+                assert!(matches!(
+                    u16::from(tls.negotiated_cipher_suite().unwrap().suite()),
+                    0xc02b | 0xc02c
+                ));
+                assert_eq!(tls.alpn_protocol(), Some(alpn.as_bytes()));
+                let mut data = [0; 4];
+                socket.read_exact(&mut data).await.unwrap();
+                socket.write_all(&data).await.unwrap();
+                socket.flush().await.unwrap();
+            });
+            let (mut socket, negotiated) =
+                crate::tls::tls_wrap_alpn(Box::pin(a), &options, "localhost")
+                    .await
+                    .unwrap();
+            assert_eq!(negotiated.as_deref(), Some(alpn));
+            socket.write_all(b"test").await.unwrap();
+            socket.flush().await.unwrap();
+            let mut reply = [0; 4];
+            socket.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"test");
+            peer.await.unwrap();
+        }
+    }
+
     #[test]
     fn eligibility_and_version_guards() {
         let mut t = TlsOptions {
@@ -2311,7 +2427,7 @@ mod u3_tests {
         assert_eq!(resolve(&t).unwrap().offered_versions, [V13]);
         t.min_version.clear();
         t.max_version = "1.2".into();
-        assert!(resolve(&t).is_err());
+        assert_eq!(resolve(&t).unwrap().offered_versions, [V12]);
         t.max_version.clear();
         t.alpn.clear();
         assert_eq!(resolve(&t).unwrap().offered_versions, [V13]);

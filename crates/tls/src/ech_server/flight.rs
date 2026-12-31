@@ -253,10 +253,66 @@ pub struct ServerFlight {
     pub exporter_secret: Vec<u8>,
 }
 
+pub(crate) fn server_suite(
+    tls: &common::InboundTlsOptions,
+    hello: &HelloParts,
+) -> Result<(Suite, u16), FlightError> {
+    // Cipher suite: server preference, honoring the
+    // cipher_suites name filter like tls_server_config.
+    let suite = [0x1301u16, 0x1303, 0x1302]
+        .into_iter()
+        .filter(|id| hello.cipher_suites.contains(id))
+        .find(|id| {
+            tls.cipher_suites.is_empty()
+                || tls.cipher_suites.iter().any(|name| {
+                    let name = name.to_ascii_uppercase();
+                    match id {
+                        0x1301 => name.contains("AES_128_GCM"),
+                        0x1302 => name.contains("AES_256_GCM"),
+                        _ => name.contains("CHACHA20"),
+                    }
+                })
+        })
+        .and_then(Suite::from_id);
+    let Some(suite) = suite else {
+        return Err(FlightError::new(
+            40, // handshake_failure
+            "tls: no common TLS 1.3 cipher suite",
+        ));
+    };
+    let suite_id = match suite {
+        Suite::Aes128Sha256 => 0x1301u16,
+        Suite::Aes256Sha384 => 0x1302,
+        Suite::ChaChaSha256 => 0x1303,
+    };
+    Ok((suite, suite_id))
+}
+
+pub(crate) fn server_groups(tls: &common::InboundTlsOptions) -> Vec<u16> {
+    let curve_allowed = |group: u16| {
+        tls.curve_preferences.is_empty()
+            || tls.curve_preferences.iter().any(|name| {
+                let name = name.to_ascii_uppercase();
+                match group {
+                    29 => name.contains("X25519") && !name.contains("MLKEM"),
+                    4588 => name.contains("MLKEM"),
+                    23 => name.contains("P256") || name.contains("SECP256"),
+                    24 => name.contains("P384") || name.contains("SECP384"),
+                    25 => name.contains("P521") || name.contains("SECP521"),
+                    _ => false,
+                }
+            })
+    };
+    [29u16, 4588, 23, 24, 25]
+        .into_iter()
+        .filter(|g| curve_allowed(*g))
+        .collect()
+}
+
 /// Build the TLS 1.3 server flight for a classified
 /// ClientHello. `extra_ee` carries transport-specific
 /// EncryptedExtensions (QUIC transport parameters, 0x39).
-/// No HelloRetryRequest is generated: a key share for
+/// The TCP caller handles HelloRetryRequest first. A share for
 /// x25519 / X25519MLKEM768 / secp256r1 / secp384r1 /
 /// secp521r1 must be present, as Go/rustls clients send.
 #[allow(clippy::too_many_arguments)]
@@ -289,64 +345,20 @@ pub fn build_server_flight(
             ));
         }
     }
-    // Cipher suite: server preference, honoring the
-    // cipher_suites name filter like tls_server_config.
-    let suite = [0x1301u16, 0x1303, 0x1302]
-        .into_iter()
-        .filter(|id| hello.cipher_suites.contains(id))
-        .find(|id| {
-            tls.cipher_suites.is_empty()
-                || tls.cipher_suites.iter().any(|name| {
-                    let name = name.to_ascii_uppercase();
-                    match id {
-                        0x1301 => name.contains("AES_128_GCM"),
-                        0x1302 => name.contains("AES_256_GCM"),
-                        _ => name.contains("CHACHA20"),
-                    }
-                })
-        })
-        .and_then(Suite::from_id);
-    let Some(suite) = suite else {
-        return Err(FlightError::new(
-            40, // handshake_failure
-            "tls: no common TLS 1.3 cipher suite",
-        ));
-    };
-    let suite_id = match suite {
-        Suite::Aes128Sha256 => 0x1301u16,
-        Suite::Aes256Sha384 => 0x1302,
-        Suite::ChaChaSha256 => 0x1303,
-    };
+    let (suite, suite_id) = server_suite(tls, hello)?;
     // Key share: prefer x25519, then X25519MLKEM768, P-256,
     // P-384, P-521, honoring curve_preferences names.
     let shares = hello_key_shares(hello)?;
-    let curve_allowed = |group: u16| {
-        tls.curve_preferences.is_empty()
-            || tls.curve_preferences.iter().any(|name| {
-                let name = name.to_ascii_uppercase();
-                match group {
-                    29 => name.contains("X25519") && !name.contains("MLKEM"),
-                    4588 => name.contains("MLKEM"),
-                    23 => name.contains("P256") || name.contains("SECP256"),
-                    24 => name.contains("P384") || name.contains("SECP384"),
-                    25 => name.contains("P521") || name.contains("SECP521"),
-                    _ => false,
-                }
-            })
-    };
-    let selected = [29u16, 4588, 23, 24, 25]
-        .into_iter()
-        .filter(|group| curve_allowed(*group))
-        .find_map(|group| {
-            shares
-                .iter()
-                .find(|(g, _)| *g == group)
-                .map(|(_, share)| (group, share.clone()))
-        });
+    let selected = server_groups(tls).into_iter().find_map(|group| {
+        shares
+            .iter()
+            .find(|(g, _)| *g == group)
+            .map(|(_, share)| (group, share.clone()))
+    });
     let Some((group, client_share)) = selected else {
         return Err(FlightError::new(
             40,
-            "tls: no supported key share in client hello (HelloRetryRequest unimplemented)",
+            "tls: no supported key share in client hello (a retry or a mutually supported share is required)",
         ));
     };
     let (server_share, shared) = server_key_share(group, &client_share)?;
