@@ -2090,7 +2090,11 @@ impl TcpEngine {
             let cwnd_room = (conn.cong.cwnd - flight).max(0.0) as usize;
             let una = conn.tx_una as u64;
             let wnd_room = (una + conn.peer_wnd).saturating_sub(conn.tx_sent as u64) as usize;
-            let mut room = cwnd_room.min(wnd_room);
+            // Like sing-tun GoConn.nextTransmitLength, size the next
+            // segment before pacing. More tokens cannot expand either
+            // window. Waiting for a full MSS here used to rearm a 1 ms
+            // timer forever when a positive window was smaller than MSS.
+            let len = unsent.min(conn.mss).min(cwnd_room).min(wnd_room);
             // Pacing (all congestion controls): BBR at
             // bw x gain, cubic/reno at cwnd/srtt. Token
             // bucket, burst cap max(10 MSS, half a window of
@@ -2135,18 +2139,15 @@ impl TcpEngine {
                     .min(conn.cong.cwnd / 2.0)
                     .max(conn.mss as f64 * 10.0);
                 conn.cong.pacing_tokens = (conn.cong.pacing_tokens + rate * elapsed).min(burst_cap);
-                room = room.min(conn.cong.pacing_tokens.max(0.0) as usize);
-                if room < conn.mss.min(unsent) && cwnd_room > 0 && wnd_room > 0 {
-                    // Wait for tokens for one segment; the
-                    // caller wakes on pacing_deadline_ms.
-                    let deficit = conn.mss.min(unsent) as f64 - conn.cong.pacing_tokens;
+                if len as f64 > conn.cong.pacing_tokens {
+                    let deficit = len as f64 - conn.cong.pacing_tokens;
                     let wait_ms = (deficit / rate).ceil().max(1.0) as u64;
                     conn.pacing_deadline_ms = Some(now_ms + wait_ms);
                     break;
                 }
                 conn.pacing_deadline_ms = None;
             }
-            if room == 0 {
+            if len == 0 {
                 // Zero window: arm persist probe.
                 let conn = self.conns.get_mut(&id).unwrap();
                 if wnd_room == 0 && conn.persist_deadline_ms.is_none() {
@@ -2155,12 +2156,8 @@ impl TcpEngine {
                 break;
             }
             let conn = self.conns.get(&id).unwrap();
-            let len = unsent.min(room).min(conn.mss);
             // Nagle: hold a small tail while data is unacked.
             if conn.nagle && len < conn.mss && conn.flight() > 0 && unsent < conn.mss {
-                break;
-            }
-            if len == 0 {
                 break;
             }
             let start = conn.tx_sent;
@@ -3735,6 +3732,65 @@ mod tests {
             assert!(seg.payload_len() > 0, "no pure ACK before data");
             assert_eq!(seg.ack, 1001 + 2896, "ACK piggybacked");
         }
+    }
+
+    #[test]
+    fn tun_pacing_respects_a_sub_mss_peer_window() {
+        let (mut e, id, isn) = tun_established();
+        let base = isn.wrapping_add(1);
+        // First ACK measures RTT and advertises one scaled window unit.
+        e.write(id, b"r", 20);
+        e.take_output();
+        let ack = base.wrapping_add(1);
+        e.input(&client_packet(1001, ack, FLAG_ACK, 1, &[], &[], 0), 30);
+        let window = 1 << 7;
+        let mss = e.mss(id);
+        assert!(e.conns[&id].srtt_ms.is_some() && window < mss);
+        e.write(id, &vec![7; 2 * mss], 31);
+        // With enough tokens the window can make progress immediately.
+        // The old check rearmed a 1 ms wake even with a full bucket.
+        let out = e.take_output();
+        assert_eq!(out.len(), 1, "a narrow window must not stall the flow");
+        assert_eq!(parse_segment(&out[0]).unwrap().payload_len(), window);
+        assert_eq!(e.conns[&id].pacing_deadline_ms, None);
+        assert!(e.next_deadline_ms().is_some_and(|due| due > 32));
+        // A real zero window retains persist. A subsequent window update
+        // must drain the rest without re-sending the first bytes.
+        let ack = ack.wrapping_add(window as u32);
+        e.input(&client_packet(1001, ack, FLAG_ACK, 0, &[], &[], 0), 33);
+        assert!(e.take_output().is_empty());
+        assert!(e.conns[&id].persist_deadline_ms.is_some());
+        e.input(&client_packet(1001, ack, FLAG_ACK, 100, &[], &[], 0), 34);
+        let out = e.take_output();
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, ack);
+        // Nagle holds the short tail until this full segment is ACKed.
+        assert_eq!(e.conns[&id].flight(), mss);
+        let ack = ack.wrapping_add(mss as u32);
+        e.input(&client_packet(1001, ack, FLAG_ACK, 100, &[], &[], 0), 35);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let tail = parse_segment(&out[0]).unwrap();
+        assert_eq!(tail.seq, ack);
+        assert_eq!(tail.payload_len(), mss - window);
+    }
+
+    #[test]
+    fn tun_pacing_waits_only_for_tokens_the_window_can_use() {
+        let (mut e, id, _) = tun_established();
+        let mss = e.mss(id);
+        let c = e.conns.get_mut(&id).unwrap();
+        c.cong.cwnd = (10 * mss) as f64;
+        c.srtt_ms = Some(100.0);
+        c.cong.pacing_tokens = 0.0;
+        c.cong.pacing_last_us = 20_000;
+        c.peer_wnd = 64;
+        e.write(id, &vec![1; mss], 20);
+        assert!(e.take_output().is_empty());
+        assert_eq!(e.next_deadline_ms(), Some(21));
+        e.poll(21);
+        assert_eq!(e.conns[&id].flight(), 64);
+        assert_eq!(e.conns[&id].pacing_deadline_ms, None);
+        assert!(e.next_deadline_ms().is_some_and(|due| due > 22));
     }
 
     #[test]
