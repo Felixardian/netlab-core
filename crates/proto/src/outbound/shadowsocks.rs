@@ -573,41 +573,34 @@ async fn shadowsocks_dial_inner(
     let salt = random_bytes(key_len);
     let enc = ClassicClientCipher::new(method, &ss_subkey(&master, &salt, key_len));
     stream.write_all(&salt).await?;
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (app, mut app_wr) = tokio::io::duplex(64 * 1024);
     let (mut rd, wr) = tokio::io::split(stream);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let method_w = method.to_string();
-    let (start, wait) = tokio::sync::oneshot::channel::<(ClassicSend, usize)>();
+    let (start, wait) = tokio::sync::oneshot::channel::<WireHandoff>();
     let send = ClassicSend {
-        wr,
         enc,
         counter: 0,
         first: Some(addr),
         frame: Vec::new(),
     };
     runtime::spawn_scoped(async move {
-        let Ok((mut send, written)) = wait.await else {
+        let Ok((mut wr, frame, written, mut queue, recycle)) = wait.await else {
             return;
         };
-        // A short write may have committed a prefix. Finish exactly that
-        // frame before reading more data, without sealing it a second time.
-        if send.wr.write_all(&send.frame[written..]).await.is_err() {
+        // The first frame may already have a committed prefix. Drain the
+        // suffix exactly once before consuming any of the queued frames.
+        if wr.write_all(&frame[written..]).await.is_err() {
             return;
         }
-        // Once the socket stalls, this task owns all later writes.
-        // Drain only what is already available, never wait to fill a batch.
-        let mut buf = vec![0; CLASSIC_BATCH];
-        loop {
-            match app_rd.read(&mut buf).await {
-                Ok(0) if send.first.is_none() => break,
-                Ok(n) => send.prepare(&buf[..n]),
-                Err(_) => break,
-            }
-            if send.wr.write_all(&send.frame).await.is_err() {
+        drop(frame);
+        while let Some(mut next) = queue.recv().await {
+            if wr.write_all(&next).await.is_err() {
                 return;
             }
+            next.clear();
+            let _ = recycle.try_send(next);
         }
-        let _ = send.wr.shutdown().await;
+        let _ = wr.shutdown().await;
     });
     // encrypted chunks -> app; first reads server salt.
     let failure = super::handshake::ReadFailure::default();
@@ -701,7 +694,9 @@ async fn shadowsocks_dial_inner(
     });
     Ok(failure.wrap(ClassicClient {
         app,
-        direct: Some((start, send)),
+        send,
+        wire: Some((start, wr)),
+        queue: None,
     }))
 }
 
@@ -739,7 +734,6 @@ fn seal_ring_frame(key: &ring::aead::LessSafeKey, counter: &mut u64, frame: &mut
 }
 
 struct ClassicSend {
-    wr: tokio::io::WriteHalf<BoxStream>,
     enc: ClassicClientCipher,
     counter: u64,
     first: Option<Vec<u8>>,
@@ -789,19 +783,50 @@ impl ClassicSend {
     }
 }
 
-type SendHandoff = tokio::sync::oneshot::Sender<(ClassicSend, usize)>;
+type WireHandoff = (
+    tokio::io::WriteHalf<BoxStream>,
+    Vec<u8>,
+    usize,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tokio::sync::mpsc::Sender<Vec<u8>>,
+);
 
-// A ready socket accepts a bounded batch inline. Transfer sole ownership
-// to the scoped sender on the first short write, stall, shutdown or drop.
+type DirectWriter = (
+    tokio::sync::oneshot::Sender<WireHandoff>,
+    tokio::io::WriteHalf<BoxStream>,
+);
+
+struct FrameQueue {
+    ready: tokio::sync::mpsc::Sender<Vec<u8>>,
+    free: tokio::sync::mpsc::Receiver<Vec<u8>>,
+}
+
 struct ClassicClient {
     app: tokio::io::DuplexStream,
-    direct: Option<(SendHandoff, ClassicSend)>,
+    send: ClassicSend,
+    wire: Option<DirectWriter>,
+    queue: Option<FrameQueue>,
 }
 
 impl ClassicClient {
     fn handoff(&mut self, written: usize) {
-        if let Some((start, send)) = self.direct.take() {
-            let _ = start.send((send, written));
+        if let Some((start, wr)) = self.wire.take() {
+            if self.send.first.is_some() {
+                self.send.prepare(&[]);
+            }
+            // Both queues share four slots. Each frame is in exactly one of
+            // the queues, in the encoder or in the writer. Never await a
+            // second permit after sealing a record.
+            const SLOTS: usize = 4;
+            let (ready, queue) = tokio::sync::mpsc::channel(SLOTS);
+            let (recycle, free) = tokio::sync::mpsc::channel(SLOTS);
+            for _ in 0..SLOTS {
+                let _ = recycle.try_send(Vec::new());
+            }
+            let frame = std::mem::take(&mut self.send.frame);
+            if start.send((wr, frame, written, queue, recycle)).is_ok() {
+                self.queue = Some(FrameQueue { ready, free });
+            }
         }
     }
 }
@@ -831,31 +856,44 @@ impl tokio::io::AsyncWrite for ClassicClient {
         use std::pin::Pin;
         use std::task::Poll;
 
-        if let Some((start, send)) = self.direct.as_mut() {
-            if data.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            if !start.is_closed() {
-                let data = &data[..data.len().min(CLASSIC_BATCH)];
-                send.prepare(data);
-                match Pin::new(&mut send.wr).poll_write(cx, &send.frame) {
-                    Poll::Ready(Ok(n)) if n == send.frame.len() => send.frame.clear(),
-                    Poll::Ready(Ok(0)) => {
-                        self.direct = None;
-                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
-                    }
-                    Poll::Ready(Ok(n)) => self.handoff(n),
-                    Poll::Pending => self.handoff(0),
-                    Poll::Ready(Err(e)) => {
-                        self.direct = None;
-                        return Poll::Ready(Err(e));
-                    }
-                }
-                return Poll::Ready(Ok(data.len()));
-            }
-            self.handoff(0);
+        use std::io::ErrorKind;
+        let this = &mut *self;
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        Pin::new(&mut self.app).poll_write(cx, data)
+        let data = &data[..data.len().min(CLASSIC_BATCH)];
+        if let Some((start, wr)) = this.wire.as_mut() {
+            if start.is_closed() {
+                this.wire = None;
+                return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+            }
+            this.send.prepare(data);
+            match Pin::new(wr).poll_write(cx, &this.send.frame) {
+                Poll::Ready(Ok(n)) if n == this.send.frame.len() => this.send.frame.clear(),
+                Poll::Ready(Ok(0)) => {
+                    this.wire = None;
+                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+                }
+                Poll::Ready(Ok(n)) => this.handoff(n),
+                Poll::Pending => this.handoff(0),
+                Poll::Ready(Err(e)) => {
+                    this.wire = None;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        } else {
+            let Some(queue) = &mut this.queue else {
+                return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+            };
+            this.send.frame =
+                std::task::ready!(queue.free.poll_recv(cx)).ok_or(ErrorKind::BrokenPipe)?;
+            this.send.prepare(data);
+            queue
+                .ready
+                .try_send(std::mem::take(&mut this.send.frame))
+                .map_err(|_| ErrorKind::BrokenPipe)?;
+        }
+        Poll::Ready(Ok(data.len()))
     }
 
     fn poll_flush(
@@ -867,10 +905,11 @@ impl tokio::io::AsyncWrite for ClassicClient {
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         self.handoff(0);
-        std::pin::Pin::new(&mut self.app).poll_shutdown(cx)
+        self.queue = None;
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -1851,6 +1890,53 @@ mod classic_client_tests {
             .unwrap();
             assert_eq!(plain, tail, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn classic_queued_frames_wait_before_sealing_and_drain_in_order() {
+        use tokio::io::AsyncWrite;
+        let (mut app, mut peer, master, mut addr) = request_pair("aes-128-gcm", 23).await;
+        // Salt and seven bytes of the first frame exhaust the carrier.
+        app.write_all(b"start").await.unwrap();
+        addr.extend_from_slice(b"start");
+        let batch = vec![0x53; CLASSIC_BATCH];
+        for _ in 0..4 {
+            app.write_all(&batch).await.unwrap();
+        }
+        std::future::poll_fn(|cx| {
+            assert!(std::pin::Pin::new(&mut app)
+                .poll_write(cx, b"cancel")
+                .is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let mut wire = Vec::new();
+        let drain = async {
+            peer.read_to_end(&mut wire).await.unwrap();
+        };
+        let finish = async {
+            // Reuse a returned slot after a cancelled write, then drop with
+            // outstanding frames. No counter may be consumed by cancellation.
+            app.write_all(b"end").await.unwrap();
+            drop(app);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(drain, finish);
+        })
+        .await
+        .unwrap();
+        let (salt, body) = wire.split_at(16);
+        let cipher = ss_cipher("aes-128-gcm", &ss_subkey(&master, salt, 16));
+        let mut counter = 0;
+        let mut expected = ss_chunk_encrypt(&cipher, &mut counter, &addr);
+        for _ in 0..4 {
+            for chunk in batch.chunks(CLASSIC_MAX) {
+                expected.extend(ss_chunk_encrypt(&cipher, &mut counter, chunk));
+            }
+        }
+        expected.extend(ss_chunk_encrypt(&cipher, &mut counter, b"end"));
+        assert_eq!(body, expected);
     }
 
     #[tokio::test]
