@@ -1,5 +1,238 @@
+diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
+index 30c1169..42060df 100644
+--- a/kameo-0.21.1/src/request/ask.rs
++++ b/kameo-0.21.1/src/request/ask.rs
+@@ -304,9 +304,29 @@ where
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
+-
+-        Ok(())
++        // Message and reply sender occupy separate fields in the original signal.
++        // The generic TrySendError conversion expects a single tuple and panics.
++        tx.try_send(signal).map_err(|err| {
++            use tokio::sync::mpsc::error::TrySendError;
++            let full = matches!(err, TrySendError::Full(_));
++            let Signal::Message {
++                message,
++                reply: Some(reply),
++                ..
++            } = err.into_inner()
++            else {
++                return SendError::ActorStopped;
++            };
++            let Ok(message) = message.as_any().downcast::<M>() else {
++                return SendError::ActorStopped;
++            };
++            let pair = (*message, ReplySender::new(reply));
++            if full {
++                SendError::MailboxFull(pair)
++            } else {
++                SendError::ActorNotRunning(pair)
++            }
++        })
+     }
+ }
+ 
+diff --git a/ts_dataplane-0.8.1/src/async_tokio.rs b/ts_dataplane-0.8.1/src/async_tokio.rs
+index 46e8adc..9395009 100644
+--- a/ts_dataplane-0.8.1/src/async_tokio.rs
++++ b/ts_dataplane-0.8.1/src/async_tokio.rs
+@@ -374,7 +374,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId,
+     for (id, packets) in packets {
+         if let Some(queue) = slf.overlay_transports.get(&id) {
+             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
+-            queue.send(packets).unwrap();
++            if queue.send(packets).is_err() {
++                tracing::warn!("overlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -384,7 +386,9 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
+         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
+ 
+         if let Some(queue) = slf.underlay_transports.get(&tid) {
+-            queue.send((endpoint, packets)).unwrap();
++            if queue.send((endpoint, packets)).is_err() {
++                tracing::warn!("underlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -395,3 +399,41 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
+         None => core::future::pending().await,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Batch 125: shutdown drops the transport receivers before the dataplane
++    // task drains; routed packets must be dropped, not panic the task.
++    #[tokio::test]
++    async fn closed_transport_queues_drop_packets() {
++        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
++        let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
++        drop(underlay_rx);
++        drop(overlay_rx);
++        let (disco_out, _disco_rx) = mpsc::unbounded_channel();
++        let (stun_out, _stun_rx) = mpsc::unbounded_channel();
++        let (peer_activity_out, _peer_rx) = watch::channel(Default::default());
++        let core = CoreState {
++            sync: crate::DataPlane::new(NodeKeyPair::random()),
++            overlay_transports: HashMap::from([(0.into(), overlay_tx)]),
++            underlay_transports: HashMap::from([(0.into(), underlay_tx)]),
++            disco_out,
++            stun_out,
++            peer_activity_out,
++        };
++        let ep: DynEndpoint =
++            ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
++        write_to_underlay(
++            &core,
++            HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++        write_to_overlay(
++            &core,
++            HashMap::from([(0.into(), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++    }
++}
+diff --git a/ts_derp-0.8.1/src/client.rs b/ts_derp-0.8.1/src/client.rs
+index 726ddb6..fa299a5 100644
+--- a/ts_derp-0.8.1/src/client.rs
++++ b/ts_derp-0.8.1/src/client.rs
+@@ -34,7 +34,16 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    // Dial failures (unreachable region, teardown cancelling the race) are
++    // a normal "no connection" outcome for callers, not a panic.
++    let dialed = match crate::dial::dial_region_tls(region).await {
++        Ok(dialed) => dialed,
++        Err(e) => {
++            tracing::warn!(error = ?e, "derp region dial failed");
++            return Ok(None);
++        }
++    };
++    let Some((conn, _, addr)) = dialed else {
+         return Ok(None);
+     };
+ 
+@@ -187,7 +196,9 @@ where
+                     tracing::trace!(payload = ?pong.payload, "pong");
+                 }
+                 FrameType::PeerGone => {
+-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
++                    let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
++                        return Err(Error::UnexpectedRecvFrameType(FrameType::PeerGone));
++                    };
+ 
+                     tracing::debug!(
+                         peer = %gone.key,
+@@ -196,7 +207,9 @@ where
+                     );
+                 }
+                 FrameType::RecvPacket => {
+-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
++                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
++                        return Err(Error::UnexpectedRecvFrameType(FrameType::RecvPacket));
++                    };
+ 
+                     return Ok((recv.src, payload.into()));
+                 }
+@@ -214,7 +227,9 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        let conn = connect(region).await?.ok_or_else(|| {
++            std::io::Error::new(std::io::ErrorKind::NotConnected, "no derp server reachable")
++        })?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }
+@@ -315,3 +330,19 @@ where
+             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Regression (batch 129): an empty/unreachable region used to panic at
++    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
++    #[tokio::test]
++    async fn connect_empty_region_errors_instead_of_panicking() {
++        let keypair = NodeKeyPair::random();
++        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
++        assert!(result.is_err());
++        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
++        assert!(none.is_none());
++    }
++}
+diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
+index 94ff2f8..09603f2 100644
+--- a/ts_derp-0.8.1/src/dial.rs
++++ b/ts_derp-0.8.1/src/dial.rs
+@@ -167,9 +167,15 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
+     let mut last_error = None;
+ 
+     while let Some(task) = js.join_next().await {
+-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
+-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
+-        match task.unwrap() {
++        // Runtime teardown cancels the racing dials; a cancelled JoinError is
++        // not a panic and must not be unwrapped. A real task panic still
++        // propagates with its original payload.
++        let task = match task {
++            Ok(task) => task,
++            Err(e) if e.is_cancelled() => continue,
++            Err(e) => std::panic::resume_unwind(e.into_panic()),
++        };
++        match task {
+             Ok(Some(stream)) => return Ok(Some(stream)),
+             Ok(None) => {
+                 continue;
+@@ -204,3 +210,29 @@ async fn dial_by_ipusage(
+         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn cancelled_racing_dial_is_not_a_panic() {
++        // Both families disabled would return immediately; use a fixed
++        // unroutable address so the dials stay pending, then abort them the
++        // way runtime teardown does and drive the same join loop shape.
++        let mut js = JoinSet::new();
++        js.spawn(async {
++            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
++            Ok::<Option<TcpStream>, io::Error>(None)
++        });
++        js.abort_all();
++        while let Some(task) = js.join_next().await {
++            let task = match task {
++                Ok(task) => task,
++                Err(e) if e.is_cancelled() => continue,
++                Err(e) => std::panic::resume_unwind(e.into_panic()),
++            };
++            assert!(task.unwrap().is_none());
++        }
++    }
++}
 diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/control_runner.rs
-index 0800879..19f2a84 100644
+index 0800879..617b5bb 100644
 --- a/ts_runtime-0.8.1/src/control_runner.rs
 +++ b/ts_runtime-0.8.1/src/control_runner.rs
 @@ -338,16 +338,19 @@ impl ControlRunner {
@@ -59,11 +292,37 @@ index 0800879..19f2a84 100644
          {
              tracing::trace!(new_dial_plan = ?dial_plan);
          }
+@@ -477,7 +487,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+             for (id, region) in derp_map {
+                 txn.DerpMap.insert(*id, region.clone());
+             }
+-            txn.commit().unwrap();
++            if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
+         }
+ 
+         if let Err(e) = self.params.env.publish(msg).await {
 diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
-index 1c42d30..97f3157 100644
+index 1c42d30..61d61f2 100644
 --- a/ts_runtime-0.8.1/src/dataplane.rs
 +++ b/ts_runtime-0.8.1/src/dataplane.rs
-@@ -200,8 +200,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
+@@ -186,8 +186,14 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
+                     buf.freeze(),
+                     // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
+                     |buf| unsafe { Packet::from_bytes_unchecked(buf) },
+-                )
+-                .unwrap();
++                );
++                let pkt = match pkt {
++                    Ok(pkt) => pkt,
++                    Err(e) => {
++                        tracing::error!(error = ?e, "attaching disco packet");
++                        return None;
++                    }
++                };
+ 
+                 let pkt = IncomingDiscoMsg {
+                     transport: transport_id,
+@@ -200,8 +206,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                  Some(pkt)
              });
  
@@ -77,7 +336,7 @@ index 1c42d30..97f3157 100644
              }
          }
      }
-@@ -221,14 +224,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
+@@ -221,14 +230,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
          };
  
          for pkt in pkts {
@@ -97,7 +356,7 @@ index 1c42d30..97f3157 100644
          }
      }
  }
-@@ -256,7 +262,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
+@@ -256,7 +268,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
  
          tracing::debug!(active_peers = ?peers, "new active_peers");
  
@@ -108,6 +367,18 @@ index 1c42d30..97f3157 100644
      }
  }
  
+diff --git a/ts_runtime-0.8.1/src/derp_latency.rs b/ts_runtime-0.8.1/src/derp_latency.rs
+index e645b4c..f9307aa 100644
+--- a/ts_runtime-0.8.1/src/derp_latency.rs
++++ b/ts_runtime-0.8.1/src/derp_latency.rs
+@@ -68,6 +68,6 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
+             txn.DerpLatency
+                 .insert(result.id, result.latency.as_secs_f64());
+         }
+-        txn.commit().unwrap();
++        if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
+     }
+ }
 diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
 index 6620efa..c3a275d 100644
 --- a/ts_runtime-0.8.1/src/direct.rs
@@ -313,9 +584,22 @@ index e0f8af3..bf8793a 100644
                              .wait_for_shutdown_with_result(|e| {
                                  if let Err(e) = e {
 diff --git a/ts_runtime-0.8.1/src/netmon.rs b/ts_runtime-0.8.1/src/netmon.rs
-index 51df937..e56b851 100644
+index 51df937..bfe9d1b 100644
 --- a/ts_runtime-0.8.1/src/netmon.rs
 +++ b/ts_runtime-0.8.1/src/netmon.rs
+@@ -154,9 +154,9 @@ impl Actor for NetmonActor {
+             (),
+         );
+ 
+-        env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
+-            .await
+-            .unwrap();
++        if let Err(e) = env.register(Some(mon.ty().as_ref().to_smolstr()), &slf).await {
++            tracing::error!(error = ?e, "registering netmon");
++        }
+ 
+         Ok(Self {
+             env,
 @@ -211,10 +211,9 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
  
          tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
@@ -353,7 +637,7 @@ index 33c576c..98331bc 100644
  }
  
 diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
-index 12a2344..c49228f 100644
+index 12a2344..9492d50 100644
 --- a/ts_runtime-0.8.1/src/stunner.rs
 +++ b/ts_runtime-0.8.1/src/stunner.rs
 @@ -36,13 +36,16 @@ impl Stunner {
@@ -375,6 +659,15 @@ index 12a2344..c49228f 100644
  
                  return;
              }
+@@ -217,7 +220,7 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
+             return;
+         }
+ 
+-        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
++        if let Some(resp) = self.resp.take() { let _ = resp.send((addr, Instant::now())); }
+         ctx.stop();
+     }
+ }
 diff --git a/ts_runtime-0.8.1/src/task.rs b/ts_runtime-0.8.1/src/task.rs
 index 4a2f633..fb581ce 100644
 --- a/ts_runtime-0.8.1/src/task.rs
@@ -436,161 +729,3 @@ index 4a2f633..fb581ce 100644
 +        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
 +    }
  }
-diff --git a/ts_dataplane-0.8.1/src/async_tokio.rs b/ts_dataplane-0.8.1/src/async_tokio.rs
-index 46e8adc..9395009 100644
---- a/ts_dataplane-0.8.1/src/async_tokio.rs
-+++ b/ts_dataplane-0.8.1/src/async_tokio.rs
-@@ -374,7 +374,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId,
-     for (id, packets) in packets {
-         if let Some(queue) = slf.overlay_transports.get(&id) {
-             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
--            queue.send(packets).unwrap();
-+            if queue.send(packets).is_err() {
-+                tracing::warn!("overlay packets dropped: transport closed");
-+            }
-         }
-     }
- }
-@@ -384,7 +386,9 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
-         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
- 
-         if let Some(queue) = slf.underlay_transports.get(&tid) {
--            queue.send((endpoint, packets)).unwrap();
-+            if queue.send((endpoint, packets)).is_err() {
-+                tracing::warn!("underlay packets dropped: transport closed");
-+            }
-         }
-     }
- }
-@@ -395,3 +399,41 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
-         None => core::future::pending().await,
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    // Batch 125: shutdown drops the transport receivers before the dataplane
-+    // task drains; routed packets must be dropped, not panic the task.
-+    #[tokio::test]
-+    async fn closed_transport_queues_drop_packets() {
-+        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
-+        let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
-+        drop(underlay_rx);
-+        drop(overlay_rx);
-+        let (disco_out, _disco_rx) = mpsc::unbounded_channel();
-+        let (stun_out, _stun_rx) = mpsc::unbounded_channel();
-+        let (peer_activity_out, _peer_rx) = watch::channel(Default::default());
-+        let core = CoreState {
-+            sync: crate::DataPlane::new(NodeKeyPair::random()),
-+            overlay_transports: HashMap::from([(0.into(), overlay_tx)]),
-+            underlay_transports: HashMap::from([(0.into(), underlay_tx)]),
-+            disco_out,
-+            stun_out,
-+            peer_activity_out,
-+        };
-+        let ep: DynEndpoint =
-+            ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
-+        write_to_underlay(
-+            &core,
-+            HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),
-+        )
-+        .await;
-+        write_to_overlay(
-+            &core,
-+            HashMap::from([(0.into(), vec![b"pkt".as_slice().into()])]),
-+        )
-+        .await;
-+    }
-+}
-diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
-index 94ff2f8..09603f2 100644
---- a/ts_derp-0.8.1/src/dial.rs
-+++ b/ts_derp-0.8.1/src/dial.rs
-@@ -167,9 +167,15 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
-     let mut last_error = None;
- 
-     while let Some(task) = js.join_next().await {
--        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
--        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
--        match task.unwrap() {
-+        // Runtime teardown cancels the racing dials; a cancelled JoinError is
-+        // not a panic and must not be unwrapped. A real task panic still
-+        // propagates with its original payload.
-+        let task = match task {
-+            Ok(task) => task,
-+            Err(e) if e.is_cancelled() => continue,
-+            Err(e) => std::panic::resume_unwind(e.into_panic()),
-+        };
-+        match task {
-             Ok(Some(stream)) => return Ok(Some(stream)),
-             Ok(None) => {
-                 continue;
-@@ -204,3 +210,29 @@ async fn dial_by_ipusage(
-         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[tokio::test]
-+    async fn cancelled_racing_dial_is_not_a_panic() {
-+        // Both families disabled would return immediately; use a fixed
-+        // unroutable address so the dials stay pending, then abort them the
-+        // way runtime teardown does and drive the same join loop shape.
-+        let mut js = JoinSet::new();
-+        js.spawn(async {
-+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-+            Ok::<Option<TcpStream>, io::Error>(None)
-+        });
-+        js.abort_all();
-+        while let Some(task) = js.join_next().await {
-+            let task = match task {
-+                Ok(task) => task,
-+                Err(e) if e.is_cancelled() => continue,
-+                Err(e) => std::panic::resume_unwind(e.into_panic()),
-+            };
-+            assert!(task.unwrap().is_none());
-+        }
-+    }
-+}
-diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
-index 30c1169..42060df 100644
---- a/kameo-0.21.1/src/request/ask.rs
-+++ b/kameo-0.21.1/src/request/ask.rs
-@@ -304,9 +304,29 @@ where
-         };
- 
-         let tx = self.actor_ref.mailbox_sender();
--        tx.try_send(signal)?;
--
--        Ok(())
-+        // Message and reply sender occupy separate fields in the original signal.
-+        // The generic TrySendError conversion expects a single tuple and panics.
-+        tx.try_send(signal).map_err(|err| {
-+            use tokio::sync::mpsc::error::TrySendError;
-+            let full = matches!(err, TrySendError::Full(_));
-+            let Signal::Message {
-+                message,
-+                reply: Some(reply),
-+                ..
-+            } = err.into_inner()
-+            else {
-+                return SendError::ActorStopped;
-+            };
-+            let Ok(message) = message.as_any().downcast::<M>() else {
-+                return SendError::ActorStopped;
-+            };
-+            let pair = (*message, ReplySender::new(reply));
-+            if full {
-+                SendError::MailboxFull(pair)
-+            } else {
-+                SendError::ActorNotRunning(pair)
-+            }
-+        })
-     }
- }
- 

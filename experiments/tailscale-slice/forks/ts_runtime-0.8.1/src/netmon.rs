@@ -154,9 +154,9 @@ impl Actor for NetmonActor {
             (),
         );
 
-        env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
-            .await
-            .unwrap();
+        if let Err(e) = env.register(Some(mon.ty().as_ref().to_smolstr()), &slf).await {
+            tracing::error!(error = ?e, "registering netmon");
+        }
 
         Ok(Self {
             env,

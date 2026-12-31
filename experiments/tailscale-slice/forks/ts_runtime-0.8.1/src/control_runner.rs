@@ -487,7 +487,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             for (id, region) in derp_map {
                 txn.DerpMap.insert(*id, region.clone());
             }
-            txn.commit().unwrap();
+            if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
         }
 
         if let Err(e) = self.params.env.publish(msg).await {

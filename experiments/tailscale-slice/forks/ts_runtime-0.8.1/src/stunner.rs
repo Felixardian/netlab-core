@@ -220,7 +220,7 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
             return;
         }
 
-        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
+        if let Some(resp) = self.resp.take() { let _ = resp.send((addr, Instant::now())); }
         ctx.stop();
     }
 }

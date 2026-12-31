@@ -186,8 +186,14 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     buf.freeze(),
                     // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
                     |buf| unsafe { Packet::from_bytes_unchecked(buf) },
-                )
-                .unwrap();
+                );
+                let pkt = match pkt {
+                    Ok(pkt) => pkt,
+                    Err(e) => {
+                        tracing::error!(error = ?e, "attaching disco packet");
+                        return None;
+                    }
+                };
 
                 let pkt = IncomingDiscoMsg {
                     transport: transport_id,

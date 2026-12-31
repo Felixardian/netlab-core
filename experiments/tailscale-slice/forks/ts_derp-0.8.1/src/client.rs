@@ -34,7 +34,16 @@ pub struct Client<Io> {
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    // Dial failures (unreachable region, teardown cancelling the race) are
+    // a normal "no connection" outcome for callers, not a panic.
+    let dialed = match crate::dial::dial_region_tls(region).await {
+        Ok(dialed) => dialed,
+        Err(e) => {
+            tracing::warn!(error = ?e, "derp region dial failed");
+            return Ok(None);
+        }
+    };
+    let Some((conn, _, addr)) = dialed else {
         return Ok(None);
     };
 
@@ -187,7 +196,9 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
+                    let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
+                        return Err(Error::UnexpectedRecvFrameType(FrameType::PeerGone));
+                    };
 
                     tracing::debug!(
                         peer = %gone.key,
@@ -196,7 +207,9 @@ where
                     );
                 }
                 FrameType::RecvPacket => {
-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
+                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
+                        return Err(Error::UnexpectedRecvFrameType(FrameType::RecvPacket));
+                    };
 
                     return Ok((recv.src, payload.into()));
                 }
@@ -214,7 +227,9 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        let conn = connect(region).await?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "no derp server reachable")
+        })?;
 
         Client::handshake(conn, node_keypair).await
     }
@@ -313,5 +328,21 @@ where
             .recv_one()
             .await
             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression (batch 129): an empty/unreachable region used to panic at
+    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
+    #[tokio::test]
+    async fn connect_empty_region_errors_instead_of_panicking() {
+        let keypair = NodeKeyPair::random();
+        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
+        assert!(result.is_err());
+        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
+        assert!(none.is_none());
     }
 }
