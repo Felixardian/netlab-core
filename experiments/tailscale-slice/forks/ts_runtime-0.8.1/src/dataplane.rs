@@ -27,6 +27,10 @@ use crate::{
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 
+#[cfg(feature = "offline-node")]
+#[path = "offline.rs"]
+pub(crate) mod offline;
+
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
@@ -276,7 +280,9 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         tracing::trace!("applying peer route update");
 
         let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
+        if self.env.policy.is_none() {
+            dp.or_out.swap(msg.inner.overlay_out_routes.clone());
+        }
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
     }
@@ -301,7 +307,10 @@ impl Message<PacketFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.packet_filter = msg.0;
+            dp.packet_filter = match &self.env.policy {
+                Some(policy) => Arc::new(crate::policy::Intersection(msg.0, policy.clone())),
+                None => msg.0,
+            };
         }
 
         tracing::trace!("applied new packet filter");
@@ -314,7 +323,9 @@ impl Message<SourceFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
+            if self.env.policy.is_none() {
+                dp.src_filter_in = msg.0;
+            }
         }
 
         tracing::trace!("applied new source filter");
@@ -342,6 +353,13 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 
             for delete in &msg.deletions {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+
+            // Change both directions while packet processing is paused. Rebuild
+            // from the committed KV snapshot, never from a partial delta.
+            if let Some(policy) = &self.env.policy {
+                let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
+                crate::policy::install(&mut dp, policy.as_ref(), msg.local.as_ref(), &snapshot);
             }
         }
 

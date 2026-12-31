@@ -6,18 +6,19 @@ import shutil
 import subprocess
 import tempfile
 
-from check_shutdown import PACKAGES, ROOT, sources
+from check_shutdown import PACKAGES, ROOT, copy_logic, sources
 
 
 def check(work):
     # Work on copies. The published manifests include dev-only dependencies for
     # examples, doctests and integration tests absent from the local library slice.
+    copy_logic(work.parent)
     shutil.copyfile(ROOT / "Cargo.lock", work / "Cargo.lock")
     manifest = (ROOT / "Cargo.toml").read_text()
-    packages = [p for p in PACKAGES if not p.startswith("kameo-")]
+    packages = [p for p in PACKAGES if p.startswith("ts_")]
     members = ", ".join(f'"forks/{p}"' for p in packages)
     manifest = re.sub(r"(?m)^exclude = .*$",
-                      f'members = [{members}]\nexclude = ["forks/kameo-0.21.1"]', manifest)
+                      f'members = [{members}]\nexclude = ["forks/kameo-0.21.1", "forks/tailscale-0.8.1"]', manifest)
     (work / "Cargo.toml").write_text(manifest)
     shutil.copytree(ROOT / "src", work / "src")
     for package in PACKAGES:
@@ -45,4 +46,6 @@ def check(work):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="slice-libs-") as tmp:
         os.environ.setdefault("CARGO_TARGET_DIR", str(Path(tmp) / "target"))
-        check(Path(tmp))
+        work = Path(tmp) / "app"
+        work.mkdir()
+        check(work)
