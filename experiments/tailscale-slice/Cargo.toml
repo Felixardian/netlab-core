@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "tailscale-slice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+tailscale = { version = "=0.8.1", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+
+ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
