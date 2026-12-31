@@ -486,6 +486,7 @@ pub fn set_tcp_brutal(fd: i32, send_bps: u64) -> Result<(), String> {
 /// any protocol layer (TLS, mux, duplex bridge, ...) makes
 /// the plan None, because splicing its underlay fd would
 /// bypass the layer that owns the bytes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct SplicePlan {
     fd: i32,
     /// Bytes to write to the peer before splicing, in
