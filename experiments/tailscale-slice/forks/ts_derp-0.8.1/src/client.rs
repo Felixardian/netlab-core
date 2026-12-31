@@ -34,16 +34,10 @@ pub struct Client<Io> {
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    // Dial failures (unreachable region, teardown cancelling the race) are
-    // a normal "no connection" outcome for callers, not a panic.
-    let dialed = match crate::dial::dial_region_tls(region).await {
-        Ok(dialed) => dialed,
-        Err(e) => {
-            tracing::warn!(error = ?e, "derp region dial failed");
-            return Ok(None);
-        }
-    };
-    let Some((conn, _, addr)) = dialed else {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
+        .await
+        .map_err(std::io::Error::other)?
+    else {
         return Ok(None);
     };
 
@@ -196,9 +190,12 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
-                        return Err(Error::UnexpectedRecvFrameType(FrameType::PeerGone));
-                    };
+                    let (gone, _rest) = frame.as_type::<PeerGone>().ok_or_else(|| {
+                        frame::Error::InvalidFrameBody(
+                            frame.header.typ,
+                            "missing or truncated body".into(),
+                        )
+                    })?;
 
                     tracing::debug!(
                         peer = %gone.key,
@@ -207,9 +204,13 @@ where
                     );
                 }
                 FrameType::RecvPacket => {
-                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
-                        return Err(Error::UnexpectedRecvFrameType(FrameType::RecvPacket));
-                    };
+                    let (recv, payload) =
+                        frame.as_type::<frame::RecvPacket>().ok_or_else(|| {
+                            frame::Error::InvalidFrameBody(
+                                frame.header.typ,
+                                "missing or truncated body".into(),
+                            )
+                        })?;
 
                     return Ok((recv.src, payload.into()));
                 }
@@ -228,7 +229,7 @@ impl Client<DefaultIo> {
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
         let conn = connect(region).await?.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotConnected, "no derp server reachable")
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
         })?;
 
         Client::handshake(conn, node_keypair).await

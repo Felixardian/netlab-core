@@ -96,22 +96,23 @@ impl DirectActor {
 
 impl kameo::Actor for DirectActor {
     type Args = Env;
-    type Error = crate::Error;
+    type Error = io::Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let (id, rx, tx) = env
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
-            .await?;
+            .await
+            .map_err(io::Error::other)?;
 
-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let sock4 = UdpSocket::bind("0.0.0.0:0").await?;
         let sock4 = Arc::new(sock4);
-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+        tracing::debug!(transport_id = ?id, local_addr = ?sock4.local_addr(), "direct udp4 socket bound");
 
         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
         if let Some(sock6) = sock6.as_ref() {
-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+            tracing::debug!(transport_id = ?id, local_addr = ?sock6.local_addr(), "direct udp6 socket bound");
             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
         } else {
             tracing::debug!("could not bind ipv6 direct");
@@ -119,11 +120,17 @@ impl kameo::Actor for DirectActor {
 
         slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
 
-        env.subscribe::<StunAddress>(&slf).await?;
-        env.subscribe::<Arc<netmon::State>>(&slf).await?;
-        env.subscribe::<SendDisco>(&slf).await?;
+        env.subscribe::<StunAddress>(&slf)
+            .await
+            .map_err(io::Error::other)?;
+        env.subscribe::<Arc<netmon::State>>(&slf)
+            .await
+            .map_err(io::Error::other)?;
+        env.subscribe::<SendDisco>(&slf)
+            .await
+            .map_err(io::Error::other)?;
 
-        env.register(None, &slf).await?;
+        env.register(None, &slf).await.map_err(io::Error::other)?;
 
         Ok(Self {
             transport_id: id,
@@ -264,11 +271,15 @@ impl Message<Arc<netmon::State>> for DirectActor {
                 continue;
             }
 
-            let Some(port) = self
-                .sock(ip.is_ipv4())
-                .map(|x| x.local_addr().unwrap().port())
-            else {
+            let Some(socket) = self.sock(ip.is_ipv4()) else {
                 continue;
+            };
+            let port = match socket.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(e) => {
+                    tracing::error!(error = %e, "reading bound UDP address");
+                    continue;
+                }
             };
 
             let sockaddr = SocketAddr::new(ip, port);
@@ -369,7 +380,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let msg = match msg {
             StreamMessage::Next(msg) => msg.0,
@@ -403,8 +414,10 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 tracing::error!(error = %e, "udp receive error");
             }
             Err(e) => {
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
+                // Let the permanent supervisor restart a failed receiver without
+                // unwinding the actor on a late driver-shutdown error.
+                tracing::error!(error = %e, "stopping failed UDP receiver");
+                ctx.stop();
             }
         }
     }

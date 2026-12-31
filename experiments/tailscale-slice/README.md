@@ -1,24 +1,27 @@
-# Tailscale Rust 探针 · 第 122 批
+# Tailscale Rust 探针 · 第 128 批
 
 独立 Cargo 工作区。默认只做内存 TCP/UDP 往返。关闭补丁经本地路径覆盖生效，详见 [fork 来源和差异](forks/README.md)。持久身份只供显式调用的 Unix 实验 API 使用。双端真连仍为纯内存临时身份。主仓与 Go 侧车均不依赖本实验。
 
-## 无凭据复核
+## 第 128 批离线复核
 
-在本目录使用一个没有凭据的终端。已有依赖缓存时可在 Cargo 命令中加 `--offline`。
+在本目录使用干净环境和已缓存的锁定依赖。以下步骤只执行内存实验，避免运行会创建身份快照的持久化测试。构建产物和临时源码副本不包含运行期材料。
 
 ```sh
-# 先清除注册凭据环境变量（变量名见源码），再运行以下命令
 cargo fmt --all --check
-cargo test --locked --all-targets
-cargo clippy --locked --all-targets -- -D warnings
-cargo build --release --locked --bin tailscale-slice --example runtime
-"${CARGO_TARGET_DIR:-target}/release/tailscale-slice" --mock
-SLICE_BUILD_TIMEOUT=5400 python3 upstream/check_shutdown.py
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo test --offline --locked --lib probe::
+cargo test --offline --locked --bin tailscale-slice
+cargo test --offline --locked --test cli default_and_explicit_mock_use_the_in_memory_pair
+cargo build --offline --locked --release --bin tailscale-slice --example runtime
+target/release/tailscale-slice --mock
+python3 -B upstream/check_shutdown.py --repeat 50
+python3 -B upstream/check_forks.py
 ```
 
-- 无参数或 `--mock` 通过 `piped_pair` 连接两套内存栈，5 秒限时，不创建 Device。TCP 校验四元组和双向 4096 字节，UDP 校验两种长度的完整报文、地址与端口。
-- 最后一条需要 Git、Python 3.9+、Rust 和本机 Cargo 缓存。脚本核验两个锁定发布包的 SHA-256，在临时目录分别构建原版、候选版。脚本还校验本地 fork 和依赖树。只在临时副本内注入 `actor_cases.rs`。冷缓存需另行获取两个原始 .crate 归档，路径依赖构建不会下载它们。脚本没有控制面访问、注册或注销动作。
-- 观察值 `sites` 是位掩码，1、2、4 分别指 kameo 锁定版 `src/error.rs` 第 186、308、305 行，8 为其他位置。原版的异常是预期对照。补丁版要求零异常，正常请求和迟到的注册须成功，缺失、退出与容量不足须返回相应错误。两个版本都会检查 CLI 能否编译。补丁版额外验证并发停止、超时取消、等待中注册表退出、回复一致性及弱引用释放。
+- 默认模式与 `--mock` 通过内存栈校验 TCP 四元组、双向 4096 字节和两种 UDP 报文。5 秒超时，无 Device 或控制面连接。
+- `check_shutdown.py` 需要 Python 3.9+、Git 和四个经摘要校验的发布包。它只在临时副本中应用补丁、核对本地源文件和依赖树、注入测试。原版对照预期出现异常。位掩码 1、2、4 对应原版 Kameo 的 error.rs 第 186、308、305 行，8 为其他位置。
+- 候选版校验八种请求和关闭结果、转发时的原消息与回复通道、注册表复用和注销、总线与注册表和调度器的六种关闭顺序、32 轮并发请求与停止、32 次双线程运行时释放。累计计数跨越运行时析构，任何意外 panic 都使验证失败。
+- `check_forks.py` 在临时工作区选择三个 ts 包的库测试，锁文件保持只读。只移除未使用的开发依赖和未启用的监控特性依赖。该组含主动注入 panic 的反例，与零 panic 场景分开判定。
 
 ## 持久身份的宿主契约
 

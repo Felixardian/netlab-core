@@ -111,10 +111,7 @@ where
         &self,
         name: impl Into<std::borrow::Cow<'static, str>>,
     ) -> Result<(), error::RegistryError> {
-        let was_inserted = crate::registry::ACTOR_REGISTRY
-            .lock()
-            .unwrap()
-            .insert(name, self.clone());
+        let was_inserted = crate::registry::lock_local().insert(name, self.clone());
         if was_inserted {
             Ok(())
         } else {
@@ -145,7 +142,7 @@ where
         Q: std::hash::Hash + Eq + ?Sized,
         std::borrow::Cow<'static, str>: std::borrow::Borrow<Q>,
     {
-        crate::registry::ACTOR_REGISTRY.lock().unwrap().get(name)
+        crate::registry::lock_local().get(name)
     }
 
     /// Looks up an actor registered locally by its name.

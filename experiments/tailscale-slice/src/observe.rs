@@ -21,13 +21,26 @@ pub fn progress() -> u8 {
 }
 static PATH: AtomicU8 = AtomicU8::new(0);
 static NOISE: Mutex<(Option<Instant>, Option<u64>)> = Mutex::new((None, None));
+fn noise_clock() -> std::sync::MutexGuard<'static, (Option<Instant>, Option<u64>)> {
+    // A failed observer must not cause another panic during cleanup. A partial
+    // measurement cannot be trusted; discard it without touching panic counts.
+    match NOISE.lock() {
+        Ok(clock) => clock,
+        Err(poisoned) => {
+            let mut clock = poisoned.into_inner();
+            *clock = (None, None);
+            NOISE.clear_poison();
+            clock
+        }
+    }
+}
 pub fn reset() {
     PROGRESS.store(0, Ordering::SeqCst);
     PATH.store(0, Ordering::SeqCst);
-    *NOISE.lock().unwrap() = (None, None);
+    *noise_clock() = (None, None);
 }
 pub fn noise_us() -> Option<u64> {
-    NOISE.lock().unwrap().1
+    noise_clock().1
 }
 pub fn path() -> u8 {
     PATH.load(Ordering::SeqCst)
@@ -92,7 +105,7 @@ impl Subscriber for Observer {
             };
             PROGRESS.fetch_or(flag, Ordering::SeqCst);
         } else {
-            let mut clock = NOISE.lock().unwrap();
+            let mut clock = noise_clock();
             if m.line() == Some(250) {
                 PROGRESS.fetch_or(8, Ordering::SeqCst);
                 clock.0 = Some(Instant::now());

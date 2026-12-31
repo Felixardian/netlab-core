@@ -180,7 +180,14 @@ where
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Option<WeakActorRef<A>> {
         let previous = self.actors.remove(&msg.0)?;
-        *previous.downcast().unwrap()
+        // Register erases a WeakActorRef, not an Option<WeakActorRef>.
+        match previous.downcast::<WeakActorRef<A>>() {
+            Ok(weak) => Some(*weak),
+            Err(_) => {
+                tracing::error!("invalid registry entry during unregister");
+                None
+            }
+        }
     }
 }
 
@@ -227,7 +234,7 @@ where
             let aref = self
                 .actors
                 .get(&msg.id)
-                .map(|x| x.downcast_ref::<WeakActorRef<A>>().unwrap())
+                .and_then(|x| x.downcast_ref::<WeakActorRef<A>>())
                 .cloned();
 
             match (&aref, msg.wait) {
@@ -284,14 +291,26 @@ where
         msg: Ensure<A, F, Fut>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> (bool, ActorRef<A>) {
-        if let Some(aref) = self.actors.get(&msg.id) {
-            return (false, aref.downcast_ref().cloned().unwrap());
+        if let Some(aref) = self
+            .actors
+            .get(&msg.id)
+            .and_then(|entry| entry.downcast_ref::<WeakActorRef<A>>())
+            .and_then(WeakActorRef::upgrade)
+            .filter(ActorRef::is_alive)
+        {
+            return (false, aref);
         }
 
         let args = (msg.create)().await;
         let aref = A::spawn(args);
 
-        self.actors.insert(msg.id, Box::new(aref.downgrade()));
+        let weak = aref.downgrade();
+        if let Some(pending) = self.pending_lookups.remove(&msg.id) {
+            for sender in pending {
+                drop(sender.send(Ok(Box::new(Some(weak.clone())))));
+            }
+        }
+        self.actors.insert(msg.id, Box::new(weak));
 
         (true, aref)
     }
@@ -410,7 +429,10 @@ where
             return RegistryForward::NotFound(msg.message);
         };
 
-        let Some(aref) = aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade() else {
+        let Some(aref) = aref
+            .downcast_ref::<WeakActorRef<A>>()
+            .and_then(WeakActorRef::upgrade)
+        else {
             tracing::trace!("actor dead");
             return RegistryForward::ActorDead(msg.message);
         };

@@ -338,14 +338,16 @@ impl ControlRunner {
             return;
         };
 
+        let map_url = match self.params.config.server_url.join("machine/map") {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid map URL");
+                return;
+            }
+        };
         if let Err(e) = self
             .with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
-                .await
+                send_map_request(req, &map_url, conn).await
             })
             .await
         {
@@ -405,10 +407,16 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
+        let map_url = match self.params.config.server_url.join("machine/map") {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid map stream URL");
+                ctx.stop();
+                return;
+            }
+        };
         let reader = match self
             .with_map_request(true, async |req| {
-                let map_url = self.params.config.server_url.join("machine/map").unwrap();
-
                 send_map_request(req, &map_url, &conn).await
             })
             .await
@@ -487,7 +495,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             for (id, region) in derp_map {
                 txn.DerpMap.insert(*id, region.clone());
             }
-            if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
+            if let Err(e) = txn.commit() {
+                tracing::error!(error = %e, "DERP map commit failed");
+                ctx.stop();
+                return;
+            }
         }
 
         if let Err(e) = self.params.env.publish(msg).await {

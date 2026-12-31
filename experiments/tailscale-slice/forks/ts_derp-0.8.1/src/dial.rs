@@ -164,16 +164,21 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
         server.https_port,
     ));
 
+    first_connected(js).await
+}
+
+async fn first_connected(
+    mut js: JoinSet<io::Result<Option<TcpStream>>>,
+) -> Result<Option<TcpStream>, Error> {
     let mut last_error = None;
 
     while let Some(task) = js.join_next().await {
-        // Runtime teardown cancels the racing dials; a cancelled JoinError is
-        // not a panic and must not be unwrapped. A real task panic still
-        // propagates with its original payload.
         let task = match task {
             Ok(task) => task,
-            Err(e) if e.is_cancelled() => continue,
-            Err(e) => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => match e.try_into_panic() {
+                Ok(payload) => std::panic::resume_unwind(payload),
+                Err(_) => continue, // cancellation during runtime teardown
+            },
         };
         match task {
             Ok(Some(stream)) => return Ok(Some(stream)),
@@ -217,22 +222,26 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_racing_dial_is_not_a_panic() {
-        // Both families disabled would return immediately; use a fixed
-        // unroutable address so the dials stay pending, then abort them the
-        // way runtime teardown does and drive the same join loop shape.
         let mut js = JoinSet::new();
-        js.spawn(async {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            Ok::<Option<TcpStream>, io::Error>(None)
-        });
+        js.spawn(std::future::pending());
         js.abort_all();
-        while let Some(task) = js.join_next().await {
-            let task = match task {
-                Ok(task) => task,
-                Err(e) if e.is_cancelled() => continue,
-                Err(e) => std::panic::resume_unwind(e.into_panic()),
-            };
-            assert!(task.unwrap().is_none());
-        }
+        assert!(matches!(first_connected(js).await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_hide_io_failure() {
+        let mut js = JoinSet::new();
+        let cancelled = js.spawn(std::future::pending());
+        cancelled.abort();
+        js.spawn(async { Err(io::ErrorKind::ConnectionRefused.into()) });
+        assert!(matches!(first_connected(js).await, Err(Error::Io)));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "dial worker failed")]
+    async fn preserves_worker_panic() {
+        let mut js = JoinSet::new();
+        js.spawn(async { panic!("dial worker failed") });
+        drop(first_connected(js).await);
     }
 }

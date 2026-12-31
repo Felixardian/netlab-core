@@ -1,253 +1,26 @@
-diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
-index 30c1169..42060df 100644
---- a/kameo-0.21.1/src/request/ask.rs
-+++ b/kameo-0.21.1/src/request/ask.rs
-@@ -304,9 +304,29 @@ where
-         };
- 
-         let tx = self.actor_ref.mailbox_sender();
--        tx.try_send(signal)?;
--
--        Ok(())
-+        // Message and reply sender occupy separate fields in the original signal.
-+        // The generic TrySendError conversion expects a single tuple and panics.
-+        tx.try_send(signal).map_err(|err| {
-+            use tokio::sync::mpsc::error::TrySendError;
-+            let full = matches!(err, TrySendError::Full(_));
-+            let Signal::Message {
-+                message,
-+                reply: Some(reply),
-+                ..
-+            } = err.into_inner()
-+            else {
-+                return SendError::ActorStopped;
-+            };
-+            let Ok(message) = message.as_any().downcast::<M>() else {
-+                return SendError::ActorStopped;
-+            };
-+            let pair = (*message, ReplySender::new(reply));
-+            if full {
-+                SendError::MailboxFull(pair)
-+            } else {
-+                SendError::ActorNotRunning(pair)
-+            }
-+        })
-     }
- }
- 
-diff --git a/ts_dataplane-0.8.1/src/async_tokio.rs b/ts_dataplane-0.8.1/src/async_tokio.rs
-index 46e8adc..9395009 100644
---- a/ts_dataplane-0.8.1/src/async_tokio.rs
-+++ b/ts_dataplane-0.8.1/src/async_tokio.rs
-@@ -374,7 +374,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId,
-     for (id, packets) in packets {
-         if let Some(queue) = slf.overlay_transports.get(&id) {
-             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
--            queue.send(packets).unwrap();
-+            if queue.send(packets).is_err() {
-+                tracing::warn!("overlay packets dropped: transport closed");
-+            }
-         }
-     }
- }
-@@ -384,7 +386,9 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
-         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
- 
-         if let Some(queue) = slf.underlay_transports.get(&tid) {
--            queue.send((endpoint, packets)).unwrap();
-+            if queue.send((endpoint, packets)).is_err() {
-+                tracing::warn!("underlay packets dropped: transport closed");
-+            }
-         }
-     }
- }
-@@ -395,3 +399,41 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
-         None => core::future::pending().await,
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    // Batch 125: shutdown drops the transport receivers before the dataplane
-+    // task drains; routed packets must be dropped, not panic the task.
-+    #[tokio::test]
-+    async fn closed_transport_queues_drop_packets() {
-+        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
-+        let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
-+        drop(underlay_rx);
-+        drop(overlay_rx);
-+        let (disco_out, _disco_rx) = mpsc::unbounded_channel();
-+        let (stun_out, _stun_rx) = mpsc::unbounded_channel();
-+        let (peer_activity_out, _peer_rx) = watch::channel(Default::default());
-+        let core = CoreState {
-+            sync: crate::DataPlane::new(NodeKeyPair::random()),
-+            overlay_transports: HashMap::from([(0.into(), overlay_tx)]),
-+            underlay_transports: HashMap::from([(0.into(), underlay_tx)]),
-+            disco_out,
-+            stun_out,
-+            peer_activity_out,
-+        };
-+        let ep: DynEndpoint =
-+            ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
-+        write_to_underlay(
-+            &core,
-+            HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),
-+        )
-+        .await;
-+        write_to_overlay(
-+            &core,
-+            HashMap::from([(0.into(), vec![b"pkt".as_slice().into()])]),
-+        )
-+        .await;
-+    }
-+}
-diff --git a/ts_derp-0.8.1/src/client.rs b/ts_derp-0.8.1/src/client.rs
-index 726ddb6..fa299a5 100644
---- a/ts_derp-0.8.1/src/client.rs
-+++ b/ts_derp-0.8.1/src/client.rs
-@@ -34,7 +34,16 @@ pub struct Client<Io> {
- pub async fn connect<'c>(
-     region: impl IntoIterator<Item = &'c ServerConnInfo>,
- ) -> Result<Option<DefaultIo>, Error> {
--    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
-+    // Dial failures (unreachable region, teardown cancelling the race) are
-+    // a normal "no connection" outcome for callers, not a panic.
-+    let dialed = match crate::dial::dial_region_tls(region).await {
-+        Ok(dialed) => dialed,
-+        Err(e) => {
-+            tracing::warn!(error = ?e, "derp region dial failed");
-+            return Ok(None);
-+        }
-+    };
-+    let Some((conn, _, addr)) = dialed else {
-         return Ok(None);
-     };
- 
-@@ -187,7 +196,9 @@ where
-                     tracing::trace!(payload = ?pong.payload, "pong");
-                 }
-                 FrameType::PeerGone => {
--                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
-+                    let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
-+                        return Err(Error::UnexpectedRecvFrameType(FrameType::PeerGone));
-+                    };
- 
-                     tracing::debug!(
-                         peer = %gone.key,
-@@ -196,7 +207,9 @@ where
-                     );
-                 }
-                 FrameType::RecvPacket => {
--                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
-+                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
-+                        return Err(Error::UnexpectedRecvFrameType(FrameType::RecvPacket));
-+                    };
- 
-                     return Ok((recv.src, payload.into()));
-                 }
-@@ -214,7 +227,9 @@ impl Client<DefaultIo> {
-         region: impl IntoIterator<Item = &'c ServerConnInfo>,
-         node_keypair: &NodeKeyPair,
-     ) -> Result<Self, Error> {
--        let conn = connect(region).await?.unwrap();
-+        let conn = connect(region).await?.ok_or_else(|| {
-+            std::io::Error::new(std::io::ErrorKind::NotConnected, "no derp server reachable")
-+        })?;
- 
-         Client::handshake(conn, node_keypair).await
-     }
-@@ -315,3 +330,19 @@ where
-             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    // Regression (batch 129): an empty/unreachable region used to panic at
-+    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
-+    #[tokio::test]
-+    async fn connect_empty_region_errors_instead_of_panicking() {
-+        let keypair = NodeKeyPair::random();
-+        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
-+        assert!(result.is_err());
-+        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
-+        assert!(none.is_none());
-+    }
-+}
-diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
-index 94ff2f8..09603f2 100644
---- a/ts_derp-0.8.1/src/dial.rs
-+++ b/ts_derp-0.8.1/src/dial.rs
-@@ -167,9 +167,15 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
-     let mut last_error = None;
- 
-     while let Some(task) = js.join_next().await {
--        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
--        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
--        match task.unwrap() {
-+        // Runtime teardown cancels the racing dials; a cancelled JoinError is
-+        // not a panic and must not be unwrapped. A real task panic still
-+        // propagates with its original payload.
-+        let task = match task {
-+            Ok(task) => task,
-+            Err(e) if e.is_cancelled() => continue,
-+            Err(e) => std::panic::resume_unwind(e.into_panic()),
-+        };
-+        match task {
-             Ok(Some(stream)) => return Ok(Some(stream)),
-             Ok(None) => {
-                 continue;
-@@ -204,3 +210,29 @@ async fn dial_by_ipusage(
-         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[tokio::test]
-+    async fn cancelled_racing_dial_is_not_a_panic() {
-+        // Both families disabled would return immediately; use a fixed
-+        // unroutable address so the dials stay pending, then abort them the
-+        // way runtime teardown does and drive the same join loop shape.
-+        let mut js = JoinSet::new();
-+        js.spawn(async {
-+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-+            Ok::<Option<TcpStream>, io::Error>(None)
-+        });
-+        js.abort_all();
-+        while let Some(task) = js.join_next().await {
-+            let task = match task {
-+                Ok(task) => task,
-+                Err(e) if e.is_cancelled() => continue,
-+                Err(e) => std::panic::resume_unwind(e.into_panic()),
-+            };
-+            assert!(task.unwrap().is_none());
-+        }
-+    }
-+}
 diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/control_runner.rs
-index 0800879..617b5bb 100644
 --- a/ts_runtime-0.8.1/src/control_runner.rs
 +++ b/ts_runtime-0.8.1/src/control_runner.rs
-@@ -338,16 +338,19 @@ impl ControlRunner {
+@@ -338,16 +338,21 @@ impl ControlRunner {
              return;
          };
  
 -        self.with_map_request(false, async |req| {
+-            send_map_request(
+-                req,
+-                &self.params.config.server_url.join("machine/map").unwrap(),
+-                conn,
+-            )
++        let map_url = match self.params.config.server_url.join("machine/map") {
++            Ok(url) => url,
++            Err(e) => {
++                tracing::error!(error = %e, "invalid map URL");
++                return;
++            }
++        };
 +        if let Err(e) = self
 +            .with_map_request(false, async |req| {
-             send_map_request(
-                 req,
-                 &self.params.config.server_url.join("machine/map").unwrap(),
-                 conn,
-             )
-+                .await
++                send_map_request(req, &map_url, conn).await
 +            })
              .await
 -        })
@@ -259,15 +32,23 @@ index 0800879..617b5bb 100644
      }
  }
  
-@@ -402,14 +405,21 @@ impl Message<RegisterResult> for ControlRunner {
+@@ -402,14 +407,27 @@ impl Message<RegisterResult> for ControlRunner {
          self.state
              .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
  
 -        let reader = self
++        let map_url = match self.params.config.server_url.join("machine/map") {
++            Ok(url) => url,
++            Err(e) => {
++                tracing::error!(error = %e, "invalid map stream URL");
++                ctx.stop();
++                return;
++            }
++        };
 +        let reader = match self
              .with_map_request(true, async |req| {
-                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
- 
+-                let map_url = self.params.config.server_url.join("machine/map").unwrap();
+-
                  send_map_request(req, &map_url, &conn).await
              })
              .await
@@ -283,7 +64,7 @@ index 0800879..617b5bb 100644
  
          let stream = map_stream(reader).map(Arc::new);
  
-@@ -462,7 +472,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+@@ -462,7 +480,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                      true,
                  )
                  .await
@@ -292,37 +73,33 @@ index 0800879..617b5bb 100644
          {
              tracing::trace!(new_dial_plan = ?dial_plan);
          }
-@@ -477,7 +487,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+@@ -477,7 +495,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
              for (id, region) in derp_map {
                  txn.DerpMap.insert(*id, region.clone());
              }
 -            txn.commit().unwrap();
-+            if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
++            if let Err(e) = txn.commit() {
++                tracing::error!(error = %e, "DERP map commit failed");
++                ctx.stop();
++                return;
++            }
          }
  
          if let Err(e) = self.params.env.publish(msg).await {
 diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
-index 1c42d30..61d61f2 100644
 --- a/ts_runtime-0.8.1/src/dataplane.rs
 +++ b/ts_runtime-0.8.1/src/dataplane.rs
-@@ -186,8 +186,14 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
-                     buf.freeze(),
+@@ -187,7 +187,8 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                      // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
                      |buf| unsafe { Packet::from_bytes_unchecked(buf) },
--                )
+                 )
 -                .unwrap();
-+                );
-+                let pkt = match pkt {
-+                    Ok(pkt) => pkt,
-+                    Err(e) => {
-+                        tracing::error!(error = ?e, "attaching disco packet");
-+                        return None;
-+                    }
-+                };
++                .map_err(|_| tracing::error!("invalid disco packet after queue handoff"))
++                .ok()?;
  
                  let pkt = IncomingDiscoMsg {
                      transport: transport_id,
-@@ -200,8 +206,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
+@@ -200,8 +201,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                  Some(pkt)
              });
  
@@ -336,7 +113,7 @@ index 1c42d30..61d61f2 100644
              }
          }
      }
-@@ -221,14 +230,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
+@@ -221,14 +225,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
          };
  
          for pkt in pkts {
@@ -356,7 +133,7 @@ index 1c42d30..61d61f2 100644
          }
      }
  }
-@@ -256,7 +268,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
+@@ -256,7 +263,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
  
          tracing::debug!(active_peers = ?peers, "new active_peers");
  
@@ -368,22 +145,95 @@ index 1c42d30..61d61f2 100644
  }
  
 diff --git a/ts_runtime-0.8.1/src/derp_latency.rs b/ts_runtime-0.8.1/src/derp_latency.rs
-index e645b4c..f9307aa 100644
 --- a/ts_runtime-0.8.1/src/derp_latency.rs
 +++ b/ts_runtime-0.8.1/src/derp_latency.rs
-@@ -68,6 +68,6 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
+@@ -68,6 +68,9 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
              txn.DerpLatency
                  .insert(result.id, result.latency.as_secs_f64());
          }
 -        txn.commit().unwrap();
-+        if let Err(e) = txn.commit() { tracing::error!(error = ?e, "committing kv transaction"); }
++        if let Err(e) = txn.commit() {
++            tracing::error!(error = %e, "DERP latency commit failed");
++            ctx.stop();
++        }
      }
  }
 diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
-index 6620efa..c3a275d 100644
 --- a/ts_runtime-0.8.1/src/direct.rs
 +++ b/ts_runtime-0.8.1/src/direct.rs
-@@ -304,7 +304,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
+@@ -96,22 +96,23 @@ impl DirectActor {
+ 
+ impl kameo::Actor for DirectActor {
+     type Args = Env;
+-    type Error = crate::Error;
++    type Error = io::Error;
+ 
+     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+         let (id, rx, tx) = env
+             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
+-            .await?;
++            .await
++            .map_err(io::Error::other)?;
+ 
+-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
++        let sock4 = UdpSocket::bind("0.0.0.0:0").await?;
+         let sock4 = Arc::new(sock4);
+-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
++        tracing::debug!(transport_id = ?id, local_addr = ?sock4.local_addr(), "direct udp4 socket bound");
+ 
+         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
+ 
+         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
+         if let Some(sock6) = sock6.as_ref() {
+-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
++            tracing::debug!(transport_id = ?id, local_addr = ?sock6.local_addr(), "direct udp6 socket bound");
+             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
+         } else {
+             tracing::debug!("could not bind ipv6 direct");
+@@ -119,11 +120,17 @@ impl kameo::Actor for DirectActor {
+ 
+         slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
+ 
+-        env.subscribe::<StunAddress>(&slf).await?;
+-        env.subscribe::<Arc<netmon::State>>(&slf).await?;
+-        env.subscribe::<SendDisco>(&slf).await?;
++        env.subscribe::<StunAddress>(&slf)
++            .await
++            .map_err(io::Error::other)?;
++        env.subscribe::<Arc<netmon::State>>(&slf)
++            .await
++            .map_err(io::Error::other)?;
++        env.subscribe::<SendDisco>(&slf)
++            .await
++            .map_err(io::Error::other)?;
+ 
+-        env.register(None, &slf).await?;
++        env.register(None, &slf).await.map_err(io::Error::other)?;
+ 
+         Ok(Self {
+             transport_id: id,
+@@ -264,12 +271,16 @@ impl Message<Arc<netmon::State>> for DirectActor {
+                 continue;
+             }
+ 
+-            let Some(port) = self
+-                .sock(ip.is_ipv4())
+-                .map(|x| x.local_addr().unwrap().port())
+-            else {
++            let Some(socket) = self.sock(ip.is_ipv4()) else {
+                 continue;
+             };
++            let port = match socket.local_addr() {
++                Ok(addr) => addr.port(),
++                Err(e) => {
++                    tracing::error!(error = %e, "reading bound UDP address");
++                    continue;
++                }
++            };
+ 
+             let sockaddr = SocketAddr::new(ip, port);
+ 
+@@ -304,7 +315,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
              self.reachable.insert(addr, ());
          }
  
@@ -394,7 +244,7 @@ index 6620efa..c3a275d 100644
      }
  }
  
-@@ -313,7 +315,9 @@ impl Message<StunAddress> for DirectActor {
+@@ -313,7 +326,9 @@ impl Message<StunAddress> for DirectActor {
  
      async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
          self.stun_addr = Some(msg.addr);
@@ -405,7 +255,16 @@ index 6620efa..c3a275d 100644
      }
  }
  
-@@ -386,9 +390,13 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+@@ -365,7 +380,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+     async fn handle(
+         &mut self,
+         msg: StreamMessage<UdpRx, (), ()>,
+-        _ctx: &mut Context<Self, Self::Reply>,
++        ctx: &mut Context<Self, Self::Reply>,
+     ) {
+         let msg = match msg {
+             StreamMessage::Next(msg) => msg.0,
+@@ -386,17 +401,23 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                  for (ep, pkts) in mp {
                      tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
  
@@ -421,11 +280,58 @@ index 6620efa..c3a275d 100644
                  }
              }
              Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
+                 tracing::error!(error = %e, "udp receive error");
+             }
+             Err(e) => {
+-                tracing::error!(error = %e, "unrecoverable error, die");
+-                panic!()
++                // Let the permanent supervisor restart a failed receiver without
++                // unwinding the actor on a late driver-shutdown error.
++                tracing::error!(error = %e, "stopping failed UDP receiver");
++                ctx.stop();
+             }
+         }
+     }
 diff --git a/ts_runtime-0.8.1/src/disco.rs b/ts_runtime-0.8.1/src/disco.rs
-index 3285642..f5bfc51 100644
 --- a/ts_runtime-0.8.1/src/disco.rs
 +++ b/ts_runtime-0.8.1/src/disco.rs
-@@ -72,13 +72,16 @@ impl Message<IncomingDiscoMsg> for Disco {
+@@ -47,7 +47,10 @@ impl Message<IncomingDiscoMsg> for Disco {
+                     return;
+                 };
+ 
+-                let cmm = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>().unwrap();
++                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
++                    tracing::error!("invalid discovery payload");
++                    return;
++                };
+ 
+                 for ep in &cmm.endpoints {
+                     let addr = ep.socket_addr();
+@@ -55,7 +58,7 @@ impl Message<IncomingDiscoMsg> for Disco {
+ 
+                     let tx_id = rand::random();
+ 
+-                    let buf = Self::mk_pkt::<Ping>(
++                    let buf = match Self::mk_pkt::<Ping>(
+                         Ping::size_with_padding(0),
+                         &self.env.keys.disco_keys,
+                         pkt.sender_pubkey(),
+@@ -63,7 +66,13 @@ impl Message<IncomingDiscoMsg> for Disco {
+                             ping.node_key = self.env.keys.node_keys.public;
+                             ping.tx_id = tx_id;
+                         },
+-                    );
++                    ) {
++                        Ok(buf) => buf,
++                        Err(e) => {
++                            tracing::error!(error = %e, "building discovery response");
++                            continue;
++                        }
++                    };
+ 
+                     tracing::debug!(
+                         %addr,
+@@ -72,17 +81,23 @@ impl Message<IncomingDiscoMsg> for Disco {
                          "sent callmemaybe response ping"
                      );
  
@@ -444,9 +350,35 @@ index 3285642..f5bfc51 100644
                  }
              }
              Some(MessageType::Ping) => {
-@@ -100,13 +103,16 @@ impl Message<IncomingDiscoMsg> for Disco {
+-                let ping = pkt.as_msg::<Ping>().unwrap();
++                let Some(ping) = pkt.as_msg::<Ping>() else {
++                    tracing::error!("invalid discovery payload");
++                    return;
++                };
+                 tracing::debug!(?ping, "got ping");
+ 
+                 let Some(sender) = msg.sender.as_udp() else {
+@@ -90,7 +105,7 @@ impl Message<IncomingDiscoMsg> for Disco {
+                     return;
+                 };
+ 
+-                let buf = Self::mk_pkt::<Pong>(
++                let buf = match Self::mk_pkt::<Pong>(
+                     Pong::size(),
+                     &self.env.keys.disco_keys,
+                     pkt.sender_pubkey(),
+@@ -98,15 +113,24 @@ impl Message<IncomingDiscoMsg> for Disco {
+                         pong.tx_id = ping.tx_id;
+                         pong.src = sender.into();
                      },
-                 );
+-                );
++                ) {
++                    Ok(buf) => buf,
++                    Err(e) => {
++                        tracing::error!(error = %e, "building discovery response");
++                        return;
++                    }
++                };
  
 -                self.env
 +                if let Err(e) = self
@@ -463,8 +395,31 @@ index 3285642..f5bfc51 100644
              }
              Some(MessageType::Pong) => {
                  // ignore, handled by path discovery
+@@ -127,7 +151,7 @@ impl Disco {
+         disco_keys: &DiscoKeyPair,
+         rcpt_key: &DiscoPublicKey,
+         f: impl FnOnce(&mut Msg),
+-    ) -> Bytes
++    ) -> Result<Bytes, ts_disco_protocol::Error>
+     where
+         Msg: ?Sized
+             + ts_disco_protocol::Message
+@@ -139,11 +163,10 @@ impl Disco {
+         let msg_size = ts_disco_protocol::Packet::size_for_message(payload_size);
+         let mut buf = BytesMut::zeroed(msg_size);
+ 
+-        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f).unwrap();
++        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f)?;
+ 
+-        resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())
+-            .unwrap();
++        resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())?;
+ 
+-        buf.freeze()
++        Ok(buf.freeze())
+     }
+ }
 diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
-index 81f0c13..403eca5 100644
 --- a/ts_runtime-0.8.1/src/env.rs
 +++ b/ts_runtime-0.8.1/src/env.rs
 @@ -194,21 +194,23 @@ impl Env {
@@ -501,7 +456,6 @@ index 81f0c13..403eca5 100644
      }
  
 diff --git a/ts_runtime-0.8.1/src/multiderp/mod.rs b/ts_runtime-0.8.1/src/multiderp/mod.rs
-index bbff1e6..fa871f4 100644
 --- a/ts_runtime-0.8.1/src/multiderp/mod.rs
 +++ b/ts_runtime-0.8.1/src/multiderp/mod.rs
 @@ -79,13 +79,12 @@ impl Multiderp {
@@ -571,10 +525,15 @@ index bbff1e6..fa871f4 100644
          tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
      }
 diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
-index e0f8af3..bf8793a 100644
 --- a/ts_runtime-0.8.1/src/multiderp/uniderp.rs
 +++ b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
-@@ -182,7 +182,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
+@@ -1,4 +1,5 @@
+ use std::{
++    ops::ControlFlow,
+     sync::Arc,
+     time::{Duration, Instant},
+ };
+@@ -182,7 +183,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
                          self.runner_state.region = region;
  
                          self.task.unlink(ctx.actor_ref()).await;
@@ -583,20 +542,170 @@ index e0f8af3..bf8793a 100644
                          self.task
                              .wait_for_shutdown_with_result(|e| {
                                  if let Err(e) = e {
+@@ -219,38 +220,54 @@ struct Runner {
+     keys: NodeKeyPair,
+ }
+ 
++enum Activity {
++    Home,
++    Packet(DynEndpoint, Vec<PacketMut>),
++}
++
+ impl Runner {
+     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
+     async fn run(&mut self) -> Result<(), ts_derp::Error> {
+         loop {
+-            let pending = self.wait_for_activity().await;
++            let pending = match self.wait_for_activity().await {
++                Some(Activity::Packet(ep, packets)) => Some((ep, packets)),
++                Some(Activity::Home) => None,
++                None => return Ok(()),
++            };
+             let transport = self.connect(pending).await?;
+-            self.run_transport(transport).await?;
++            if self.run_transport(transport).await?.is_break() {
++                return Ok(());
++            }
+         }
+     }
+ 
+     #[tracing::instrument(skip_all, level = "trace")]
+-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
++    async fn wait_for_activity(&mut self) -> Option<Activity> {
+         tracing::trace!("waiting for packet activity or for this to become home derp");
+ 
+         let mut from_dataplane = self.from_dataplane.lock().await;
+ 
+-        while !*self.home_derp_rx.borrow_and_update() {
++        loop {
++            if self.home_derp_rx.has_changed().is_err() || from_dataplane.is_closed() {
++                return None;
++            }
++            if *self.home_derp_rx.borrow_and_update() {
++                return Some(Activity::Home);
++            }
+             tokio::select! {
+-                _ = self.home_derp_rx.changed() => {
++                changed = self.home_derp_rx.changed() => {
++                    changed.ok()?;
+                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
+                 },
+ 
+                 from_net = from_dataplane.recv() => {
+                     tracing::trace!("received packet to send");
+-                    return from_net;
++                    return from_net.map(|(ep, packets)| Activity::Packet(ep, packets));
+                 }
+             }
+         }
+-
+-        None
+     }
+ 
+     #[tracing::instrument(skip_all, level = "trace")]
+@@ -274,7 +291,7 @@ impl Runner {
+     async fn run_transport(
+         &mut self,
+         transport: impl UnderlayTransport<Error = ts_derp::Error>,
+-    ) -> Result<(), ts_derp::Error> {
++    ) -> Result<ControlFlow<()>, ts_derp::Error> {
+         let mut last_activity = Instant::now();
+         let mut from_dataplane = self.from_dataplane.lock().await;
+ 
+@@ -296,7 +313,7 @@ impl Runner {
+ 
+                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
+                             tracing::error!(parent: &span, "underlay receive channel closed");
+-                            break;
++                            return Ok(ControlFlow::Break(()));
+                         };
+                     }
+                 },
+@@ -306,7 +323,7 @@ impl Runner {
+ 
+                     let Some((ep, pkts)) = from_net else {
+                         tracing::warn!(parent: &span, "transport queue closed");
+-                        return Ok(());
++                        return Ok(ControlFlow::Break(()));
+                     };
+ 
+                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
+@@ -317,11 +334,12 @@ impl Runner {
+                 _ = option_timeout(inactivity_timeout) => {
+                     if !*self.home_derp_rx.borrow_and_update() {
+                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
+-                        return Ok(());
++                        return Ok(ControlFlow::Continue(()));
+                     }
+                 },
+ 
+-                _ = self.home_derp_rx.changed() => {
++                changed = self.home_derp_rx.changed() => {
++                    if changed.is_err() { return Ok(ControlFlow::Break(())); }
+                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
+                 },
+             }
+@@ -335,3 +353,49 @@ async fn option_timeout(duration: Option<Instant>) {
+         None => core::future::pending().await,
+     }
+ }
++
++#[cfg(test)]
++mod shutdown_tests {
++    use super::*;
++    use tokio::sync::mpsc::unbounded_channel;
++
++    #[tokio::test]
++    async fn closure_ends_runner_but_no_servers_is_an_error() {
++        let env = Env::new(ts_keys::PersistState::default().into());
++        for first in 0..3 {
++            let (watch_tx, home_derp_rx) = watch::channel(first != 1);
++            let (tx, rx) = unbounded_channel();
++            let (to_dataplane, _down) = unbounded_channel();
++            let mut runner = Runner {
++                region_id: RegionId(std::num::NonZeroU32::MIN),
++                region: DerpRegion {
++                    info: ts_derp::RegionInfo {
++                        name: String::new(),
++                        code: String::new(),
++                        no_measure_no_home: false,
++                    },
++                    servers: vec![],
++                },
++                transport_id: 0.into(),
++                home_derp_rx,
++                to_dataplane,
++                from_dataplane: Arc::new(Mutex::new(rx)),
++                keys: env.keys.node_keys.clone(),
++            };
++            match first {
++                0 => drop(watch_tx),
++                1 => drop(tx),
++                _ => {}
++            }
++            let outcome = tokio::time::timeout(Duration::from_secs(1), runner.run())
++                .await
++                .expect("runner stuck");
++            if first == 2 {
++                assert!(matches!(outcome, Err(ts_derp::Error::IoFailure(e))
++                    if e.kind() == std::io::ErrorKind::NotConnected));
++            } else {
++                assert!(outcome.is_ok());
++            }
++        }
++    }
++}
 diff --git a/ts_runtime-0.8.1/src/netmon.rs b/ts_runtime-0.8.1/src/netmon.rs
-index 51df937..bfe9d1b 100644
 --- a/ts_runtime-0.8.1/src/netmon.rs
 +++ b/ts_runtime-0.8.1/src/netmon.rs
-@@ -154,9 +154,9 @@ impl Actor for NetmonActor {
-             (),
-         );
+@@ -156,7 +156,7 @@ impl Actor for NetmonActor {
  
--        env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
--            .await
+         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
+             .await
 -            .unwrap();
-+        if let Err(e) = env.register(Some(mon.ty().as_ref().to_smolstr()), &slf).await {
-+            tracing::error!(error = ?e, "registering netmon");
-+        }
++            .map_err(io::Error::other)?;
  
          Ok(Self {
              env,
@@ -615,7 +724,6 @@ index 51df937..bfe9d1b 100644
  }
  
 diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path_discoverer.rs
-index 33c576c..98331bc 100644
 --- a/ts_runtime-0.8.1/src/path_discoverer.rs
 +++ b/ts_runtime-0.8.1/src/path_discoverer.rs
 @@ -101,10 +101,15 @@ impl kameo::Actor for PathDiscoverer {
@@ -636,8 +744,335 @@ index 33c576c..98331bc 100644
      }
  }
  
+@@ -120,7 +125,21 @@ impl Message<ActivePeers> for PathDiscoverer {
+                 .spawn()
+                 .await;
+ 
+-            aref.wait_for_startup_result().await.unwrap();
++            match aref.wait_for_startup_result().await {
++                Ok(()) => {}
++                Err(kameo::error::HookError::Error(e)) if e.kind == crate::ErrorKind::ActorGone => {
++                    // A late ActivePeers can race shutdown of any startup dependency.
++                    // Stop processing this batch; supervisor drain also retires the child.
++                    tracing::debug!("path discovery dependency stopped");
++                    ctx.stop();
++                    return;
++                }
++                Err(e) => {
++                    // Kameo delivers the failure to the supervisor via LinkDied.
++                    tracing::error!(error = %e, "starting peer path discovery");
++                    return;
++                }
++            }
+         }
+ 
+         let mut any_deleted = false;
+@@ -242,25 +261,53 @@ struct PeerPd {
+     env: Env,
+ }
+ 
++// Preserve protocol errors separately from a closed publication bus.
++enum ProbeError {
++    Publish(Error),
++    Packet(ts_disco_protocol::Error),
++}
++
++impl From<Error> for ProbeError {
++    fn from(e: Error) -> Self {
++        Self::Publish(e)
++    }
++}
++impl From<ts_disco_protocol::Error> for ProbeError {
++    fn from(e: ts_disco_protocol::Error) -> Self {
++        Self::Packet(e)
++    }
++}
++
+ impl PeerPd {
+     pub fn actor_name(peer_id: PeerId) -> SmolStr {
+         smol_str::format_smolstr!("peerpd_{}", peer_id.0)
+     }
+ 
+     async fn start_probes(&mut self) {
++        match self.try_start_probes().await {
++            Ok(()) => {}
++            Err(ProbeError::Publish(e)) if e.kind == crate::ErrorKind::ActorGone => {
++                tracing::debug!("stopping probes after bus shutdown");
++            }
++            Err(ProbeError::Publish(e)) => tracing::error!(error = %e, "publishing peer probes"),
++            Err(ProbeError::Packet(e)) => tracing::error!(error = %e, "building peer probe"),
++        }
++    }
++
++    async fn try_start_probes(&mut self) -> Result<(), ProbeError> {
+         let Some(disco_key) = self.disco_key else {
+             tracing::trace!("no disco key known for peer, can't send pings");
+-            return;
++            return Ok(());
+         };
+ 
+         if self.coord_endpoints_ctrl.is_empty() {
+             tracing::trace!("no disco coordinator endpoints, can't send callmemaybes");
+-            return;
++            return Ok(());
+         }
+ 
+         if self.this_node_endpoints.is_empty() {
+             tracing::trace!("no node endpoints, skip");
+-            return;
++            return Ok(());
+         }
+ 
+         self.started_probing = true;
+@@ -292,8 +339,7 @@ impl PeerPd {
+                     peer: self.peer_id,
+                     ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
+                 })
+-                .await
+-                .unwrap();
++                .await?;
+         }
+ 
+         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
+@@ -312,15 +358,14 @@ impl PeerPd {
+                         *tgt = ep.endpoint.into();
+                     }
+                 },
+-            );
++            )?;
+ 
+             self.env
+                 .publish_noretain(SendDisco {
+                     ep: ep.clone(),
+                     buf: cmm_pkt,
+                 })
+-                .await
+-                .unwrap();
++                .await?;
+ 
+             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
+         }
+@@ -342,8 +387,9 @@ impl PeerPd {
+                 &mut self.current_probes,
+                 &mut self.tx_lookup,
+             )
+-            .await;
++            .await?;
+         }
++        Ok(())
+     }
+ 
+     // this is an associated fn because we need to do a partial reborrow through self
+@@ -354,7 +400,7 @@ impl PeerPd {
+         disco_key: DiscoPublicKey,
+         probe_state: &mut HashMap<DynEndpoint, ProbeState>,
+         tx_lookup: &mut HashMap<TxId, DynEndpoint>,
+-    ) {
++    ) -> Result<(), ProbeError> {
+         // TODO(npry): this currently makes the implicit, awkward, and not-generally-correct
+         //   assumption that at most one underlay transport id can carry traffic of a given endpoint
+         //   type. this isn't a problem currently because derp (the transport that can currently
+@@ -378,15 +424,15 @@ impl PeerPd {
+                 msg.node_key = env.keys.node_keys.public;
+                 msg.tx_id = tx_id;
+             },
+-        );
++        )?;
+ 
+         env.publish_noretain(SendDisco {
+             ep: ep.clone(),
+             buf: ping_buf,
+         })
+-        .await
+-        .unwrap();
++        .await?;
+ 
++        // Only committed sends may create a pending transaction.
+         probe_state.insert(
+             ep.clone(),
+             ProbeState::InFlight {
+@@ -397,6 +443,7 @@ impl PeerPd {
+         tx_lookup.insert(tx_id, ep);
+ 
+         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
++        Ok(())
+     }
+ 
+     fn gc_seen_endpoints(&mut self) {
+@@ -592,3 +639,77 @@ impl Message<IncomingDiscoMsg> for PeerPd {
+         };
+     }
+ }
++
++#[cfg(test)]
++mod shutdown_tests {
++    use super::*;
++    use kameo::Actor;
++
++    #[tokio::test]
++    async fn stopped_bus_rejects_each_probe_stage_without_phantom_transactions() {
++        let env = Env::new(ts_keys::PersistState::default().into());
++        let other = Env::new(ts_keys::PersistState::default().into());
++        let actor = PeerPd::prepare();
++        let mut pd = PeerPd::on_start((env.clone(), PeerId(1)), actor.actor_ref().clone())
++            .await
++            .expect("peer startup");
++        let addr = std::net::SocketAddr::from(([192, 0, 2, 2], 43120));
++        let ep = DynEndpoint::udp(addr);
++        let remote = other.keys.disco_keys.public;
++        pd.disco_key = Some(remote);
++        pd.coord_endpoints_ctrl
++            .insert(DynEndpoint::derp(other.keys.node_keys.public));
++        pd.this_node_endpoints = Arc::from([ts_control::Endpoint {
++            endpoint: addr,
++            ty: ts_control::EndpointType::Local,
++        }]);
++        env.bus.kill();
++        env.bus.wait_for_shutdown().await;
++        let stopped = |result| {
++            matches!(
++                result,
++                Err(ProbeError::Publish(Error {
++                    kind: crate::ErrorKind::ActorGone,
++                    ..
++                }))
++            )
++        };
++        // No previous success: first publication is CallMeMaybe.
++        assert!(stopped(pd.try_start_probes().await));
++        // A successful probe publishes the best path before CallMeMaybe.
++        pd.current_probes.insert(
++            ep.clone(),
++            ProbeState::Success {
++                latency: Duration::from_millis(1),
++                transport: 0.into(),
++            },
++        );
++        assert!(stopped(pd.try_start_probes().await));
++        assert!(!pd.previous_probe_latencies.is_empty());
++        // Failed ping publication must not leave fake in-flight state.
++        assert!(stopped(
++            PeerPd::send_disco_ping(
++                &env,
++                ep.clone(),
++                remote,
++                &mut pd.current_probes,
++                &mut pd.tx_lookup
++            )
++            .await
++        ));
++        assert!(pd.current_probes.is_empty() && pd.tx_lookup.is_empty());
++        // The same packet can be accepted on a healthy bus.
++        assert!(
++            PeerPd::send_disco_ping(
++                &other,
++                ep,
++                remote,
++                &mut pd.current_probes,
++                &mut pd.tx_lookup
++            )
++            .await
++            .is_ok()
++        );
++        assert_eq!((pd.current_probes.len(), pd.tx_lookup.len()), (1, 1));
++    }
++}
+diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tracker.rs
+--- a/ts_runtime-0.8.1/src/peer_tracker.rs
++++ b/ts_runtime-0.8.1/src/peer_tracker.rs
+@@ -199,7 +199,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
+     async fn handle(
+         &mut self,
+         msg: Arc<ts_control::StateUpdate>,
+-        _ctx: &mut Context<Self, Self::Reply>,
++        ctx: &mut Context<Self, Self::Reply>,
+     ) {
+         let Some(peer_update) = &msg.peer_update else {
+             return;
+@@ -289,8 +289,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
+                     tracing::error!(error = %e, "discarding peer update");
+                     return;
+                 }
+-                Err(ts_kv_store::Error::TransactionFailed) => {
+-                    panic!("Committing transaction failed");
++                Err(e @ ts_kv_store::Error::TransactionFailed) => {
++                    tracing::error!(error = %e, "peer transaction rolled back");
++                    ctx.stop();
++                    return;
+                 }
+             }
+         }
+diff --git a/ts_runtime-0.8.1/src/registry.rs b/ts_runtime-0.8.1/src/registry.rs
+--- a/ts_runtime-0.8.1/src/registry.rs
++++ b/ts_runtime-0.8.1/src/registry.rs
+@@ -180,7 +180,14 @@ where
+         _ctx: &mut Context<Self, Self::Reply>,
+     ) -> Option<WeakActorRef<A>> {
+         let previous = self.actors.remove(&msg.0)?;
+-        *previous.downcast().unwrap()
++        // Register erases a WeakActorRef, not an Option<WeakActorRef>.
++        match previous.downcast::<WeakActorRef<A>>() {
++            Ok(weak) => Some(*weak),
++            Err(_) => {
++                tracing::error!("invalid registry entry during unregister");
++                None
++            }
++        }
+     }
+ }
+ 
+@@ -227,7 +234,7 @@ where
+             let aref = self
+                 .actors
+                 .get(&msg.id)
+-                .map(|x| x.downcast_ref::<WeakActorRef<A>>().unwrap())
++                .and_then(|x| x.downcast_ref::<WeakActorRef<A>>())
+                 .cloned();
+ 
+             match (&aref, msg.wait) {
+@@ -284,14 +291,26 @@ where
+         msg: Ensure<A, F, Fut>,
+         _ctx: &mut Context<Self, Self::Reply>,
+     ) -> (bool, ActorRef<A>) {
+-        if let Some(aref) = self.actors.get(&msg.id) {
+-            return (false, aref.downcast_ref().cloned().unwrap());
++        if let Some(aref) = self
++            .actors
++            .get(&msg.id)
++            .and_then(|entry| entry.downcast_ref::<WeakActorRef<A>>())
++            .and_then(WeakActorRef::upgrade)
++            .filter(ActorRef::is_alive)
++        {
++            return (false, aref);
+         }
+ 
+         let args = (msg.create)().await;
+         let aref = A::spawn(args);
+ 
+-        self.actors.insert(msg.id, Box::new(aref.downgrade()));
++        let weak = aref.downgrade();
++        if let Some(pending) = self.pending_lookups.remove(&msg.id) {
++            for sender in pending {
++                drop(sender.send(Ok(Box::new(Some(weak.clone())))));
++            }
++        }
++        self.actors.insert(msg.id, Box::new(weak));
+ 
+         (true, aref)
+     }
+@@ -410,7 +429,10 @@ where
+             return RegistryForward::NotFound(msg.message);
+         };
+ 
+-        let Some(aref) = aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade() else {
++        let Some(aref) = aref
++            .downcast_ref::<WeakActorRef<A>>()
++            .and_then(WeakActorRef::upgrade)
++        else {
+             tracing::trace!("actor dead");
+             return RegistryForward::ActorDead(msg.message);
+         };
 diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
-index 12a2344..9492d50 100644
 --- a/ts_runtime-0.8.1/src/stunner.rs
 +++ b/ts_runtime-0.8.1/src/stunner.rs
 @@ -36,13 +36,16 @@ impl Stunner {
@@ -659,32 +1094,46 @@ index 12a2344..9492d50 100644
  
                  return;
              }
-@@ -217,7 +220,7 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
+@@ -217,7 +220,10 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
              return;
          }
  
 -        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
-+        if let Some(resp) = self.resp.take() { let _ = resp.send((addr, Instant::now())); }
++        if let Some(reply) = self.resp.take() {
++            // The caller may already have timed out.
++            let _ = reply.send((addr, Instant::now()));
++        }
          ctx.stop();
      }
  }
 diff --git a/ts_runtime-0.8.1/src/task.rs b/ts_runtime-0.8.1/src/task.rs
-index 4a2f633..fb581ce 100644
 --- a/ts_runtime-0.8.1/src/task.rs
 +++ b/ts_runtime-0.8.1/src/task.rs
-@@ -126,16 +126,26 @@ where
-         if handle.is_finished()
-             && let Err(e) = handle.detach().await
-         {
+@@ -116,26 +116,28 @@ where
+     ) -> Result<(), Self::Error> {
+         tracing::trace!(?slf, ?reason, "task stopping");
+ 
+-        // Unwrap is safe: on_stop is called exactly once and the option is always populated by
+-        // actor construction.
+-        //
+-        // This ensures that the task is aborted at the end of this scope if it's not already
+-        // finished (checked in the next block).
+-        let handle = self.0.take().unwrap();
+-
+-        if handle.is_finished()
+-            && let Err(e) = handle.detach().await
+-        {
 -            // The task was never canceled because it was still in the abort handle (the
 -            // only way this particular task would be canceled), so the error must be due to
 -            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
 -            std::panic::resume_unwind(e.into_panic())
-+            // The abort handle is not the only way the worker can be canceled:
-+            // runtime teardown cancels pending tasks before on_stop runs, so a
-+            // finished handle can also report cancellation. Only a real worker
-+            // panic is rethrown here to make it appear as this actor's panic to
-+            // kameo; into_panic() on a cancelled task would itself panic.
++        let Some(handle) = self.0.take() else {
++            return Ok(());
++        };
++        // Join even when termination races shutdown. Abort is a no-op for
++        // completed tasks and cannot overwrite an already recorded panic.
++        handle.abort();
++        if let Err(e) = handle.detach().await {
 +            rethrow_worker_panic(e);
          }
  
@@ -695,15 +1144,15 @@ index 4a2f633..fb581ce 100644
 +/// Rethrow a worker task's panic, if it panicked. Cancellation (e.g. runtime
 +/// teardown aborting a pending worker before `on_stop`) is not an error here.
 +fn rethrow_worker_panic(e: tokio::task::JoinError) {
-+    if e.is_panic() {
-+        std::panic::resume_unwind(e.into_panic())
++    if let Ok(payload) = e.try_into_panic() {
++        std::panic::resume_unwind(payload)
 +    }
 +}
 +
  impl<Fut> Message<Infallible> for Task<Fut>
  where
      Fut: Future<Output = ()> + Send + 'static,
-@@ -243,4 +253,25 @@ mod test {
+@@ -243,4 +245,25 @@ mod test {
          let result = task.get_shutdown_result().unwrap().unwrap_err();
          assert!(matches!(result, HookError::Panicked(_)));
      }
@@ -729,3 +1178,494 @@ index 4a2f633..fb581ce 100644
 +        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
 +    }
  }
+diff --git a/ts_dataplane-0.8.1/src/async_tokio.rs b/ts_dataplane-0.8.1/src/async_tokio.rs
+--- a/ts_dataplane-0.8.1/src/async_tokio.rs
++++ b/ts_dataplane-0.8.1/src/async_tokio.rs
+@@ -252,15 +252,13 @@ impl DataPlane {
+             } = &mut *poll_state;
+ 
+             tokio::select! {
+-                overlay_pkts = overlay_down.recv() => {
+-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
++                Some((overlay_id, overlay_pkts)) = overlay_down.recv() => {
+                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
+ 
+                     SelectResult::OverlayDown((overlay_id, overlay_pkts))
+                 }
+ 
+-                underlay_pkts = underlay_up.recv() => {
+-                    let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
++                Some((id, ep, underlay_pkts)) = underlay_up.recv() => {
+                     tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
+ 
+                     SelectResult::UnderlayUp((id, ep, underlay_pkts))
+@@ -374,7 +372,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId,
+     for (id, packets) in packets {
+         if let Some(queue) = slf.overlay_transports.get(&id) {
+             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
+-            queue.send(packets).unwrap();
++            if queue.send(packets).is_err() {
++                tracing::warn!("overlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -384,7 +384,9 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
+         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
+ 
+         if let Some(queue) = slf.underlay_transports.get(&tid) {
+-            queue.send((endpoint, packets)).unwrap();
++            if queue.send((endpoint, packets)).is_err() {
++                tracing::warn!("underlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -395,3 +397,40 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
+         None => core::future::pending().await,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Batch 125: shutdown drops the transport receivers before the dataplane
++    // task drains; routed packets must be dropped, not panic the task.
++    #[tokio::test]
++    async fn closed_transport_queues_drop_packets() {
++        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
++        let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
++        drop(underlay_rx);
++        drop(overlay_rx);
++        let (disco_out, _disco_rx) = mpsc::unbounded_channel();
++        let (stun_out, _stun_rx) = mpsc::unbounded_channel();
++        let (peer_activity_out, _peer_rx) = watch::channel(Default::default());
++        let core = CoreState {
++            sync: crate::DataPlane::new(NodeKeyPair::random()),
++            overlay_transports: HashMap::from([(0.into(), overlay_tx)]),
++            underlay_transports: HashMap::from([(0.into(), underlay_tx)]),
++            disco_out,
++            stun_out,
++            peer_activity_out,
++        };
++        let ep: DynEndpoint = ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
++        write_to_underlay(
++            &core,
++            HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++        write_to_overlay(
++            &core,
++            HashMap::from([(0.into(), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++    }
++}
+diff --git a/ts_derp-0.8.1/src/client.rs b/ts_derp-0.8.1/src/client.rs
+--- a/ts_derp-0.8.1/src/client.rs
++++ b/ts_derp-0.8.1/src/client.rs
+@@ -34,7 +34,10 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
++        .await
++        .map_err(std::io::Error::other)?
++    else {
+         return Ok(None);
+     };
+ 
+@@ -187,7 +190,12 @@ where
+                     tracing::trace!(payload = ?pong.payload, "pong");
+                 }
+                 FrameType::PeerGone => {
+-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
++                    let (gone, _rest) = frame.as_type::<PeerGone>().ok_or_else(|| {
++                        frame::Error::InvalidFrameBody(
++                            frame.header.typ,
++                            "missing or truncated body".into(),
++                        )
++                    })?;
+ 
+                     tracing::debug!(
+                         peer = %gone.key,
+@@ -196,7 +204,13 @@ where
+                     );
+                 }
+                 FrameType::RecvPacket => {
+-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
++                    let (recv, payload) =
++                        frame.as_type::<frame::RecvPacket>().ok_or_else(|| {
++                            frame::Error::InvalidFrameBody(
++                                frame.header.typ,
++                                "missing or truncated body".into(),
++                            )
++                        })?;
+ 
+                     return Ok((recv.src, payload.into()));
+                 }
+@@ -214,7 +228,9 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        let conn = connect(region).await?.ok_or_else(|| {
++            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
++        })?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }
+@@ -315,3 +331,19 @@ where
+             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Regression (batch 129): an empty/unreachable region used to panic at
++    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
++    #[tokio::test]
++    async fn connect_empty_region_errors_instead_of_panicking() {
++        let keypair = NodeKeyPair::random();
++        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
++        assert!(result.is_err());
++        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
++        assert!(none.is_none());
++    }
++}
+diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
+--- a/ts_derp-0.8.1/src/dial.rs
++++ b/ts_derp-0.8.1/src/dial.rs
+@@ -164,12 +164,23 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
+         server.https_port,
+     ));
+ 
++    first_connected(js).await
++}
++
++async fn first_connected(
++    mut js: JoinSet<io::Result<Option<TcpStream>>>,
++) -> Result<Option<TcpStream>, Error> {
+     let mut last_error = None;
+ 
+     while let Some(task) = js.join_next().await {
+-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
+-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
+-        match task.unwrap() {
++        let task = match task {
++            Ok(task) => task,
++            Err(e) => match e.try_into_panic() {
++                Ok(payload) => std::panic::resume_unwind(payload),
++                Err(_) => continue, // cancellation during runtime teardown
++            },
++        };
++        match task {
+             Ok(Some(stream)) => return Ok(Some(stream)),
+             Ok(None) => {
+                 continue;
+@@ -204,3 +215,33 @@ async fn dial_by_ipusage(
+         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn cancelled_racing_dial_is_not_a_panic() {
++        let mut js = JoinSet::new();
++        js.spawn(std::future::pending());
++        js.abort_all();
++        assert!(matches!(first_connected(js).await, Ok(None)));
++    }
++
++    #[tokio::test]
++    async fn cancellation_does_not_hide_io_failure() {
++        let mut js = JoinSet::new();
++        let cancelled = js.spawn(std::future::pending());
++        cancelled.abort();
++        js.spawn(async { Err(io::ErrorKind::ConnectionRefused.into()) });
++        assert!(matches!(first_connected(js).await, Err(Error::Io)));
++    }
++
++    #[tokio::test]
++    #[should_panic(expected = "dial worker failed")]
++    async fn preserves_worker_panic() {
++        let mut js = JoinSet::new();
++        js.spawn(async { panic!("dial worker failed") });
++        drop(first_connected(js).await);
++    }
++}
+diff --git a/kameo-0.21.1/src/actor/actor_ref.rs b/kameo-0.21.1/src/actor/actor_ref.rs
+--- a/kameo-0.21.1/src/actor/actor_ref.rs
++++ b/kameo-0.21.1/src/actor/actor_ref.rs
+@@ -111,10 +111,7 @@ where
+         &self,
+         name: impl Into<std::borrow::Cow<'static, str>>,
+     ) -> Result<(), error::RegistryError> {
+-        let was_inserted = crate::registry::ACTOR_REGISTRY
+-            .lock()
+-            .unwrap()
+-            .insert(name, self.clone());
++        let was_inserted = crate::registry::lock_local().insert(name, self.clone());
+         if was_inserted {
+             Ok(())
+         } else {
+@@ -145,7 +142,7 @@ where
+         Q: std::hash::Hash + Eq + ?Sized,
+         std::borrow::Cow<'static, str>: std::borrow::Borrow<Q>,
+     {
+-        crate::registry::ACTOR_REGISTRY.lock().unwrap().get(name)
++        crate::registry::lock_local().get(name)
+     }
+ 
+     /// Looks up an actor registered locally by its name.
+diff --git a/kameo-0.21.1/src/actor/kind.rs b/kameo-0.21.1/src/actor/kind.rs
+--- a/kameo-0.21.1/src/actor/kind.rs
++++ b/kameo-0.21.1/src/actor/kind.rs
+@@ -216,16 +216,22 @@ where
+             } = &mut self.coordination
+                 && waiting_for.remove(&id)
+             {
+-                let mailbox_rx =
+-                    mailbox_rx.expect("mailbox receiver should be sent - this is a bug");
+-                pending_mailboxes.insert(id, mailbox_rx);
++                // A closing child can notify without returning its receiver.
++                // It still counts as finished; never wait forever for that child.
++                if let Some(rx) = mailbox_rx {
++                    pending_mailboxes.insert(id, rx);
++                } else {
++                    #[cfg(feature = "tracing")]
++                    tracing::warn!(%id, ?reason, "child closed during coordinated restart");
++                }
+ 
+                 if waiting_for.is_empty() {
+                     let mailboxes = mem::take(pending_mailboxes);
+                     self.coordination = CoordinationState::Idle;
+                     for (child_id, rx) in mailboxes {
+-                        let spec = links.children.get(&child_id).unwrap();
+-                        (spec.factory)(rx).await;
++                        if let Some(spec) = links.children.get(&child_id) {
++                            (spec.factory)(rx).await;
++                        }
+                     }
+                 }
+                 return ControlFlow::Continue(());
+@@ -269,8 +275,21 @@ where
+ 
+                 match should_restart {
+                     ControlFlow::Continue(()) => {
+-                        let mailbox_rx =
+-                            mailbox_rx.expect("mailbox receiver should be sent - this is a bug");
++                        let Some(mailbox_rx) = mailbox_rx else {
++                            // There is no receiver to restart. Preserve abnormal
++                            // termination as a link failure, without a second panic.
++                            #[cfg(feature = "tracing")]
++                            tracing::warn!(%id, ?reason, "child receiver already closed");
++                            return match reason {
++                                ActorStopReason::Normal | ActorStopReason::SupervisorRestart => {
++                                    ControlFlow::Continue(())
++                                }
++                                _ => ControlFlow::Break(ActorStopReason::LinkDied {
++                                    id,
++                                    reason: Box::new(reason),
++                                }),
++                            };
++                        };
+ 
+                         match strategy_info {
+                             None => {
+diff --git a/kameo-0.21.1/src/actor/spawn.rs b/kameo-0.21.1/src/actor/spawn.rs
+--- a/kameo-0.21.1/src/actor/spawn.rs
++++ b/kameo-0.21.1/src/actor/spawn.rs
+@@ -283,30 +283,26 @@ where
+ 
+                 unregister_actor(&id).await;
+ 
+-                match on_stop_res {
+-                    Ok(()) => {
+-                        actor_ref
+-                            .shutdown_result
+-                            .set(Ok(reason.clone()))
+-                            .expect("nothing else should set the shutdown result");
+-                    }
+-                    Err(err) => {
+-                        invoke_actor_error_hook(&err);
+-
+-                        actor_ref
+-                            .shutdown_result
+-                            .set(Err(err))
+-                            .expect("nothing else should set the shutdown result");
+-                    }
++                if let Err(err) = &on_stop_res {
++                    invoke_actor_error_hook(err);
++                }
++                // A repeated completion must not overwrite the original verdict.
++                if actor_ref
++                    .shutdown_result
++                    .set(on_stop_res.map(|()| reason.clone()))
++                    .is_err()
++                {
++                    #[cfg(feature = "tracing")]
++                    error!("shutdown result already set");
+                 }
+ 
+                 Ok((actor, reason))
+             }
+             Err(err) => {
+-                actor_ref
+-                    .startup_result
+-                    .set(Err(err.clone()))
+-                    .expect("nothing should set the startup result");
++                if actor_ref.startup_result.set(Err(err.clone())).is_err() {
++                    #[cfg(feature = "tracing")]
++                    error!("startup result already set after startup failure");
++                }
+ 
+                 let reason = ActorStopReason::Panicked(err);
+                 log_actor_stop_reason(id, name, &reason);
+@@ -329,10 +325,10 @@ where
+                     unreachable!()
+                 };
+ 
+-                actor_ref
+-                    .shutdown_result
+-                    .set(Err(err.clone()))
+-                    .expect("nothing should set the startup result");
++                if actor_ref.shutdown_result.set(Err(err.clone())).is_err() {
++                    #[cfg(feature = "tracing")]
++                    error!("shutdown result already set after startup failure");
++                }
+ 
+                 Err(err)
+             }
+@@ -499,10 +495,7 @@ where
+ #[allow(unused_variables)]
+ async fn unregister_actor(id: &ActorId) {
+     #[cfg(not(feature = "remote"))]
+-    crate::registry::ACTOR_REGISTRY
+-        .lock()
+-        .unwrap()
+-        .remove_by_id(id);
++    crate::registry::lock_local().remove_by_id(id);
+     #[cfg(feature = "remote")]
+     if let Some(entry) = remote::REMOTE_REGISTRY.lock().await.remove(id)
+         && let Some(registered_name) = entry.name
+diff --git a/kameo-0.21.1/src/registry.rs b/kameo-0.21.1/src/registry.rs
+--- a/kameo-0.21.1/src/registry.rs
++++ b/kameo-0.21.1/src/registry.rs
+@@ -18,6 +18,20 @@ use crate::{
+ pub static ACTOR_REGISTRY: LazyLock<Mutex<ActorRegistry>> =
+     LazyLock::new(|| Mutex::new(ActorRegistry::new()));
+ 
++// A previous panic must not trigger a second unwind while unregistering actors.
++// Keep the poison flag set: the original failure is still observable.
++#[cfg(not(feature = "remote"))]
++pub(crate) fn lock_local() -> std::sync::MutexGuard<'static, ActorRegistry> {
++    match ACTOR_REGISTRY.lock() {
++        Ok(guard) => guard,
++        Err(poisoned) => {
++            #[cfg(feature = "tracing")]
++            tracing::error!("recovering poisoned local actor registry");
++            poisoned.into_inner()
++        }
++    }
++}
++
+ /// A local actor registry storing actor refs by name.
+ #[derive(Debug, Default)]
+ pub struct ActorRegistry {
+diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
+--- a/kameo-0.21.1/src/request/ask.rs
++++ b/kameo-0.21.1/src/request/ask.rs
+@@ -20,6 +20,23 @@ use crate::{
+ 
+ use super::{WithRequestTimeout, WithoutRequestTimeout};
+ 
++// Forwarding stores the two halves separately. Keep both on every send failure
++// so Context can restore the reply channel and return the original error.
++fn recover_forward<A: Actor, M: 'static, R>(signal: Signal<A>) -> Option<(M, ReplySender<R>)> {
++    let Signal::Message {
++        message,
++        reply: Some(reply),
++        ..
++    } = signal
++    else {
++        return None;
++    };
++    Some((
++        *message.as_any().downcast::<M>().ok()?,
++        ReplySender::new(reply),
++    ))
++}
++
+ /// A request to send a message to an actor, waiting for a reply.
+ #[allow(missing_debug_implementations)]
+ #[must_use = "request won't be sent without awaiting, or calling a send method"]
+@@ -266,15 +283,20 @@ where
+ 
+         let tx = self.actor_ref.mailbox_sender();
+         match self.mailbox_timeout.into() {
+-            Some(timeout) => {
+-                tx.send_timeout(signal, timeout).await?;
+-            }
+-            None => {
+-                tx.send(signal).await?;
+-            }
++            Some(timeout) => tx.send_timeout(signal, timeout).await.map_err(|err| {
++                use tokio::sync::mpsc::error::SendTimeoutError;
++                match err {
++                    SendTimeoutError::Timeout(signal) => {
++                        SendError::Timeout(recover_forward(signal))
++                    }
++                    SendTimeoutError::Closed(signal) => recover_forward(signal)
++                        .map_or(SendError::ActorStopped, SendError::ActorNotRunning),
++                }
++            }),
++            None => tx.send(signal).await.map_err(|err| {
++                recover_forward(err.0).map_or(SendError::ActorStopped, SendError::ActorNotRunning)
++            }),
+         }
+-
+-        Ok(())
+     }
+ }
+ 
+@@ -304,9 +326,16 @@ where
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
+-
+-        Ok(())
++        tx.try_send(signal).map_err(|err| {
++            use tokio::sync::mpsc::error::TrySendError;
++            match err {
++                TrySendError::Full(signal) => {
++                    recover_forward(signal).map_or(SendError::ActorStopped, SendError::MailboxFull)
++                }
++                TrySendError::Closed(signal) => recover_forward(signal)
++                    .map_or(SendError::ActorStopped, SendError::ActorNotRunning),
++            }
++        })
+     }
+ }
+ 
+@@ -477,9 +506,9 @@ where
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.blocking_send(signal)?;
+-
+-        Ok(())
++        tx.blocking_send(signal).map_err(|err| {
++            recover_forward(err.0).map_or(SendError::ActorStopped, SendError::ActorNotRunning)
++        })
+     }
+ 
+     /// Enqueues the message into the actors mailbox in a blocking context,

@@ -216,16 +216,22 @@ where
             } = &mut self.coordination
                 && waiting_for.remove(&id)
             {
-                let mailbox_rx =
-                    mailbox_rx.expect("mailbox receiver should be sent - this is a bug");
-                pending_mailboxes.insert(id, mailbox_rx);
+                // A closing child can notify without returning its receiver.
+                // It still counts as finished; never wait forever for that child.
+                if let Some(rx) = mailbox_rx {
+                    pending_mailboxes.insert(id, rx);
+                } else {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(%id, ?reason, "child closed during coordinated restart");
+                }
 
                 if waiting_for.is_empty() {
                     let mailboxes = mem::take(pending_mailboxes);
                     self.coordination = CoordinationState::Idle;
                     for (child_id, rx) in mailboxes {
-                        let spec = links.children.get(&child_id).unwrap();
-                        (spec.factory)(rx).await;
+                        if let Some(spec) = links.children.get(&child_id) {
+                            (spec.factory)(rx).await;
+                        }
                     }
                 }
                 return ControlFlow::Continue(());
@@ -269,8 +275,21 @@ where
 
                 match should_restart {
                     ControlFlow::Continue(()) => {
-                        let mailbox_rx =
-                            mailbox_rx.expect("mailbox receiver should be sent - this is a bug");
+                        let Some(mailbox_rx) = mailbox_rx else {
+                            // There is no receiver to restart. Preserve abnormal
+                            // termination as a link failure, without a second panic.
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!(%id, ?reason, "child receiver already closed");
+                            return match reason {
+                                ActorStopReason::Normal | ActorStopReason::SupervisorRestart => {
+                                    ControlFlow::Continue(())
+                                }
+                                _ => ControlFlow::Break(ActorStopReason::LinkDied {
+                                    id,
+                                    reason: Box::new(reason),
+                                }),
+                            };
+                        };
 
                         match strategy_info {
                             None => {

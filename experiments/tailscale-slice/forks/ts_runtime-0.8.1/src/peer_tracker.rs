@@ -199,7 +199,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let Some(peer_update) = &msg.peer_update else {
             return;
@@ -289,8 +289,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     tracing::error!(error = %e, "discarding peer update");
                     return;
                 }
-                Err(ts_kv_store::Error::TransactionFailed) => {
-                    panic!("Committing transaction failed");
+                Err(e @ ts_kv_store::Error::TransactionFailed) => {
+                    tracing::error!(error = %e, "peer transaction rolled back");
+                    ctx.stop();
+                    return;
                 }
             }
         }
