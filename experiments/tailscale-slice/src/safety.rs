@@ -42,6 +42,7 @@ const SOURCES: &[&str] = &[
     "ts_runtime-0.8.1/src/stunner.rs",
     "ts_dataplane-0.8.1/src/async_tokio.rs",
     "ts_derp-0.8.1/src/dial.rs",
+    "ts_derp-0.8.1/src/client.rs",
     "ts_runtime-0.8.1/src/disco.rs",
     "ts_runtime-0.8.1/src/derp_latency.rs",
     "ts_http_util-0.8.1/src/http1.rs",
