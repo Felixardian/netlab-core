@@ -1,123 +1,8 @@
-diff --git a/ts_netcheck-0.8.1/Cargo.toml b/ts_netcheck-0.8.1/Cargo.toml
---- a/ts_netcheck-0.8.1/Cargo.toml
-+++ b/ts_netcheck-0.8.1/Cargo.toml
-@@ -105,3 +105,6 @@
- broken_intra_doc_links = "deny"
- invalid_html_tags = "deny"
- private_intra_doc_links = "deny"
-+
-+[dependencies.slice-underlay]
-+path = "../../bridge"
-diff --git a/ts_netcheck-0.8.1/src/derp_latency.rs b/ts_netcheck-0.8.1/src/derp_latency.rs
---- a/ts_netcheck-0.8.1/src/derp_latency.rs
-+++ b/ts_netcheck-0.8.1/src/derp_latency.rs
-@@ -59,6 +59,15 @@
- /// mean per-region sample time.
- #[tracing::instrument(skip_all)]
- pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResult> {
-+    measure_derp_map_with_underlay(&slice_underlay::Underlay::default(), map, config).await
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn measure_derp_map_with_underlay(
-+    network: &slice_underlay::Underlay,
-+    map: &DerpMap,
-+    config: &Config,
-+) -> Vec<RegionResult> {
-     let mut joinset = tokio::task::JoinSet::new();
- 
-     for (&id, region) in map {
-@@ -72,10 +81,12 @@
- 
-         let config = config.https;
- 
-+        let network = network.clone();
-         joinset.spawn(async move {
--            let sample_info = crate::measure_https_latency(&servers, config)
--                .await
--                .map(|(dur, _info, addr)| (dur, addr));
-+            let sample_info =
-+                crate::https::measure_https_latency_with_underlay(&network, &servers, config)
-+                    .await
-+                    .map(|(dur, _info, addr)| (dur, addr));
- 
-             Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
-         });
-diff --git a/ts_netcheck-0.8.1/src/https.rs b/ts_netcheck-0.8.1/src/https.rs
---- a/ts_netcheck-0.8.1/src/https.rs
-+++ b/ts_netcheck-0.8.1/src/https.rs
-@@ -49,7 +49,7 @@
-         use ts_derp::dial;
- 
-         match value {
--            dial::Error::Io => Error::Io,
-+            dial::Error::Io | dial::Error::Protect => Error::Io,
-             dial::Error::InvalidParam => Error::InvalidParam,
-         }
-     }
-@@ -108,6 +108,15 @@
-     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
-     config: Config,
- ) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
-+    measure_https_latency_with_underlay(&slice_underlay::Underlay::default(), servers, config).await
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn measure_https_latency_with_underlay<'c>(
-+    network: &slice_underlay::Underlay,
-+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
-+    config: Config,
-+) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
-     if config.n_samples == 0 {
-         tracing::warn!("requested to measure https latency with 0 samples");
-         return None;
-@@ -120,17 +129,18 @@
-     let mut servers = servers.into_iter();
- 
-     loop {
--        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
--            Ok(Some(x)) => x,
--            Ok(None) => {
--                tracing::warn!("ran out of servers to dial");
--                return None;
--            }
--            Err(e) => {
--                tracing::error!(error = %e, "dialing tls");
--                continue;
--            }
--        };
-+        let (conn, server, remote) =
-+            match ts_derp::dial::dial_region_tls_with_underlay(network, &mut servers).await {
-+                Ok(Some(x)) => x,
-+                Ok(None) => {
-+                    tracing::warn!("ran out of servers to dial");
-+                    return None;
-+                }
-+                Err(e) => {
-+                    tracing::error!(error = %e, "dialing tls");
-+                    continue;
-+                }
-+            };
- 
-         match measure_server_latency(conn, server, &config).await {
-             Ok(dur) => return Some((dur, server, remote)),
-diff --git a/ts_netcheck-0.8.1/src/lib.rs b/ts_netcheck-0.8.1/src/lib.rs
---- a/ts_netcheck-0.8.1/src/lib.rs
-+++ b/ts_netcheck-0.8.1/src/lib.rs
-@@ -4,6 +4,8 @@
- pub mod https;
- pub mod stun;
- 
--pub use derp_latency::{Config, RegionResult, latency_map_key, measure_derp_map};
-+pub use derp_latency::{
-+    Config, RegionResult, latency_map_key, measure_derp_map, measure_derp_map_with_underlay,
-+};
- #[doc(inline)]
- pub use https::measure_https_latency;
 diff --git a/ts_control-0.8.1/Cargo.toml b/ts_control-0.8.1/Cargo.toml
+index 46787c9..d959cdc 100644
 --- a/ts_control-0.8.1/Cargo.toml
 +++ b/ts_control-0.8.1/Cargo.toml
-@@ -164,3 +164,6 @@
+@@ -164,3 +164,6 @@ bare_urls = "deny"
  broken_intra_doc_links = "deny"
  invalid_html_tags = "deny"
  private_intra_doc_links = "deny"
@@ -125,9 +10,10 @@ diff --git a/ts_control-0.8.1/Cargo.toml b/ts_control-0.8.1/Cargo.toml
 +[dependencies.slice-underlay]
 +path = "../../bridge"
 diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/client/connect.rs
+index 96e9bf2..127ab49 100644
 --- a/ts_control-0.8.1/src/client/connect.rs
 +++ b/ts_control-0.8.1/src/client/connect.rs
-@@ -39,6 +39,8 @@
+@@ -39,6 +39,8 @@ pub enum InternalErrorKind {
      Http,
      SerDe,
      MessageFormat,
@@ -136,7 +22,7 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
      Io,
      ChallengeLength,
      NoiseHandshake,
-@@ -51,6 +53,7 @@
+@@ -51,6 +53,7 @@ impl fmt::Display for InternalErrorKind {
              InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
              InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
              InternalErrorKind::MessageFormat => write!(f, "message format error"),
@@ -144,7 +30,7 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
              InternalErrorKind::Io => write!(f, "I/O error"),
              InternalErrorKind::ChallengeLength => write!(f, "challenge too long"),
              InternalErrorKind::NoiseHandshake => write!(f, "error in Noise handshake"),
-@@ -59,6 +62,11 @@
+@@ -59,6 +62,11 @@ impl fmt::Display for InternalErrorKind {
  }
  
  impl ConnectionError {
@@ -156,7 +42,7 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
      fn io_error(field: &'static str, stage: &'static str, err: std::io::Error) -> Self {
          tracing::error!("could not read {field} from {stage} message: {err}");
  
-@@ -133,6 +141,7 @@
+@@ -133,6 +141,7 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
              InternalErrorKind::Http => crate::InternalErrorKind::Http,
              InternalErrorKind::SerDe => crate::InternalErrorKind::SerDe,
              InternalErrorKind::MessageFormat => crate::InternalErrorKind::MessageFormat,
@@ -164,13 +50,11 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
              InternalErrorKind::Io => crate::InternalErrorKind::Io,
              InternalErrorKind::ChallengeLength => crate::InternalErrorKind::Challenge,
              InternalErrorKind::NoiseHandshake => crate::InternalErrorKind::NoiseHandshake,
-@@ -162,9 +171,23 @@
+@@ -162,9 +171,23 @@ pub async fn connect(
      control_url: &Url,
      machine_keys: &MachineKeyPair,
  ) -> Result<Http2<BytesBody>, ConnectionError> {
 -    let h1_client = connect_h1(control_url).await?;
--
--    let control_public_key = fetch_control_key(control_url).await?;
 +    connect_with_underlay(
 +        &slice_underlay::Underlay::default(),
 +        control_url,
@@ -186,12 +70,13 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
 +    machine_keys: &MachineKeyPair,
 +) -> Result<Http2<BytesBody>, ConnectionError> {
 +    let h1_client = connect_h1(network, control_url).await?;
-+
+ 
+-    let control_public_key = fetch_control_key(control_url).await?;
 +    let control_public_key = fetch_control_key_with_underlay(network, control_url).await?;
  
      let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
          &CONTROL_PROTOCOL_VERSION,
-@@ -187,12 +210,33 @@
+@@ -187,12 +210,33 @@ pub async fn connect(
  
  /// Connect an HTTP/1.1 client to the control server, using TLS for https://
  /// URLs and plain TCP for http:// URLs.
@@ -217,9 +102,8 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
 -        Ok(ts_http_util::http1::connect_tcp(url).await?)
 -    } else {
 -        Ok(ts_http_util::http1::connect_tls(url).await?)
--    }
 +        return Ok(ts_http_util::http1::connect(tcp).await?);
-+    }
+     }
 +    let name = ts_tls_util::server_name(url)
 +        .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?
 +        .to_owned();
@@ -230,7 +114,7 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
  }
  
  /// Fetch the control server's [`MachinePublicKey`], which is used to encrypt the Noise connection
-@@ -204,6 +248,14 @@
+@@ -204,6 +248,14 @@ async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, Connect
  /// ONLY for integration testing, where it's not practical to issue valid certs.
  #[tracing::instrument(skip_all, fields(%control_url), ret, err, level = "trace")]
  pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, ConnectionError> {
@@ -245,7 +129,7 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
      let mut key_url = control_url.join("/key")?;
  
      #[cfg(not(feature = "insecure-keyfetch"))]
-@@ -217,7 +269,7 @@
+@@ -217,7 +269,7 @@ pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, Co
          .query_pairs_mut()
          .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
  
@@ -255,9 +139,10 @@ diff --git a/ts_control-0.8.1/src/client/connect.rs b/ts_control-0.8.1/src/clien
      if !response.status().is_success() {
          let status = response.status();
 diff --git a/ts_control-0.8.1/src/client/mod.rs b/ts_control-0.8.1/src/client/mod.rs
+index ca1d5e9..e4822de 100644
 --- a/ts_control-0.8.1/src/client/mod.rs
 +++ b/ts_control-0.8.1/src/client/mod.rs
-@@ -13,7 +13,8 @@
+@@ -13,7 +13,8 @@ mod prefixed_reader;
  mod register;
  
  pub use connect::{
@@ -268,6 +153,7 @@ diff --git a/ts_control-0.8.1/src/client/mod.rs b/ts_control-0.8.1/src/client/mo
  pub use map_stream::{FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request};
  pub use ping::handle_ping;
 diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/control_dialer.rs
+index 13a2b44..267ef2c 100644
 --- a/ts_control-0.8.1/src/control_dialer.rs
 +++ b/ts_control-0.8.1/src/control_dialer.rs
 @@ -1,10 +1,8 @@
@@ -283,7 +169,7 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
  use tokio_util::future::FutureExt;
  use ts_bitset::BitsetDyn;
  use ts_capabilityversion::CapabilityVersion;
-@@ -35,7 +33,22 @@
+@@ -35,7 +33,22 @@ impl Default for ControlDialer {
  /// Creates a TCP connection on the basis of a specific [`DialCandidate`].
  ///
  /// Produced by [`ControlDialer::next_dialer`].
@@ -307,7 +193,7 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
      /// Open a TCP connection using the [`DialCandidate`] assigned to this dialer.
      ///
      /// - `host` is used if the [`DialCandidate`] requires DNS lookup.
-@@ -44,8 +57,9 @@
+@@ -44,8 +57,9 @@ pub trait TcpDialer {
      ///
      /// Calling this function marks the current candidate as "attempted": the next call to
      /// [`ControlDialer::next_dialer`] will use the next available candidate.
@@ -318,7 +204,7 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
          host: &str,
          port: u16,
      ) -> impl Future<Output = tokio::io::Result<TcpStream>> + Send;
-@@ -78,9 +92,14 @@
+@@ -78,9 +92,14 @@ impl Debug for ControlTcpDialer<'_> {
  }
  
  impl TcpDialer for ControlTcpDialer<'_> {
@@ -335,7 +221,7 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
              ControlTcpDialer::Planned {
                  candidate,
                  attempted: used,
-@@ -90,7 +109,8 @@
+@@ -90,7 +109,8 @@ impl TcpDialer for ControlTcpDialer<'_> {
  
                  match candidate.mode {
                      DialMode::Ip(ip) => {
@@ -345,10 +231,11 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
                              .timeout(candidate.timeout)
                              .await?
                      }
-@@ -190,6 +210,21 @@
+@@ -189,6 +209,21 @@ impl ControlDialer {
+         &mut self,
          url: &Url,
          machine_keys: &ts_keys::MachineKeyPair,
-     ) -> Result<Http2<BytesBody>, Error> {
++    ) -> Result<Http2<BytesBody>, Error> {
 +        self.full_connect_next_with_underlay(
 +            &slice_underlay::Underlay::default(),
 +            url,
@@ -363,11 +250,10 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
 +        network: &slice_underlay::Underlay,
 +        url: &Url,
 +        machine_keys: &ts_keys::MachineKeyPair,
-+    ) -> Result<Http2<BytesBody>, Error> {
+     ) -> Result<Http2<BytesBody>, Error> {
          let next = self.next_dialer();
          tracing::trace!(selected_control_dialer = ?next);
- 
-@@ -198,17 +233,27 @@
+@@ -198,17 +233,27 @@ impl ControlDialer {
              .port_or_known_default()
              .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
  
@@ -400,14 +286,10 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
  
          Ok(client)
      }
-@@ -220,6 +265,25 @@
- /// `url`'s scheme is `https`. Then upgrades the connection over ts2021 and establishes an
- /// inner http2 connection.
- pub async fn complete_connection<Io>(
-+    url: &Url,
-+    machine_keys: &ts_keys::MachineKeyPair,
-+    stream: Io,
-+) -> Result<Http2<BytesBody>, Error>
+@@ -224,6 +269,25 @@ pub async fn complete_connection<Io>(
+     machine_keys: &ts_keys::MachineKeyPair,
+     stream: Io,
+ ) -> Result<Http2<BytesBody>, Error>
 +where
 +    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 +{
@@ -423,10 +305,14 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
 +/// Use the per-device network for every connection attempt.
 +pub async fn complete_connection_with_underlay<Io>(
 +    network: &slice_underlay::Underlay,
-     url: &Url,
-     machine_keys: &ts_keys::MachineKeyPair,
-     stream: Io,
-@@ -246,7 +310,7 @@
++    url: &Url,
++    machine_keys: &ts_keys::MachineKeyPair,
++    stream: Io,
++) -> Result<Http2<BytesBody>, Error>
+ where
+     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+ {
+@@ -246,7 +310,7 @@ where
              return Err(Error::InvalidUrl(url.clone()));
          }
      };
@@ -436,9 +322,10 @@ diff --git a/ts_control-0.8.1/src/control_dialer.rs b/ts_control-0.8.1/src/contr
      let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
          &crate::client::CONTROL_PROTOCOL_VERSION,
 diff --git a/ts_control-0.8.1/src/lib.rs b/ts_control-0.8.1/src/lib.rs
+index cd4f5e6..3c7f9a0 100644
 --- a/ts_control-0.8.1/src/lib.rs
 +++ b/ts_control-0.8.1/src/lib.rs
-@@ -21,7 +21,10 @@
+@@ -21,7 +21,10 @@ mod node;
  
  use std::fmt;
  
@@ -450,7 +337,7 @@ diff --git a/ts_control-0.8.1/src/lib.rs b/ts_control-0.8.1/src/lib.rs
  #[doc(inline)]
  pub use config::{Config, DEFAULT_CONTROL_SERVER};
  pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
-@@ -84,6 +87,9 @@
+@@ -84,6 +87,9 @@ pub enum InternalErrorKind {
      /// An error in serialization or deserialization.
      SerDe,
      /// An error in I/O.
@@ -460,7 +347,7 @@ diff --git a/ts_control-0.8.1/src/lib.rs b/ts_control-0.8.1/src/lib.rs
      Io,
      /// An invalid message format.
      MessageFormat,
-@@ -104,6 +110,7 @@
+@@ -104,6 +110,7 @@ impl fmt::Display for InternalErrorKind {
              InternalErrorKind::Url => write!(f, "URL parsing error"),
              InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
              InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
@@ -468,86 +355,371 @@ diff --git a/ts_control-0.8.1/src/lib.rs b/ts_control-0.8.1/src/lib.rs
              InternalErrorKind::Io => write!(f, "I/O error"),
              InternalErrorKind::MessageFormat => write!(f, "message format error"),
              InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),
-diff --git a/tailscale-0.8.1/Cargo.toml b/tailscale-0.8.1/Cargo.toml
---- a/tailscale-0.8.1/Cargo.toml
-+++ b/tailscale-0.8.1/Cargo.toml
-@@ -245,3 +245,6 @@
- lto = true
- split-debuginfo = "packed"
- strip = true
+diff --git a/ts_derp-0.8.1/Cargo.toml b/ts_derp-0.8.1/Cargo.toml
+index 26b3805..0522310 100644
+--- a/ts_derp-0.8.1/Cargo.toml
++++ b/ts_derp-0.8.1/Cargo.toml
+@@ -162,3 +162,6 @@ bare_urls = "deny"
+ broken_intra_doc_links = "deny"
+ invalid_html_tags = "deny"
+ private_intra_doc_links = "deny"
 +
 +[dependencies.slice-underlay]
 +path = "../../bridge"
-diff --git a/tailscale-0.8.1/src/error.rs b/tailscale-0.8.1/src/error.rs
---- a/tailscale-0.8.1/src/error.rs
-+++ b/tailscale-0.8.1/src/error.rs
-@@ -5,6 +5,12 @@
- /// Errors that may occur while interacting with a device.
- #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
- pub enum Error {
-+    /// A platform bridge is required or has been revoked.
-+    #[error("host underlay unavailable")]
-+    UnderlayUnavailable,
-+    /// Platform socket protection failed during startup.
-+    #[error("socket protection failed")]
-+    ProtectFailed,
-     /// An operation timed-out.
-     ///
-     /// This error can often be handled by retrying.
-diff --git a/tailscale-0.8.1/src/lib.rs b/tailscale-0.8.1/src/lib.rs
---- a/tailscale-0.8.1/src/lib.rs
-+++ b/tailscale-0.8.1/src/lib.rs
-@@ -228,21 +228,42 @@
-     /// # Ok(()) }
-     /// ```
-     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
-+        Self::new_with_underlay(&slice_underlay::Underlay::default(), config, auth_key).await
+diff --git a/ts_derp-0.8.1/src/client.rs b/ts_derp-0.8.1/src/client.rs
+index ed06047..f082c11 100644
+--- a/ts_derp-0.8.1/src/client.rs
++++ b/ts_derp-0.8.1/src/client.rs
+@@ -31,12 +31,27 @@ pub struct Client<Io> {
+ 
+ /// Establish and upgrade a http connection to the derp region.
+ #[tracing::instrument(skip_all, err)]
++#[cfg(test)]
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
++    connect_with_underlay(&slice_underlay::Underlay::default(), region).await
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn connect_with_underlay<'c>(
++    network: &slice_underlay::Underlay,
++    region: impl IntoIterator<Item = &'c ServerConnInfo>,
++) -> Result<Option<DefaultIo>, Error> {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
+         .await
+-        .map_err(std::io::Error::other)?
++        .map_err(|e| {
++            if e == crate::dial::Error::Protect {
++                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
++            } else {
++                std::io::Error::other(e)
++            }
++        })?
+     else {
+         return Ok(None);
+     };
+@@ -228,9 +243,21 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.ok_or_else(|| {
+-            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
+-        })?;
++        Self::connect_with_underlay(&slice_underlay::Underlay::default(), region, node_keypair)
++            .await
 +    }
 +
 +    /// Use the per-device network for every connection attempt.
-+    pub async fn new_with_underlay(
++    pub async fn connect_with_underlay<'c>(
 +        network: &slice_underlay::Underlay,
-+        config: &Config,
-+        auth_key: Option<String>,
++        region: impl IntoIterator<Item = &'c ServerConnInfo>,
++        node_keypair: &NodeKeyPair,
 +    ) -> Result<Self, Error> {
-         tracing::warn!(
-             "tailscale-rs is early software in active development, expect more bugs and missing features than usual."
-         );
++        let conn = connect_with_underlay(network, region)
++            .await?
++            .ok_or_else(|| {
++                std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
++            })?;
  
-         let keys = (&config.key_state).into();
-+        network
-+            .check_configured()
-+            .map_err(|_| Error::UnderlayUnavailable)?;
-         let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
-+            network: network.clone(),
-             control_config: config.into(),
-             auth_key,
-             keys,
-         });
+         Client::handshake(conn, node_keypair).await
+     }
+diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
+index 358e299..d88c0a5 100644
+--- a/ts_derp-0.8.1/src/dial.rs
++++ b/ts_derp-0.8.1/src/dial.rs
+@@ -1,11 +1,11 @@
+ //! Logic for connecting to a derp server.
  
--        rt.wait_for_startup_result()
--            .await
--            .map_err(ts_runtime::Error::from)?;
--
-+        tokio::select! {
-+            biased;
-+            e = network.startup_failure(), if network.managed() => {
-+                rt.kill();
-+                return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
-+                    Error::ProtectFailed
-+                } else { Error::UnderlayUnavailable });
-+            }
-+            result = rt.wait_for_startup_result() => {
-+                result.map_err(ts_runtime::Error::from)?;
-+            }
+ use core::net::{IpAddr, SocketAddr};
++use slice_underlay::GuardedTcp as TcpStream;
+ use std::io;
+ 
+ use tokio::{
+     io::{AsyncRead, AsyncWrite},
+-    net::TcpStream,
+     task::JoinSet,
+ };
+ use ts_tls_util::ServerName;
+@@ -15,6 +15,9 @@ use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
+ /// Error that may occur while dialing a derp server.
+ #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+ pub enum Error {
++    /// Permission was denied before any connection could be attempted.
++    #[error("socket protection failed")]
++    Protect,
+     /// IO error occurred.
+     #[error("io error occurred")]
+     Io,
+@@ -25,8 +28,12 @@ pub enum Error {
+ }
+ 
+ impl From<io::Error> for Error {
+-    fn from(_: io::Error) -> Self {
+-        Error::Io
++    fn from(e: io::Error) -> Self {
++        if e.kind() == io::ErrorKind::PermissionDenied {
++            Error::Protect
++        } else {
++            Error::Io
 +        }
-         let (channel,) = rt
-             .ask(ts_runtime::GetChannel)
-             .await
+     }
+ }
+ 
+@@ -49,7 +56,22 @@ pub async fn dial_region_tls<'c>(
+     )>,
+     Error,
+ > {
+-    let Some((conn, server)) = dial_region_tcp(servers).await else {
++    dial_region_tls_with_underlay(&slice_underlay::Underlay::default(), servers).await
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn dial_region_tls_with_underlay<'c, I: IntoIterator<Item = &'c ServerConnInfo>>(
++    network: &slice_underlay::Underlay,
++    servers: I,
++) -> Result<
++    Option<(
++        impl AsyncRead + AsyncWrite + Unpin + Send + 'static + use<I>,
++        &'c ServerConnInfo,
++        SocketAddr,
++    )>,
++    Error,
++> {
++    let Some((conn, server)) = dial_region_tcp_with_underlay(network, servers).await? else {
+         return Ok(None);
+     };
+     let remote_addr = conn.peer_addr()?;
+@@ -99,6 +121,18 @@ pub async fn dial_region_tls<'c>(
+ pub async fn dial_region_tcp<'c>(
+     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Option<(TcpStream, &'c ServerConnInfo)> {
++    dial_region_tcp_with_underlay(&slice_underlay::Underlay::default(), servers)
++        .await
++        .inspect_err(|e| tracing::error!(error=%e,"DERP dial failed"))
++        .ok()
++        .flatten()
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn dial_region_tcp_with_underlay<'c>(
++    network: &slice_underlay::Underlay,
++    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
++) -> Result<Option<(TcpStream, &'c ServerConnInfo)>, Error> {
+     for server in servers {
+         if server.stun_only {
+             tracing::trace!(%server.hostname, "server is stun only, skip");
+@@ -119,14 +153,15 @@ pub async fn dial_region_tcp<'c>(
+ 
+         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
+ 
+-        match dial_server(server).await {
++        match dial_server_with_underlay(network, server).await {
++            Err(Error::Protect) => return Err(Error::Protect),
+             Ok(Some(conn)) => {
+                 tracing::trace!(
+                     remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+                     %server.hostname,
+                     "derp tcp dial ok",
+                 );
+-                return Some((conn, server));
++                return Ok(Some((conn, server)));
+             }
+             Ok(None) => {
+                 continue;
+@@ -138,7 +173,7 @@ pub async fn dial_region_tcp<'c>(
+         }
+     }
+ 
+-    None
++    Ok(None)
+ }
+ 
+ /// Attempt a TCP connection to a single server.
+@@ -148,17 +183,27 @@ pub async fn dial_region_tcp<'c>(
+ ///
+ /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
+ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
++    dial_server_with_underlay(&slice_underlay::Underlay::default(), server).await
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn dial_server_with_underlay(
++    network: &slice_underlay::Underlay,
++    server: &ServerConnInfo,
++) -> Result<Option<TcpStream>, Error> {
+     let mut js = JoinSet::new();
+ 
+     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
+     //  the ipv4 sample in this case.
+ 
+     js.spawn(dial_by_ipusage(
++        network.clone(),
+         server.ipv4,
+         server.hostname.clone(),
+         server.https_port,
+     ));
+     js.spawn(dial_by_ipusage(
++        network.clone(),
+         server.ipv6,
+         server.hostname.clone(),
+         server.https_port,
+@@ -186,6 +231,9 @@ async fn first_connected(
+                 continue;
+             }
+             Err(e) => {
++                if e.kind() == io::ErrorKind::PermissionDenied {
++                    return Err(Error::Protect);
++                }
+                 last_error = Some(e);
+                 continue;
+             }
+@@ -201,6 +249,7 @@ async fn first_connected(
+ 
+ #[tracing::instrument(skip_all, level = "trace")]
+ async fn dial_by_ipusage(
++    network: slice_underlay::Underlay,
+     ip: IpUsage<impl Into<IpAddr>>,
+     hostname: String,
+     port: u16,
+@@ -210,9 +259,9 @@ async fn dial_by_ipusage(
+         IpUsage::FixedAddr(ip) => {
+             let ip = ip.into();
+ 
+-            TcpStream::connect((ip, port)).await.map(Some)
++            network.connect_addr((ip, port).into()).await.map(Some)
+         }
+-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
++        IpUsage::UseDns => network.connect(&hostname, port).await.map(Some),
+     }
+ }
+ 
+diff --git a/ts_netcheck-0.8.1/Cargo.toml b/ts_netcheck-0.8.1/Cargo.toml
+index 7b286d3..01c4fb2 100644
+--- a/ts_netcheck-0.8.1/Cargo.toml
++++ b/ts_netcheck-0.8.1/Cargo.toml
+@@ -105,3 +105,6 @@ bare_urls = "deny"
+ broken_intra_doc_links = "deny"
+ invalid_html_tags = "deny"
+ private_intra_doc_links = "deny"
++
++[dependencies.slice-underlay]
++path = "../../bridge"
+diff --git a/ts_netcheck-0.8.1/src/derp_latency.rs b/ts_netcheck-0.8.1/src/derp_latency.rs
+index 41bc08b..ac9efde 100644
+--- a/ts_netcheck-0.8.1/src/derp_latency.rs
++++ b/ts_netcheck-0.8.1/src/derp_latency.rs
+@@ -59,6 +59,15 @@ pub fn latency_map_key(id: RegionId) -> String {
+ /// mean per-region sample time.
+ #[tracing::instrument(skip_all)]
+ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResult> {
++    measure_derp_map_with_underlay(&slice_underlay::Underlay::default(), map, config).await
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn measure_derp_map_with_underlay(
++    network: &slice_underlay::Underlay,
++    map: &DerpMap,
++    config: &Config,
++) -> Vec<RegionResult> {
+     let mut joinset = tokio::task::JoinSet::new();
+ 
+     for (&id, region) in map {
+@@ -72,10 +81,12 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
+ 
+         let config = config.https;
+ 
++        let network = network.clone();
+         joinset.spawn(async move {
+-            let sample_info = crate::measure_https_latency(&servers, config)
+-                .await
+-                .map(|(dur, _info, addr)| (dur, addr));
++            let sample_info =
++                crate::https::measure_https_latency_with_underlay(&network, &servers, config)
++                    .await
++                    .map(|(dur, _info, addr)| (dur, addr));
+ 
+             Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
+         });
+diff --git a/ts_netcheck-0.8.1/src/https.rs b/ts_netcheck-0.8.1/src/https.rs
+index 82c64d4..53df8f9 100644
+--- a/ts_netcheck-0.8.1/src/https.rs
++++ b/ts_netcheck-0.8.1/src/https.rs
+@@ -49,7 +49,7 @@ impl From<ts_derp::dial::Error> for Error {
+         use ts_derp::dial;
+ 
+         match value {
+-            dial::Error::Io => Error::Io,
++            dial::Error::Io | dial::Error::Protect => Error::Io,
+             dial::Error::InvalidParam => Error::InvalidParam,
+         }
+     }
+@@ -107,6 +107,15 @@ impl Default for Config {
+ pub async fn measure_https_latency<'c>(
+     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+     config: Config,
++) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
++    measure_https_latency_with_underlay(&slice_underlay::Underlay::default(), servers, config).await
++}
++
++/// Use the per-device network for every connection attempt.
++pub async fn measure_https_latency_with_underlay<'c>(
++    network: &slice_underlay::Underlay,
++    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
++    config: Config,
+ ) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
+     if config.n_samples == 0 {
+         tracing::warn!("requested to measure https latency with 0 samples");
+@@ -120,17 +129,18 @@ pub async fn measure_https_latency<'c>(
+     let mut servers = servers.into_iter();
+ 
+     loop {
+-        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
+-            Ok(Some(x)) => x,
+-            Ok(None) => {
+-                tracing::warn!("ran out of servers to dial");
+-                return None;
+-            }
+-            Err(e) => {
+-                tracing::error!(error = %e, "dialing tls");
+-                continue;
+-            }
+-        };
++        let (conn, server, remote) =
++            match ts_derp::dial::dial_region_tls_with_underlay(network, &mut servers).await {
++                Ok(Some(x)) => x,
++                Ok(None) => {
++                    tracing::warn!("ran out of servers to dial");
++                    return None;
++                }
++                Err(e) => {
++                    tracing::error!(error = %e, "dialing tls");
++                    continue;
++                }
++            };
+ 
+         match measure_server_latency(conn, server, &config).await {
+             Ok(dur) => return Some((dur, server, remote)),
+diff --git a/ts_netcheck-0.8.1/src/lib.rs b/ts_netcheck-0.8.1/src/lib.rs
+index 6aca0d5..1f82ebd 100644
+--- a/ts_netcheck-0.8.1/src/lib.rs
++++ b/ts_netcheck-0.8.1/src/lib.rs
+@@ -4,6 +4,8 @@ mod derp_latency;
+ pub mod https;
+ pub mod stun;
+ 
+-pub use derp_latency::{Config, RegionResult, latency_map_key, measure_derp_map};
++pub use derp_latency::{
++    Config, RegionResult, latency_map_key, measure_derp_map, measure_derp_map_with_underlay,
++};
+ #[doc(inline)]
+ pub use https::measure_https_latency;
 diff --git a/ts_runtime-0.8.1/Cargo.toml b/ts_runtime-0.8.1/Cargo.toml
+index a6f6929..be55fdb 100644
 --- a/ts_runtime-0.8.1/Cargo.toml
 +++ b/ts_runtime-0.8.1/Cargo.toml
-@@ -200,3 +200,6 @@
+@@ -201,3 +201,6 @@ bare_urls = "deny"
  broken_intra_doc_links = "deny"
  invalid_html_tags = "deny"
  private_intra_doc_links = "deny"
@@ -555,9 +727,10 @@ diff --git a/ts_runtime-0.8.1/Cargo.toml b/ts_runtime-0.8.1/Cargo.toml
 +[dependencies.slice-underlay]
 +path = "../../bridge"
 diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/control_runner.rs
+index a83e11e..513fabc 100644
 --- a/ts_runtime-0.8.1/src/control_runner.rs
 +++ b/ts_runtime-0.8.1/src/control_runner.rs
-@@ -586,8 +586,14 @@
+@@ -586,8 +586,14 @@ impl kameo::Actor for DialerActor {
  impl DialerActor {
      #[message]
      async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
@@ -574,9 +747,10 @@ diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/contr
      }
  
 diff --git a/ts_runtime-0.8.1/src/derp_latency.rs b/ts_runtime-0.8.1/src/derp_latency.rs
+index 4a4b22a..757faae 100644
 --- a/ts_runtime-0.8.1/src/derp_latency.rs
 +++ b/ts_runtime-0.8.1/src/derp_latency.rs
-@@ -26,6 +26,13 @@
+@@ -26,6 +26,13 @@ impl kameo::Actor for DerpLatencyMeasurer {
  
      async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
          env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
@@ -590,7 +764,7 @@ diff --git a/ts_runtime-0.8.1/src/derp_latency.rs b/ts_runtime-0.8.1/src/derp_la
          env.register(None, &slf).await?;
  
          tracing::trace!("derp latency measurer running");
-@@ -52,13 +59,43 @@
+@@ -52,13 +59,43 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
              _ => {}
          }
  
@@ -637,9 +811,10 @@ diff --git a/ts_runtime-0.8.1/src/derp_latency.rs b/ts_runtime-0.8.1/src/derp_la
          tracing::trace!(?latencies, "measurement complete");
  
 diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
+index d725fa8..f92d42a 100644
 --- a/ts_runtime-0.8.1/src/direct.rs
 +++ b/ts_runtime-0.8.1/src/direct.rs
-@@ -35,7 +35,7 @@
+@@ -35,7 +35,7 @@ use kameo::{
      actor::ActorRef,
      message::{Context, Message, StreamMessage},
  };
@@ -648,7 +823,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
  use tokio_stream::wrappers::UnboundedReceiverStream;
  use ts_bart::RoutingTable;
  use ts_control::{Endpoint, EndpointType};
-@@ -48,7 +48,7 @@
+@@ -48,7 +48,7 @@ use crate::{dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunn
  pub struct DirectActor {
      transport_id: UnderlayTransportId,
  
@@ -657,7 +832,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
      sock6: Option<Arc<UdpSocket>>,
  
      tx: Tx<FromUnderlay>,
-@@ -65,7 +65,7 @@
+@@ -65,7 +65,7 @@ pub struct DirectActor {
  #[derive(Clone, Debug)]
  pub struct NewEndpoints(pub Arc<[Endpoint]>);
  
@@ -666,7 +841,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
  struct UdpTx(ToUnderlay);
  
  impl DirectActor {
-@@ -87,7 +87,7 @@
+@@ -87,7 +87,7 @@ impl DirectActor {
  
      fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
          if ipv4 {
@@ -675,7 +850,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
          } else {
              self.sock6.as_deref()
          }
-@@ -104,20 +104,15 @@
+@@ -104,20 +104,15 @@ impl kameo::Actor for DirectActor {
              .await
              .map_err(io::Error::other)?;
  
@@ -691,8 +866,6 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
 -            slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
 -        } else {
 -            tracing::debug!("could not bind ipv6 direct");
--        }
--
 +        // Subscribe before reading the initial generation. The stream keeps
 +        // only the latest snapshot when a selector delivers a burst of events.
 +        if env.network.managed() {
@@ -701,11 +874,12 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
 +                (),
 +                (),
 +            );
-+        }
+         }
+-
          slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
  
          env.subscribe::<StunAddress>(&slf)
-@@ -132,17 +127,21 @@
+@@ -132,17 +127,21 @@ impl kameo::Actor for DirectActor {
  
          env.register(None, &slf).await.map_err(io::Error::other)?;
  
@@ -731,7 +905,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
      }
  }
  
-@@ -150,19 +149,15 @@
+@@ -150,19 +149,15 @@ impl kameo::Actor for DirectActor {
  impl DirectActor {
      #[message]
      pub async fn send_stun(&self, buf: BytesMut, ep: SocketAddr) -> io::Result<()> {
@@ -755,7 +929,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
      // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
      // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
      const REQUIRED_CAPACITY: usize = u16::MAX as _;
-@@ -196,7 +191,7 @@
+@@ -196,7 +191,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
  
          Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
      })
@@ -764,7 +938,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
  }
  
  impl Message<SendDisco> for DirectActor {
-@@ -325,6 +320,9 @@
+@@ -325,6 +320,9 @@ impl Message<StunAddress> for DirectActor {
      type Reply = ();
  
      async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
@@ -774,7 +948,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
          self.stun_addr = Some(msg.addr);
          if let Err(e) = self.publish_endpoints().await {
              tracing::error!(error = %e, "publishing direct endpoints");
-@@ -383,7 +381,11 @@
+@@ -383,7 +381,11 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
          ctx: &mut Context<Self, Self::Reply>,
      ) {
          let msg = match msg {
@@ -787,7 +961,7 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
              StreamMessage::Finished(_) => {
                  tracing::warn!("udp rx stream shut down, closing");
                  return;
-@@ -422,3 +424,81 @@
+@@ -422,3 +424,81 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
          }
      }
  }
@@ -870,25 +1044,26 @@ diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
 +    }
 +}
 diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
+index 47805b2..f69177f 100644
 --- a/ts_runtime-0.8.1/src/env.rs
 +++ b/ts_runtime-0.8.1/src/env.rs
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,7 @@ use crate::{
  
  #[derive(Clone)]
  pub struct Env {
 +    pub network: slice_underlay::Underlay,
+     pub policy: Option<Arc<dyn crate::policy::NodePolicy>>,
      pub bus: ActorRef<RetainedBus>,
      pub scheduler: ActorRef<Scheduler>,
-     pub registry: ActorRef<Registry>,
-@@ -35,6 +36,7 @@
+@@ -36,6 +37,7 @@ impl Env {
      pub fn new(keys: ts_keys::NodeState) -> Self {
          let notifier = ts_kv_store_kameo::Notifier::new();
          Self {
 +            network: Default::default(),
+             policy: None,
              bus: RetainedBus::spawn_default(),
              scheduler: Scheduler::spawn_default(),
-             registry: Registry::spawn_default(),
-@@ -203,13 +205,15 @@
+@@ -205,13 +207,15 @@ impl Env {
              }
  
              tracing::trace!("in ask: actor not available, wait until register");
@@ -907,9 +1082,10 @@ diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
          }
      }
 diff --git a/ts_runtime-0.8.1/src/lib.rs b/ts_runtime-0.8.1/src/lib.rs
+index 2138b8e..8f7b3c0 100644
 --- a/ts_runtime-0.8.1/src/lib.rs
 +++ b/ts_runtime-0.8.1/src/lib.rs
-@@ -48,6 +48,8 @@
+@@ -50,6 +50,8 @@ pub struct Runtime {
  /// Configuration for starting a [`Runtime`].
  #[derive(Debug, Clone)]
  pub struct Config {
@@ -917,19 +1093,16 @@ diff --git a/ts_runtime-0.8.1/src/lib.rs b/ts_runtime-0.8.1/src/lib.rs
 +    pub network: slice_underlay::Underlay,
      /// The control configuration to use.
      pub control_config: ts_control::Config,
-     /// The auth key to use to connect to the control server.
-@@ -61,8 +63,9 @@
-     type Args = Config;
- 
-     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
--        let env = Env::new(config.keys);
-+        let mut env = Env::new(config.keys);
+     /// Extra local restrictions for this device, installed before any I/O.
+@@ -68,6 +70,7 @@ impl kameo::Actor for Runtime {
+         let mut env = Env::new(config.keys);
+         env.policy = config.policy;
  
 +        env.network = config.network;
          env.bus.link(&slf).await;
          env.scheduler.link(&slf).await;
          env.registry.link(&slf).await;
-@@ -104,7 +107,9 @@
+@@ -109,7 +112,9 @@ impl kameo::Actor for Runtime {
              .spawn()
              .await;
  
@@ -941,9 +1114,10 @@ diff --git a/ts_runtime-0.8.1/src/lib.rs b/ts_runtime-0.8.1/src/lib.rs
                  .spawn()
                  .await;
 diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
+index 4b147c1..0f3ec0f 100644
 --- a/ts_runtime-0.8.1/src/multiderp/uniderp.rs
 +++ b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
-@@ -70,8 +70,25 @@
+@@ -70,8 +70,25 @@ impl Uniderp {
  }
  
  async fn start_runner(mut runner: Runner) {
@@ -971,7 +1145,7 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
      }
  }
  
-@@ -100,6 +117,7 @@
+@@ -100,6 +117,7 @@ impl kameo::Actor for Uniderp {
              .await?;
  
          let runner = Runner {
@@ -979,7 +1153,7 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
              region_id: args.region_id,
              region: args.region,
              transport_id,
-@@ -211,6 +229,7 @@
+@@ -211,6 +229,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
  
  #[derive(Clone)]
  struct Runner {
@@ -987,7 +1161,7 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
      region_id: RegionId,
      region: DerpRegion,
      transport_id: UnderlayTransportId,
-@@ -277,7 +296,12 @@
+@@ -277,7 +296,12 @@ impl Runner {
      ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
          tracing::trace!("establishing derp connection");
  
@@ -1001,11 +1175,10 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
  
          if let Some((info, pending)) = pending {
              tracing::trace!("sending queued packet");
-@@ -358,6 +382,142 @@
- mod shutdown_tests {
+@@ -359,6 +383,142 @@ mod shutdown_tests {
      use super::*;
      use tokio::sync::mpsc::unbounded_channel;
-+
+ 
 +    use crate::{
 +        direct::DirectActor,
 +        peer_tracker::{PeerState, PeerTracker},
@@ -1141,10 +1314,11 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
 +        .await
 +        .expect("actor bridge stalled");
 +    }
- 
++
      #[tokio::test]
      async fn closure_ends_runner_but_no_servers_is_an_error() {
-@@ -367,6 +527,7 @@
+         let env = Env::new(ts_keys::PersistState::default().into());
+@@ -367,6 +527,7 @@ mod shutdown_tests {
              let (tx, rx) = unbounded_channel();
              let (to_dataplane, _down) = unbounded_channel();
              let mut runner = Runner {
@@ -1153,9 +1327,10 @@ diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/mu
                  region: DerpRegion {
                      info: ts_derp::RegionInfo {
 diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path_discoverer.rs
+index fb9e066..a9df817 100644
 --- a/ts_runtime-0.8.1/src/path_discoverer.rs
 +++ b/ts_runtime-0.8.1/src/path_discoverer.rs
-@@ -295,6 +295,9 @@
+@@ -295,6 +295,9 @@ impl PeerPd {
      }
  
      async fn try_start_probes(&mut self) -> Result<(), ProbeError> {
@@ -1165,7 +1340,7 @@ diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path
          let Some(disco_key) = self.disco_key else {
              tracing::trace!("no disco key known for peer, can't send pings");
              return Ok(());
-@@ -473,6 +476,7 @@
+@@ -473,6 +476,7 @@ impl kameo::Actor for PeerPd {
          env.subscribe::<IncomingDiscoMsg>(&slf).await?;
          env.subscribe::<Arc<PeerState>>(&slf).await?;
          env.subscribe::<NewEndpoints>(&slf).await?;
@@ -1173,13 +1348,10 @@ diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path
  
          env.scheduler
              .ask(
-@@ -498,6 +502,34 @@
-             endpoints_ctrl: Default::default(),
-             seen_peer_endpoints: Default::default(),
-         })
-+    }
-+}
-+
+@@ -501,6 +505,34 @@ impl kameo::Actor for PeerPd {
+     }
+ }
+ 
 +impl Message<slice_underlay::NetworkState> for PeerPd {
 +    type Reply = ();
 +    async fn handle(&mut self, state: slice_underlay::NetworkState, _: &mut Context<Self, ()>) {
@@ -1205,13 +1377,17 @@ diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path
 +        if state.online {
 +            self.start_probes().await;
 +        }
-     }
- }
++    }
++}
++
+ impl Message<ScheduleProbe> for PeerPd {
+     type Reply = ();
  
 diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tracker.rs
+index f68d71c..5cc8c67 100644
 --- a/ts_runtime-0.8.1/src/peer_tracker.rs
 +++ b/ts_runtime-0.8.1/src/peer_tracker.rs
-@@ -67,6 +67,7 @@
+@@ -67,6 +67,7 @@ impl kameo::Actor for PeerTracker {
  
      async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
          env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -1219,7 +1395,7 @@ diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tr
          env.register(None, &slf).await?;
  
          Ok(Self {
-@@ -350,3 +351,29 @@
+@@ -367,3 +368,30 @@ impl PeerTracker {
          }
      }
  }
@@ -1242,6 +1418,7 @@ diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tr
 +            .publish(Arc::new(PeerState {
 +                upserts,
 +                deletions: Default::default(),
++                local: None,
 +            }))
 +            .await
 +        {
@@ -1250,9 +1427,10 @@ diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tr
 +    }
 +}
 diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
+index 44dfbc2..291be68 100644
 --- a/ts_runtime-0.8.1/src/stunner.rs
 +++ b/ts_runtime-0.8.1/src/stunner.rs
-@@ -20,25 +20,33 @@
+@@ -20,25 +20,33 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
  pub struct Stunner {
      env: Env,
      servers: Vec<SocketAddr>,
@@ -1289,7 +1467,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
                          addr: x,
                          measured: Instant::now(),
                      })
-@@ -70,6 +78,7 @@
+@@ -70,6 +78,7 @@ impl Stunner {
  
  #[derive(Debug, Copy, Clone, PartialEq, Eq)]
  pub struct StunAddress {
@@ -1297,7 +1475,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
      pub addr: SocketAddr,
      pub measured: Instant,
  }
-@@ -82,6 +91,7 @@
+@@ -82,6 +91,7 @@ impl kameo::Actor for Stunner {
      type Error = crate::Error;
  
      async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
@@ -1305,7 +1483,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
          env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
  
          env.scheduler
-@@ -100,6 +110,7 @@
+@@ -100,6 +110,7 @@ impl kameo::Actor for Stunner {
          Ok(Self {
              env,
              servers: vec![],
@@ -1313,7 +1491,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
          })
      }
  }
-@@ -130,8 +141,28 @@
+@@ -130,8 +141,28 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
              _ => {}
          }
  
@@ -1342,7 +1520,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
  
          let mut use_dns = Vec::new();
          self.env
-@@ -157,10 +188,13 @@
+@@ -157,10 +188,13 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
  
          // Loop over these servers separately since we can't hold a kv store iterator over an await point.
          for host in use_dns {
@@ -1358,7 +1536,7 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
  
              let Some(addr) = addr else {
                  continue;
-@@ -172,7 +206,7 @@
+@@ -172,7 +206,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
  
          tracing::debug!(n_server = self.servers.len(), "updated stun servers");
  
@@ -1367,241 +1545,3 @@ diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
              tracing::trace!("stun server set became populated, trying stun now");
              self.try_stun().await;
          }
-diff --git a/ts_derp-0.8.1/Cargo.toml b/ts_derp-0.8.1/Cargo.toml
---- a/ts_derp-0.8.1/Cargo.toml
-+++ b/ts_derp-0.8.1/Cargo.toml
-@@ -162,3 +162,6 @@
- broken_intra_doc_links = "deny"
- invalid_html_tags = "deny"
- private_intra_doc_links = "deny"
-+
-+[dependencies.slice-underlay]
-+path = "../../bridge"
-diff --git a/ts_derp-0.8.1/src/client.rs b/ts_derp-0.8.1/src/client.rs
---- a/ts_derp-0.8.1/src/client.rs
-+++ b/ts_derp-0.8.1/src/client.rs
-@@ -31,12 +31,27 @@
- 
- /// Establish and upgrade a http connection to the derp region.
- #[tracing::instrument(skip_all, err)]
-+#[cfg(test)]
- pub async fn connect<'c>(
-     region: impl IntoIterator<Item = &'c ServerConnInfo>,
- ) -> Result<Option<DefaultIo>, Error> {
--    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
-+    connect_with_underlay(&slice_underlay::Underlay::default(), region).await
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn connect_with_underlay<'c>(
-+    network: &slice_underlay::Underlay,
-+    region: impl IntoIterator<Item = &'c ServerConnInfo>,
-+) -> Result<Option<DefaultIo>, Error> {
-+    let Some((conn, _, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
-         .await
--        .map_err(std::io::Error::other)?
-+        .map_err(|e| {
-+            if e == crate::dial::Error::Protect {
-+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
-+            } else {
-+                std::io::Error::other(e)
-+            }
-+        })?
-     else {
-         return Ok(None);
-     };
-@@ -228,9 +243,21 @@
-         region: impl IntoIterator<Item = &'c ServerConnInfo>,
-         node_keypair: &NodeKeyPair,
-     ) -> Result<Self, Error> {
--        let conn = connect(region).await?.ok_or_else(|| {
--            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
--        })?;
-+        Self::connect_with_underlay(&slice_underlay::Underlay::default(), region, node_keypair)
-+            .await
-+    }
-+
-+    /// Use the per-device network for every connection attempt.
-+    pub async fn connect_with_underlay<'c>(
-+        network: &slice_underlay::Underlay,
-+        region: impl IntoIterator<Item = &'c ServerConnInfo>,
-+        node_keypair: &NodeKeyPair,
-+    ) -> Result<Self, Error> {
-+        let conn = connect_with_underlay(network, region)
-+            .await?
-+            .ok_or_else(|| {
-+                std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
-+            })?;
- 
-         Client::handshake(conn, node_keypair).await
-     }
-diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
---- a/ts_derp-0.8.1/src/dial.rs
-+++ b/ts_derp-0.8.1/src/dial.rs
-@@ -1,11 +1,11 @@
- //! Logic for connecting to a derp server.
- 
- use core::net::{IpAddr, SocketAddr};
-+use slice_underlay::GuardedTcp as TcpStream;
- use std::io;
- 
- use tokio::{
-     io::{AsyncRead, AsyncWrite},
--    net::TcpStream,
-     task::JoinSet,
- };
- use ts_tls_util::ServerName;
-@@ -15,6 +15,9 @@
- /// Error that may occur while dialing a derp server.
- #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
- pub enum Error {
-+    /// Permission was denied before any connection could be attempted.
-+    #[error("socket protection failed")]
-+    Protect,
-     /// IO error occurred.
-     #[error("io error occurred")]
-     Io,
-@@ -25,8 +28,12 @@
- }
- 
- impl From<io::Error> for Error {
--    fn from(_: io::Error) -> Self {
--        Error::Io
-+    fn from(e: io::Error) -> Self {
-+        if e.kind() == io::ErrorKind::PermissionDenied {
-+            Error::Protect
-+        } else {
-+            Error::Io
-+        }
-     }
- }
- 
-@@ -49,7 +56,22 @@
-     )>,
-     Error,
- > {
--    let Some((conn, server)) = dial_region_tcp(servers).await else {
-+    dial_region_tls_with_underlay(&slice_underlay::Underlay::default(), servers).await
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn dial_region_tls_with_underlay<'c, I: IntoIterator<Item = &'c ServerConnInfo>>(
-+    network: &slice_underlay::Underlay,
-+    servers: I,
-+) -> Result<
-+    Option<(
-+        impl AsyncRead + AsyncWrite + Unpin + Send + 'static + use<I>,
-+        &'c ServerConnInfo,
-+        SocketAddr,
-+    )>,
-+    Error,
-+> {
-+    let Some((conn, server)) = dial_region_tcp_with_underlay(network, servers).await? else {
-         return Ok(None);
-     };
-     let remote_addr = conn.peer_addr()?;
-@@ -99,6 +121,18 @@
- pub async fn dial_region_tcp<'c>(
-     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
- ) -> Option<(TcpStream, &'c ServerConnInfo)> {
-+    dial_region_tcp_with_underlay(&slice_underlay::Underlay::default(), servers)
-+        .await
-+        .inspect_err(|e| tracing::error!(error=%e,"DERP dial failed"))
-+        .ok()
-+        .flatten()
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn dial_region_tcp_with_underlay<'c>(
-+    network: &slice_underlay::Underlay,
-+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
-+) -> Result<Option<(TcpStream, &'c ServerConnInfo)>, Error> {
-     for server in servers {
-         if server.stun_only {
-             tracing::trace!(%server.hostname, "server is stun only, skip");
-@@ -119,14 +153,15 @@
- 
-         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
- 
--        match dial_server(server).await {
-+        match dial_server_with_underlay(network, server).await {
-+            Err(Error::Protect) => return Err(Error::Protect),
-             Ok(Some(conn)) => {
-                 tracing::trace!(
-                     remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
-                     %server.hostname,
-                     "derp tcp dial ok",
-                 );
--                return Some((conn, server));
-+                return Ok(Some((conn, server)));
-             }
-             Ok(None) => {
-                 continue;
-@@ -138,7 +173,7 @@
-         }
-     }
- 
--    None
-+    Ok(None)
- }
- 
- /// Attempt a TCP connection to a single server.
-@@ -148,17 +183,27 @@
- ///
- /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
- pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
-+    dial_server_with_underlay(&slice_underlay::Underlay::default(), server).await
-+}
-+
-+/// Use the per-device network for every connection attempt.
-+pub async fn dial_server_with_underlay(
-+    network: &slice_underlay::Underlay,
-+    server: &ServerConnInfo,
-+) -> Result<Option<TcpStream>, Error> {
-     let mut js = JoinSet::new();
- 
-     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
-     //  the ipv4 sample in this case.
- 
-     js.spawn(dial_by_ipusage(
-+        network.clone(),
-         server.ipv4,
-         server.hostname.clone(),
-         server.https_port,
-     ));
-     js.spawn(dial_by_ipusage(
-+        network.clone(),
-         server.ipv6,
-         server.hostname.clone(),
-         server.https_port,
-@@ -186,6 +231,9 @@
-                 continue;
-             }
-             Err(e) => {
-+                if e.kind() == io::ErrorKind::PermissionDenied {
-+                    return Err(Error::Protect);
-+                }
-                 last_error = Some(e);
-                 continue;
-             }
-@@ -201,6 +249,7 @@
- 
- #[tracing::instrument(skip_all, level = "trace")]
- async fn dial_by_ipusage(
-+    network: slice_underlay::Underlay,
-     ip: IpUsage<impl Into<IpAddr>>,
-     hostname: String,
-     port: u16,
-@@ -210,9 +259,9 @@
-         IpUsage::FixedAddr(ip) => {
-             let ip = ip.into();
- 
--            TcpStream::connect((ip, port)).await.map(Some)
--        }
--        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
-+            network.connect_addr((ip, port).into()).await.map(Some)
-+        }
-+        IpUsage::UseDns => network.connect(&hostname, port).await.map(Some),
-     }
- }
- 
