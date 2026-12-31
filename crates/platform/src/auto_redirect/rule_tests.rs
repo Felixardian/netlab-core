@@ -1,9 +1,11 @@
 #[test]
 fn batch135_masked_rules_and_dns() {
-    let mut o = TunOptions::default();
-    o.address = vec!["172.19.0.1/24".into(), "fdfe::1/126".into()];
-    o.auto_route = true;
-    o.auto_redirect = true;
+    let mut o = TunOptions {
+        address: vec!["172.19.0.1/24".into(), "fdfe::1/126".into()],
+        auto_route: true,
+        auto_redirect: true,
+        ..Default::default()
+    };
     let render = |o: &TunOptions| {
         render_nft(
             o,
