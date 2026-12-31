@@ -52,7 +52,8 @@ fn grant() -> RegisterResponse<'static> {
 
 fn join(id: &mut Identity, expiry: Option<Timestamp>) -> NodeState {
     let cfg = id.begin().unwrap();
-    assert!(!cfg.ephemeral && cfg.requested_hostname.is_none());
+    assert_eq!(cfg.ephemeral, id.store.is_none());
+    assert!(cfg.requested_hostname.is_none());
     let keys = NodeState::from(&cfg.key_state);
     assert_eq!(id.access(), Err(Error::NeedsAuthorization));
     id.registration(&grant()).unwrap();
@@ -291,7 +292,7 @@ fn sigkill_recovers_interrupted_writes_and_releases_the_lease() {
                 file.write_all(b"interrupted").unwrap();
                 file.sync_all().unwrap();
             }
-            "staged" => id.store.stage(&Record::Revoked).unwrap(),
+            "staged" => id.store.as_ref().unwrap().stage(&Record::Revoked).unwrap(),
             "published" => id.revoke().unwrap(),
             _ => unreachable!(),
         }
@@ -343,3 +344,6 @@ fn sigkill_recovers_interrupted_writes_and_releases_the_lease() {
         assert!(!f.path().join(".identity.next").exists());
     }
 }
+
+#[path = "storage_tests.rs"]
+mod storage_tests;
