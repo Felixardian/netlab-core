@@ -525,12 +525,15 @@ impl DnsRouter {
         sub_ctx.server_log_tag = Some(self.ctx().dns_server_log_tag(tag));
         let mut path = ACTIVE_DNS.try_with(Clone::clone).unwrap_or_default();
         path.push((Arc::as_ptr(self) as usize, tag.to_owned()));
-        let mut resp = tokio::time::timeout_at(
+        let started = Instant::now();
+        let exchange = tokio::time::timeout_at(
             deadline,
             ACTIVE_DNS.scope(path, self.transport_exchange(query, &server.kind, &sub_ctx)),
         )
-        .await
-        .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
+        .await;
+        self.dns_state
+            .observe_exchange(started.elapsed(), !matches!(&exchange, Ok(Ok(_))));
+        let mut resp = exchange.map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
         resp.id = query.id;
         // dns/client.go exchangeToTransport strips only EDNS padding
         // before the response checker and before storing a cache copy.

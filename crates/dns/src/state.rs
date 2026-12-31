@@ -111,6 +111,8 @@ pub(crate) struct EchCache {
 }
 
 pub struct DnsState {
+    /// Last completed transport attempt for local diagnostics. Zero = no sample.
+    pub(super) last_exchange: std::sync::atomic::AtomicU64,
     pub cache: Mutex<LruCache<CacheKey, CachedEntry>>,
     /// Optimistic background refreshes in flight, deduped by
     /// cache key (dns/client.go backgroundRefresh).

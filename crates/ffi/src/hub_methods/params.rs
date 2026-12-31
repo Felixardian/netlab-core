@@ -91,6 +91,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "ui.applySubscriptionNodes" => {
             &["config", "subscription", "previous_tags", "default_profile"]
         }
+        "ui.dnsCache" => &["service", "offset", "limit"],
         "ui.clearDnsCache" => &["service"],
         "ui.decodeProfileContent" => &["data_base64"],
         "ui.defaultConfig" => &[],

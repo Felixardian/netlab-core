@@ -292,6 +292,7 @@ a working migration transform and stays advertised.
 | `ui.addConfigNodes` | `config, nodes, default_profile` | string (JSON text) | `sbffi_ui_add_config_nodes` |
 | `ui.applyProviderSubscription` | `config, provider, groups` | string (JSON text) | `sbffi_ui_apply_provider_subscription` |
 | `ui.applySubscriptionNodes` | `config, subscription, previous_tags, default_profile` | string (JSON text) | `sbffi_ui_apply_subscription_nodes` |
+| `ui.dnsCache` | `service`, optional unsigned `offset`, `limit` 0..128 (default 128) | JSON string, MRU page of in-memory DNS rows, total and last transport milliseconds/error (null before first attempt). Limit 0 is summary only. Local Hub extension, read-only, no C ABI. | — |
 | `ui.clearDnsCache` | `service` | {} | `sbffi_service_ui_clear_dns_cache` |
 | `ui.decodeProfileContent` | `data_base64` | string (JSON text) | `sbffi_ui_decode_profile_content` |
 | `ui.defaultConfig` | `—` | string (JSON text) | `sbffi_ui_default_config` |

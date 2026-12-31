@@ -101,9 +101,67 @@ impl Default for DnsState {
     }
 }
 
+/// A bounded copy. Never expose client subnet, environment, wire data or TXT.
+#[derive(Debug)]
+pub struct CacheRow {
+    pub name: String,
+    pub transport: String,
+    pub qtype: u16,
+    pub ttl: u64,
+    pub answers: Vec<IpAddr>,
+    pub rcode: u16,
+}
+
 impl DnsState {
+    pub(super) fn observe_exchange(&self, elapsed: Duration, failed: bool) {
+        // Keep status and milliseconds in one atomic to avoid torn samples.
+        let ms = elapsed.as_millis().min(u32::MAX as u128) as u64;
+        self.last_exchange.store(
+            2 + (ms << 1) + u64::from(failed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn last_exchange_sample(&self) -> Option<(u64, bool)> {
+        let sample = self
+            .last_exchange
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (sample >= 2).then(|| ((sample >> 1) - 1, sample & 1 != 0))
+    }
+
+    /// Observe physical in-memory entries (including TTL=0). No cache_load:
+    /// that would promote, expire, rotate or trigger refresh on inspected rows.
+    pub fn inspect_cache(&self, offset: usize, limit: usize) -> (usize, Vec<CacheRow>) {
+        let cache = self.cache.lock().unwrap();
+        let now = Instant::now();
+        let rows = cache
+            .map
+            .iter()
+            .rev()
+            .skip(offset)
+            .take(limit.min(128))
+            .map(|(key, entry)| CacheRow {
+                name: key.name.chars().take(255).collect(),
+                transport: key.transport.chars().take(96).collect(),
+                qtype: key.qtype,
+                ttl: entry.expiry.saturating_duration_since(now).as_secs(),
+                answers: entry
+                    .message
+                    .answers
+                    .iter()
+                    .take(64)
+                    .filter_map(|rr| rr.ip())
+                    .take(8)
+                    .collect(),
+                rcode: entry.message.rcode(),
+            })
+            .collect();
+        (cache.len(), rows)
+    }
+
     pub fn new() -> Self {
         Self {
+            last_exchange: std::sync::atomic::AtomicU64::new(0),
             cache: Mutex::new(LruCache::new(1024)),
             refreshing: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
