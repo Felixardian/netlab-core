@@ -15,7 +15,6 @@
     "state_directory": "ephemeral-a",
     "listen_port": 45134,
     "accept_routes": false,
-    "exit_node": "batch134-exit-placeholder",
     "exit_node_allow_lan_access": false,
     "domain_resolver": "bootstrap",
     "inner_domain_resolver": "magic"
