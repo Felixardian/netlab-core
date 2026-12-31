@@ -1,0 +1,561 @@
+use super::*;
+use futures_util::StreamExt;
+use netlab_acl::AclAction;
+use netlab_exit_node::ExitReason;
+use netlab_peer_state::Phase;
+use serde_json::{Value, json};
+use ts_dataplane::async_tokio::DataPlane;
+use ts_packet::PacketMut;
+use ts_packetfilter::{FilterExt, IpProto, PacketInfo};
+use ts_runtime::policy::Offline;
+use ts_transport::{PeerId, UdpEndpoint};
+
+fn ip(value: &str) -> IpAddr {
+    value.parse().unwrap()
+}
+
+const BASE: &str = r#"{"type":"tailscale","ephemeral":true}"#;
+const IMPORT: &str =
+    r#"{"type":"tailscale","ephemeral":true,"accept_routes":true,"exit_node":"auto"}"#;
+
+fn rule(action: AclAction, src: &str, dst: &str) -> AclRule {
+    AclRule {
+        action,
+        src: vec![src.into()],
+        dst: vec![dst.into()],
+    }
+}
+
+fn node(n: u8, routes: &[&str]) -> Value {
+    let v4 = format!("100.64.0.{n}/32");
+    let v6 = format!("fd7a:115c:a1e0::{n}/128");
+    let mut allowed = vec![v4.as_str(), v6.as_str()];
+    allowed.extend_from_slice(routes);
+    json!({"ID":n,"StableID":format!("p{n}"),"Name":format!("n{n}.lab.test."),
+           "Online":true,"Addresses":[v4,v6],"AllowedIPs":allowed,"Tags":[format!("tag:t{n}")]})
+}
+
+fn full(peers: Vec<Value>) -> Value {
+    json!({"Node":node(1,&[]),"Peers":peers,"PacketFilter":[{
+        "SrcIPs":["*"],"IPProto":[6,17],
+        "DstPorts":[{"IP":"*","Ports":{"First":1,"Last":65535}}]
+    }]})
+}
+
+// The official reader decodes the length-prefixed stream, including the
+// full-vs-delta semantics and the null-vs-empty packet filter distinction.
+async fn decode(body: Value) -> ts_control::StateUpdate {
+    let encoded = serde_json::to_vec(&body).unwrap();
+    let mut frame = (encoded.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&encoded);
+    let stream = ts_control::client::map_stream(frame.as_slice());
+    futures_util::pin_mut!(stream);
+    stream.next().await.expect("synthetic map rejected")
+}
+
+struct Lab {
+    policy: Arc<Policy>,
+    runtime: Offline,
+    public: Value,
+}
+
+impl Lab {
+    async fn new(json: &str, local: LocalPolicy) -> Self {
+        let Prepared { device, policy } = Prepared::parse(json, local, false).unwrap();
+        let runtime = Offline::start(policy.clone(), &device.key_state)
+            .await
+            .unwrap();
+        let public = json!(
+            tailscale::keys::NodeState::from(&device.key_state)
+                .node_keys
+                .public
+        );
+        Self {
+            policy,
+            runtime,
+            public,
+        }
+    }
+    async fn apply(&mut self, mut map: Value) -> Arc<DataPlane> {
+        if let Some(me) = map.get_mut("Node") {
+            me["Key"] = self.public.clone();
+        }
+        timeout(
+            Duration::from_secs(5),
+            self.runtime.apply(decode(map).await),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+    async fn stop(self) {
+        timeout(Duration::from_secs(5), self.runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn routed(dp: &ts_dataplane::DataPlane, address: &str) -> Option<PeerId> {
+    let packet = match ip(address) {
+        IpAddr::V4(addr) => {
+            let mut p = PacketMut::new(20);
+            p[0] = 0x45;
+            p[16..20].copy_from_slice(&addr.octets());
+            p
+        }
+        IpAddr::V6(addr) => {
+            let mut p = PacketMut::new(40);
+            p[0] = 0x60;
+            p[24..40].copy_from_slice(&addr.octets());
+            p
+        }
+    };
+    dp.or_out.route([packet]).to_wireguard.into_keys().next()
+}
+
+#[tokio::test]
+async fn validation_precedes_device_and_reports_multiple_problems() {
+    let invalid = r#"{"type":"tailscale","hostname":"-bad","advertise_routes":["bad"],
+        "listen_port":17,"state_directory":"x","exit_node_allow_lan_access":true}"#;
+    let result = Node::start(invalid, LocalPolicy::default(), String::new()).await;
+    let Err(StartError::Configuration(errors)) = result else {
+        panic!("preflight skipped")
+    };
+    for field in [
+        "hostname",
+        "listen_port",
+        "advertise_routes[0]",
+        "exit_node_allow_lan_access",
+        "state_directory",
+    ] {
+        assert!(errors.iter().any(|e| e.field == field));
+    }
+    assert!(matches!(
+        Node::start(BASE, LocalPolicy::default(), String::new()).await,
+        Err(StartError::MissingEnrollment)
+    ));
+    assert!(
+        validate(
+            r#"{"type":"tailscale","unknown":true}"#,
+            LocalPolicy::default()
+        )
+        .is_err()
+    );
+    assert!(validate(r#"{"type":"tailscale"}"#, LocalPolicy::default()).is_err());
+    let cfg = Prepared::parse(
+        r#"{"type":"tailscale","tag":"e","ephemeral":true,
+        "hostname":"  lab-node ","advertise_tags":[" tag:lab "]}"#,
+        LocalPolicy::default(),
+        false,
+    )
+    .unwrap();
+    assert!(cfg.device.ephemeral);
+    assert_eq!(cfg.device.requested_hostname.as_deref(), Some("lab-node"));
+    assert_eq!(cfg.device.requested_tags, ["tag:lab"]);
+}
+
+#[tokio::test]
+async fn direct_dual_stack_and_dns_with_subnets_disabled() {
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    let plane = lab
+        .apply(full(vec![node(2, &["192.0.2.0/24", "0.0.0.0/0", "::/0"])]))
+        .await;
+    let expected = vec![ip("100.64.0.2"), ip("fd7a:115c:a1e0::2")];
+    for query in ["N2", " n2.LaB.Test. "] {
+        assert_eq!(lab.policy.resolve(query).as_ref(), Some(&expected));
+    }
+    assert_eq!(lab.policy.resolve("n2.foreign.test"), None);
+    let dp = plane.inner().await;
+    let peer = routed(&dp, "100.64.0.2").unwrap();
+    assert_eq!(routed(&dp, "fd7a:115c:a1e0::2"), Some(peer));
+    for address in ["192.0.2.7", "203.0.113.1", "2001:db8::1"] {
+        assert_eq!(lab.policy.route(ip(address)), None);
+        assert_eq!(routed(&dp, address), None);
+    }
+    assert_eq!(
+        lab.policy.peer_state("p2").unwrap().phase,
+        Phase::Connecting
+    );
+    drop(dp);
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn longest_prefix_and_exit_follow_selected_peer_in_overlay() {
+    let mut lab = Lab::new(IMPORT, LocalPolicy::default()).await;
+    let plane = lab
+        .apply(full(vec![
+            node(3, &["10.23.0.0/16", "2001:db8:5::/48", "0.0.0.0/0", "::/0"]),
+            node(2, &["10.0.0.0/8", "0.0.0.0/0", "::/0"]),
+        ]))
+        .await;
+    let dp = plane.inner().await;
+    let a = routed(&dp, "100.64.0.2").unwrap();
+    let b = routed(&dp, "100.64.0.3").unwrap();
+    assert_ne!(a, b);
+    for (address, owner, slot) in [
+        ("10.23.4.5", "p3", b),
+        ("10.24.1.1", "p2", a),
+        ("2001:db8:5::1", "p3", b),
+        ("203.0.113.5", "p2", a),
+        ("2001:db8:6::1", "p2", a),
+    ] {
+        assert_eq!(lab.policy.route(ip(address)).as_deref(), Some(owner));
+        assert_eq!(routed(&dp, address), Some(slot));
+    }
+    assert_eq!(routed(&dp, "100.64.0.1"), None);
+    assert_eq!(routed(&dp, "100.64.0.99"), None);
+    drop(dp);
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn online_delta_failover_retention_removal_and_reappearance() {
+    let mut lab = Lab::new(IMPORT, LocalPolicy::default()).await;
+    let routes = ["0.0.0.0/0", "::/0"];
+    lab.apply(full(vec![node(2, &routes), node(3, &routes)]))
+        .await;
+    assert_eq!(lab.policy.exit().active.as_deref(), Some("p2"));
+    let plane = lab.apply(json!({"OnlineChange":{"2":false}})).await;
+    assert_eq!(lab.policy.peer_state("p2").unwrap().phase, Phase::Offline);
+    assert_eq!(lab.policy.exit().active.as_deref(), Some("p3"));
+    let dp = plane.inner().await;
+    assert_eq!(routed(&dp, "100.64.0.2"), None);
+    assert_eq!(routed(&dp, "203.0.113.17"), routed(&dp, "100.64.0.3"));
+    drop(dp);
+    lab.apply(json!({"OnlineChange":{"2":true}})).await;
+    assert_eq!(lab.policy.exit().active.as_deref(), Some("p3"));
+    lab.apply(json!({"PeersRemoved":[3]})).await;
+    assert_eq!(lab.policy.peer_state("p3").unwrap().phase, Phase::Removed);
+    assert_eq!(lab.policy.exit().active.as_deref(), Some("p2"));
+    assert!(lab.policy.resolve("n3").is_none());
+    lab.apply(json!({"PeersChanged":[node(3,&[])]})).await;
+    assert_eq!(
+        lab.policy.peer_state("p3").unwrap().phase,
+        Phase::Connecting
+    );
+    lab.apply(json!({"Peers":[]})).await;
+    assert_eq!(lab.policy.exit().active, None);
+    assert_eq!(lab.policy.route(ip("203.0.113.17")), None);
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn pinned_family_and_lan_exclusion_never_fall_back_to_another_exit() {
+    let cfg = r#"{"type":"tailscale","ephemeral":true,"exit_node":" p3 ",
+        "exit_node_allow_lan_access":true,"accept_routes":true}"#;
+    let mut lab = Lab::new(
+        cfg,
+        LocalPolicy {
+            lan: vec!["192.168.4.0/24".parse().unwrap()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let plane = lab
+        .apply(full(vec![
+            node(2, &["::/0", "0.0.0.0/0", "192.168.4.0/25"]),
+            node(3, &["0.0.0.0/0"]),
+        ]))
+        .await;
+    let dp = plane.inner().await;
+    assert_eq!(lab.policy.exit().reason, ExitReason::UserSelected);
+    assert_eq!(lab.policy.route(ip("203.0.113.8")).as_deref(), Some("p3"));
+    assert_eq!(routed(&dp, "203.0.113.8"), routed(&dp, "100.64.0.3"));
+    for addr in ["192.168.4.4", "192.168.4.200", "2001:db8::9"] {
+        assert_eq!(lab.policy.route(ip(addr)), None);
+        assert_eq!(routed(&dp, addr), None);
+    }
+    drop(dp);
+    lab.apply(json!({"OnlineChange":{"3":false}})).await;
+    assert_eq!(lab.policy.exit().reason, ExitReason::SelectedOffline);
+    assert!(lab.policy.route(ip("203.0.113.8")).is_none());
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn acl_intersection_revocation_and_no_tag_inheritance() {
+    let local = LocalPolicy {
+        rules: vec![
+            rule(AclAction::Deny, "tag:t2", "*:22"),
+            rule(AclAction::Accept, "tag:t2", "tag:t1:22,443"),
+        ],
+        ..Default::default()
+    };
+    let mut lab = Lab::new(IMPORT, local).await;
+    let plane = lab.apply(full(vec![node(2, &["10.0.0.0/8"])])).await;
+    let packet = |src: &str, port| PacketInfo {
+        src: ip(src),
+        dst: ip("100.64.0.1"),
+        ip_proto: IpProto::TCP,
+        port,
+    };
+    let dp = plane.inner().await;
+    for (src, port, verdict) in [
+        ("100.64.0.2", 443, true),
+        ("100.64.0.2", 22, false),
+        ("100.64.0.2", 80, false),
+        ("10.0.0.4", 443, false),
+        ("100.64.0.9", 443, false),
+    ] {
+        assert_eq!(dp.packet_filter.can_access(&packet(src, port), []), verdict);
+    }
+    drop(dp);
+    lab.apply(json!({"PacketFilter":[]})).await;
+    let pkt = packet("100.64.0.2", 443);
+    assert!(lab.policy.inbound(pkt.src, pkt.dst, pkt.port).allowed);
+    assert!(!plane.inner().await.packet_filter.can_access(&pkt, []));
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn self_only_updates_rename_and_concurrent_instance_isolation() {
+    let (mut a, mut b) = tokio::join!(
+        Lab::new(BASE, LocalPolicy::default()),
+        Lab::new(
+            r#"{"type":"tailscale","ephemeral":true,"accept_dns":false}"#,
+            LocalPolicy::default()
+        )
+    );
+    tokio::join!(
+        a.apply(full(vec![node(2, &[])])),
+        b.apply(full(vec![node(3, &[])]))
+    );
+    assert!(a.policy.resolve("n2").is_some());
+    assert!(b.policy.resolve("n3").is_none());
+    assert!(a.policy.route(ip("100.64.0.3")).is_none());
+    let mut me = node(1, &[]);
+    me["Name"] = json!("self.changed.test.");
+    a.apply(json!({"Node":me})).await;
+    assert!(a.policy.resolve("n2").is_none());
+    assert!(a.policy.resolve("n2.lab.test.").is_some());
+    let mut renamed = node(2, &[]);
+    renamed["Name"] = json!("renamed.changed.test.");
+    a.apply(json!({"PeersChanged":[renamed]})).await;
+    assert!(a.policy.resolve("renamed").is_some());
+    assert!(a.policy.resolve("n2.lab.test.").is_none());
+    tokio::join!(a.stop(), b.stop());
+}
+
+// Only replace the physical underlay with queues. Feed complete IP packets
+// through the device actors' installed overlay, tunnel, filters and delivery.
+fn udp(port: u16) -> PacketMut {
+    let mut p = PacketMut::new(32);
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&32u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[100, 64, 0, 2]);
+    p[16..20].copy_from_slice(&[100, 64, 0, 1]);
+    p[20..22].copy_from_slice(&41000u16.to_be_bytes());
+    p[22..24].copy_from_slice(&port.to_be_bytes());
+    p[24..26].copy_from_slice(&12u16.to_be_bytes());
+    p[28..32].copy_from_slice(b"test");
+    let sum = p[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| u16::from_be_bytes([v[0], v[1]]) as u32)
+        .sum::<u32>();
+    let sum = (sum & 0xffff) + (sum >> 16);
+    p[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    p
+}
+
+#[tokio::test]
+async fn two_encrypted_planes_only_deliver_the_permitted_datagram() {
+    let mut receiver = Lab::new(
+        BASE,
+        LocalPolicy {
+            rules: vec![rule(AclAction::Accept, "tag:t2", "tag:t1:443")],
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut sender = Lab::new(BASE, LocalPolicy::default()).await;
+    let mut a = node(1, &[]);
+    let mut b = node(2, &[]);
+    a["Key"] = receiver.public.clone();
+    b["Key"] = sender.public.clone();
+    let mut send_map = full(vec![a]);
+    send_map["Node"] = b.clone();
+    let rx = receiver.apply(full(vec![b])).await;
+    let tx = sender.apply(send_map).await;
+    {
+        let mut left = tx.inner().await;
+        let mut right = rx.inner().await;
+        let next_left = routed(&left, "100.64.0.1").unwrap();
+        let next_right = routed(&right, "100.64.0.2").unwrap();
+        let sink = UdpEndpoint("192.0.2.1:9900".parse().unwrap());
+        left.ur_out.table.insert(next_left, (1.into(), sink.into()));
+        right
+            .ur_out
+            .table
+            .insert(next_right, (1.into(), sink.into()));
+        let init: Vec<_> = left
+            .process_outbound(vec![udp(443), udp(22)])
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect();
+        assert_eq!(init.len(), 1);
+        let response: Vec<_> = right
+            .process_inbound(init)
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect();
+        assert_eq!(response.len(), 1);
+        let data: Vec<_> = left
+            .process_inbound(response)
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect();
+        assert_eq!(data.len(), 2);
+        let delivered = right.process_inbound(data).to_local;
+        let packets = delivered.into_values().flatten().collect::<Vec<_>>();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].as_ref() == udp(443).as_ref());
+    }
+    assert_eq!(
+        receiver.policy.peer_state("p2").unwrap().phase,
+        Phase::Online
+    );
+    tokio::join!(receiver.stop(), sender.stop());
+}
+
+#[test]
+fn port_mapping_has_no_shared_lease_and_only_returns_actions() {
+    use netlab_portmap::{PortmapAction::*, PortmapEvent::*, Protocol::*};
+    let mut mapping = PortMapping::default();
+    assert_eq!(mapping.event(NetworkChanged, 0), [Probe(Pcp)]);
+    assert_eq!(
+        mapping.event(
+            ProbeResult {
+                protocol: Pcp,
+                success: false
+            },
+            1
+        ),
+        [Probe(NatPmp)]
+    );
+    assert_eq!(
+        mapping.event(
+            LeaseGranted {
+                protocol: NatPmp,
+                external_port: 40000,
+                ttl_secs: 60
+            },
+            2
+        ),
+        [ScheduleRetry(30)]
+    );
+    assert_eq!(mapping.retry_due(), [Renew(NatPmp)]);
+    assert!(PortMapping::default().retry_due().is_empty());
+    assert_eq!(mapping.event(NetworkChanged, 3), [Release, Probe(Pcp)]);
+}
+
+#[tokio::test]
+async fn replacing_routes_never_steals_host_addresses_or_an_unselected_default() {
+    let mut lab = Lab::new(
+        r#"{"type":"tailscale","ephemeral":true,"accept_routes":true}"#,
+        LocalPolicy::default(),
+    )
+    .await;
+    let plane = lab
+        .apply(full(vec![
+            node(
+                2,
+                &[
+                    "100.64.0.3/32",
+                    "100.64.0.0/10",
+                    "192.0.2.0/24",
+                    "0.0.0.0/0",
+                ],
+            ),
+            node(3, &["192.0.2.0/24", "::/0"]),
+        ]))
+        .await;
+    let dp = plane.inner().await;
+    let a = routed(&dp, "100.64.0.2").unwrap();
+    let b = routed(&dp, "100.64.0.3").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(routed(&dp, "192.0.2.10"), Some(a));
+    assert_eq!(routed(&dp, "203.0.113.2"), None);
+    assert_eq!(routed(&dp, "2001:db8::2"), None);
+    assert_eq!(routed(&dp, "100.64.0.7"), None);
+    drop(dp);
+    lab.apply(json!({"PeersChanged":[node(2,&[])]})).await;
+    let dp = plane.inner().await;
+    assert_eq!(routed(&dp, "192.0.2.10"), Some(b));
+    assert_eq!(lab.policy.route(ip("192.0.2.10")).as_deref(), Some("p3"));
+    drop(dp);
+    lab.stop().await;
+}
+
+#[test]
+fn node_shutdown_32_runtimes() {
+    // Isolate the process-wide panic hook from Rust's parallel test runner.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CHILD: &str = "SLICE_OFFLINE_ROUNDS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "node::tests::node_shutdown_32_runtimes",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains("node releases=32 panics=0"));
+        assert!(status.stderr.is_empty());
+        return;
+    }
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+    std::panic::set_hook(Box::new(|_| {
+        PANICS.fetch_add(1, Ordering::SeqCst);
+    }));
+    for _ in 0..32 {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        let weak = rt.block_on(async {
+            let mut lab = Lab::new(IMPORT, LocalPolicy::default()).await;
+            let weak = Arc::downgrade(&lab.policy);
+            lab.apply(full(vec![node(2, &["0.0.0.0/0", "::/0"])])).await;
+            assert!(lab.policy.route(ip("203.0.113.1")).is_some());
+            lab.apply(json!({"PeersRemoved":[2]})).await;
+            assert!(lab.policy.route(ip("203.0.113.1")).is_none());
+            lab.stop().await;
+            weak
+        });
+        drop(rt);
+        assert!(weak.upgrade().is_none());
+    }
+    assert_eq!(PANICS.load(Ordering::SeqCst), 0);
+    println!("node releases=32 panics=0");
+}
+
+#[tokio::test]
+async fn no_forwarding_before_self_or_after_identity_mismatch() {
+    let mut lab = Lab::new(IMPORT, LocalPolicy::default()).await;
+    let plane = lab.apply(json!({"Peers":[node(2,&["0.0.0.0/0"])]})).await;
+    assert!(lab.policy.resolve("n2").is_none());
+    assert!(lab.policy.route(ip("100.64.0.2")).is_none());
+    lab.apply(json!({"Node":node(1,&[])})).await;
+    assert!(lab.policy.resolve("n2").is_some());
+    assert!(lab.policy.route(ip("203.0.113.12")).is_some());
+    let bad = decode(json!({"Node":node(1,&[])})).await;
+    lab.runtime.apply(bad).await.unwrap();
+    assert!(lab.policy.resolve("n2").is_none());
+    assert!(lab.policy.route(ip("100.64.0.2")).is_none());
+    assert_eq!(routed(&*plane.inner().await, "203.0.113.12"), None);
+    lab.stop().await;
+}

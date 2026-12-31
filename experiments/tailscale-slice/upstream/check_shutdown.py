@@ -14,6 +14,7 @@ ROOT = HERE.parent
 BUILD_TIMEOUT = int(os.environ.get("SLICE_BUILD_TIMEOUT", "1200"))
 CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry" / "cache"
 PACKAGES = {
+    "tailscale-0.8.1": "d24ff7bfeedaf9bf8c3b198a9d306843f939df610bbc8c6b97d104a7c4f7a6da",
     "ts_runtime-0.8.1": "92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476",
     "ts_dataplane-0.8.1": "dac0f737c249d029e498380120bc92e1ccc382acde54adfa868c7b7e528b9102",
     "ts_derp-0.8.1": "0cfb8eb7cb2a469a55f42f5b2986ee128c8ef35a820bbf463dd3d2fd26d795fd",
@@ -47,15 +48,27 @@ def sources(root):
     }
 
 
+def copy_logic(directory):
+    # The slice is still an independent workspace. Copy only build inputs
+    # for its seven sibling path dependencies, never their target trees.
+    for crate in ("acl", "endpoint-config", "exit-node", "magicdns",
+                  "peer-state", "portmap", "subnet-router"):
+        for rel, data in sources(ROOT.parent / crate).items():
+            dest = directory / crate / rel
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            dest.write_bytes(data)
+
+
 def verify(directory):
     # Apply the exact upstream diff to *fresh*, checksum-verified releases.
     # Reject local drift before adding any test-only instrumentation.
-    subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch")],
+    subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch"),
+                    str(HERE / "node.patch")],
                    cwd=directory, check=True)
     for package in PACKAGES:
         local = ROOT / "forks" / package
         if sources(directory / package) != sources(local):
-            raise SystemExit("Local fork differs from release + shutdown.patch: " + package)
+            raise SystemExit("Local fork differs from release + shutdown.patch + node.patch: " + package)
         name = package.rsplit("-", 1)[0]
         tree = subprocess.check_output(
             ["cargo", "tree", "--offline", "--locked", "--depth", "0", "-i", name],
@@ -75,12 +88,17 @@ def run(directory, mode, repeat):
         for package in PACKAGES:
             for path, data in sources(ROOT / "forks" / package).items():
                 (directory / package / path).write_bytes(data)
+    copy_logic(directory)
     app = directory / "app"
     app.mkdir()
     shutil.copytree(ROOT / "src", app / "src")
     shutil.copyfile(ROOT / "Cargo.lock", app / "Cargo.lock")
     manifest = (ROOT / "Cargo.toml").read_text()
-    manifest = manifest.replace("[dependencies]", '[dependencies]\nts_runtime = "=0.8.1"', 1)
+    if mode == "original":
+        # Only the candidate SDK has the opt-in node constructor and test driver.
+        manifest = manifest.replace(', features = ["offline-node"]', '')
+        lib = app / "src/lib.rs"
+        lib.write_text(lib.read_text().replace("pub mod node;", ""))
     manifest = manifest.replace('path = "forks/', 'path = "../')
     (app / "Cargo.toml").write_text(manifest)
     src = directory / "ts_runtime-0.8.1" / "src"
@@ -93,7 +111,7 @@ def run(directory, mode, repeat):
     (app / "src/bin/actor-cases.rs").write_text(
         'fn main() { ts_runtime::actor_cases::run(); }\n')
     print(mode, flush=True)
-    # Only the temporary lock gets a direct dependency for the harness.
+    # Both builds use the same set of dependency versions.
     # Execute through Cargo in the corresponding source tree, even when both
     # variants share a build cache. Never pick a binary by its filename alone.
     command = ["cargo", "run", "--offline", "--quiet", "--bin", "actor-cases", "--", mode]
