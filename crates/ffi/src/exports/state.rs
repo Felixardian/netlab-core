@@ -270,7 +270,7 @@ pub(crate) unsafe fn impl_status(
                     "clash_mode_list": engine.clash_mode_list(),
                     "traffic_up": traffic_up,
                     "traffic_down": traffic_down,
-                    "connections": engine.connections_info().len(),
+                    "connections": engine.connection_count(),
                     "udp_sessions": engine.udp_session_count(),
                     "inbounds": engine.inbounds_info().iter()
                         .map(|i| json!({"tag": i.tag, "type": i.outbound_type}))

@@ -349,7 +349,10 @@ fn hub_service_lifecycle_and_events() {
             .unwrap(),
     )
     .unwrap();
-    assert!(connections.is_array());
+    assert_eq!(
+        status["connections"].as_u64().unwrap() as usize,
+        connections.as_array().unwrap().len()
+    );
     // Memory page snapshot: live counts from engine state;
     // no TUN/fakeip in this config, so those fields are
     // omitted rather than fabricated.
