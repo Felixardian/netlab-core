@@ -868,3 +868,42 @@ fn batch114_fakeip_full_ipv6_last_usable_and_wrap() {
         IpAddr::V6(Ipv6Addr::from(2u128))
     );
 }
+
+#[test]
+fn dashboard_observation_is_read_only_and_bounded() {
+    let state = DnsState::new();
+    assert_eq!(state.last_exchange_sample(), None);
+    state.observe_exchange(Duration::ZERO, true);
+    assert_eq!(state.last_exchange_sample(), Some((0, true)));
+    state.observe_exchange(Duration::from_millis(28), false);
+    assert_eq!(state.last_exchange_sample(), Some((28, false)));
+    for i in 0..132 {
+        let name = format!("entry{i}.example");
+        state.cache_store(
+            &test_key("test", &name),
+            a_response(&name, 90, &[(192, 0, 2, 1)]),
+            90,
+            132,
+            Instant::now(),
+        );
+    }
+    let (total, rows) = state.inspect_cache(0, usize::MAX);
+    assert_eq!(total, 132);
+    assert_eq!(rows.len(), 128);
+    assert_eq!(rows[0].name, "entry131.example");
+    assert_eq!(rows[0].answers[0].to_string(), "192.0.2.1");
+    assert!(rows[0].ttl <= 90);
+    assert_eq!(state.inspect_cache(128, 128).1.len(), 4);
+    assert!(state.inspect_cache(0, 0).1.is_empty());
+    // Reading the least recently used key does not save it from eviction.
+    state.cache_store(
+        &test_key("test", "next.example"),
+        a_response("next.example", 90, &[]),
+        90,
+        132,
+        Instant::now(),
+    );
+    assert_eq!(state.inspect_cache(131, 1).1[0].name, "entry1.example");
+    state.clear_cache();
+    assert_eq!(state.inspect_cache(0, 1).0, 0);
+}

@@ -363,6 +363,28 @@ impl Engine {
         self.service.ui_list_dns_transports()
     }
 
+    /// SBR local observation. JSON encoding happens after releasing the LRU lock.
+    pub fn ui_dns_cache(&self, offset: usize, limit: usize) -> String {
+        let state = &self.dns.dns_state;
+        let (total, rows) = state.inspect_cache(offset, limit);
+        let sample = state.last_exchange_sample();
+        let entries: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "name": row.name, "type": row.qtype, "transport": row.transport,
+                    "ttl": row.ttl, "answers": row.answers, "rcode": row.rcode,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "total": total, "entries": entries,
+            "latencyMs": sample.map(|s| s.0),
+            "failed": sample.map(|s| s.1),
+        })
+        .to_string()
+    }
+
     /// `ClearUIDNSCache`.
     pub fn ui_clear_dns_cache(&self) {
         self.service.ui_clear_dns_cache();

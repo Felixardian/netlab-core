@@ -149,7 +149,7 @@ fn hub_hello_and_protocol_errors() {
     // UNADVERTISED_REMOVED_METHODS). Hub-native additions
     // include service.tailscaleStatus, service.stunTest
     // and service.resetNetwork.
-    assert_eq!(methods.len(), 87, "{methods:?}");
+    assert_eq!(methods.len(), 88, "{methods:?}");
     for removed in [
         "config.describeModule",
         "service.mitmGenerateCa",
@@ -170,6 +170,7 @@ fn hub_hello_and_protocol_errors() {
         "service.stunTest",
         "service.tailscaleStatus",
         "service.resetNetwork",
+        "ui.dnsCache",
         "ui.addConfigNodes",
         "warpTask.register",
         "events.watch",
@@ -395,6 +396,21 @@ fn hub_service_lifecycle_and_events() {
     client.call_ok("service.closeConnections", json!({"service": service}));
     client.call_ok("ui.listProviders", json!({"service": service}));
     client.call_ok("ui.listDnsTransports", json!({"service": service}));
+    let page: Value = serde_json::from_str(
+        client
+            .call_ok("ui.dnsCache", json!({"service": service, "limit": 0}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page["entries"], json!([]));
+    assert_eq!(page["total"], 0);
+    for bad in [
+        json!({"service":service,"limit":129}),
+        json!({"service":service,"offset":-1}),
+    ] {
+        assert!(client.call("ui.dnsCache", bad).is_err());
+    }
     client.call_ok("ui.clearDnsCache", json!({"service": service}));
     let route = client.call_ok(
         "ui.testRouteMatch",
