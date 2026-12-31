@@ -578,7 +578,8 @@ fn clear_prefixes(stream: &mut BoxStream) {
 /// - Everything else (any protocol wrapper on either
 ///   end, other platforms): a direction with no bytes yet
 ///   needs no retained slab. Grow full reads up to 64 KiB
-///   independently of the byte limit for flushing.
+///   independently of the byte limit for flushing. On macOS a sustained
+///   TCP-to-TCP upload can grow to one flush batch after a full slab.
 ///   Batch ready chunks, but flush on stalls and before
 ///   half-close: buffered writers (e.g. Arti's partial
 ///   cells) must deliver small requests even if the
@@ -608,14 +609,36 @@ pub async fn relay_bidirectional(
 /// oversized buffers are released rather than pooled.
 async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u64, u64)> {
     // As in sing/common/bufio/copy.go and common/network/direct.go,
-    // distinguish the read buffer from the multi-chunk batch. Keep
-    // the original flush bounds without pinning a 512 KiB read slab.
+    // keep the flush bound independent of the initial read size.
+
+    // Only transparent TCP pairs can benefit from larger socket reads.
+    // Keep every wrapper in the I/O path for prefixes, counters and close.
+    #[cfg(target_os = "macos")]
+    fn tcp_only(s: &BoxStream) -> bool {
+        let mut layer = s;
+        loop {
+            let any = layer.as_ref().get_ref().as_any();
+            if let Some(t) = any.downcast_ref::<TransparentStream>() {
+                layer = &t.inner;
+            } else if let Some(t) = any.downcast_ref::<FdTaggedStream>() {
+                layer = &t.inner;
+            } else {
+                return any.is::<tokio::net::TcpStream>();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let bulk_tcp = tcp_only(a) && tcp_only(b);
+    #[cfg(not(target_os = "macos"))]
+    let bulk_tcp = false;
+
     const INITIAL: usize = 4 * 1024;
     const MAX_READ: usize = 64 * 1024;
     const BATCH_CHUNKS: usize = 8;
     const BATCH_BYTES: usize = MAX_READ * BATCH_CHUNKS;
 
     struct Direction {
+        bulk_tcp: bool,
         buf: Option<crate::buffer_pool::PooledBuffer>,
         pos: usize,
         len: usize,
@@ -628,8 +651,9 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
         total: u64,
     }
     impl Direction {
-        fn new() -> Self {
+        fn new(bulk_tcp: bool) -> Self {
             Direction {
+                bulk_tcp,
                 buf: None,
                 pos: 0,
                 len: 0,
@@ -686,6 +710,15 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 if buf.len() == INITIAL && self.len == INITIAL {
                     *buf = crate::buffer_pool::acquire_buffer(MAX_READ);
                     buf.resize(MAX_READ, 0);
+                } else if self.bulk_tcp
+                    && self.total >= BATCH_BYTES as u64
+                    && self.len == MAX_READ
+                    && buf.len() == MAX_READ
+                {
+                    // Promote only after a sustained transfer and a full, drained read.
+                    // The oversized allocation is released on EOF, never pooled.
+                    *buf = crate::buffer_pool::acquire_buffer(BATCH_BYTES);
+                    buf.resize(BATCH_BYTES, 0);
                 }
                 let limit = buf.len().min(BATCH_BYTES - self.unflushed);
                 let mut read = ReadBuf::new(&mut buf[..limit]);
@@ -800,8 +833,10 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
             Ok(false)
         }
     }
-    let mut a_to_b = Direction::new();
-    let mut b_to_a = Direction::new();
+    // Inbound relays pass the client first. Leave the download and
+    // protocol streams on the existing pooled 64 KiB path.
+    let mut a_to_b = Direction::new(bulk_tcp);
+    let mut b_to_a = Direction::new(false);
     std::future::poll_fn(|cx| {
         // Pending registered this task's waker. Do not probe an idle
         // reader (or a backpressured writer) for every step of its peer.
@@ -1520,6 +1555,50 @@ mod splice_scope_tests {
 
     /// Non-splice path: pooled copy preserves data,
     /// counting and half-close over duplex streams.
+    #[tokio::test]
+    async fn relay_bulk_tcp_upload_preserves_prefix_counts_and_reverse_tail() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut a = prefixed_stream(vec![0x97], Box::pin(listener.accept().await.unwrap().0));
+        let mut sink = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let written = Arc::new(AtomicU64::new(0));
+        let mut b = counting_stream(
+            Box::pin(listener.accept().await.unwrap().0),
+            vec![written.clone()],
+            vec![],
+            Arc::default(),
+            Arc::default(),
+            None,
+        );
+        let size = 2 * 1024 * 1024 + 31;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let upload = async {
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, b"tail");
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            sink.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes[0], 0x97);
+            assert_eq!(bytes[1..], data);
+            sink.write_all(b"tail").await.unwrap();
+            sink.shutdown().await.unwrap();
+        };
+        let (result, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(copy_relay(&mut a, &mut b), upload, receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), (size as u64 + 1, 4));
+        assert_eq!(written.load(Ordering::Relaxed), size as u64 + 1);
+    }
+
     #[tokio::test]
     async fn relay_copy_fallback_counts_and_half_closes() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
