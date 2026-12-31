@@ -72,13 +72,16 @@ impl Message<IncomingDiscoMsg> for Disco {
                         "sent callmemaybe response ping"
                     );
 
-                    self.env
+                    if let Err(e) = self
+                        .env
                         .publish_noretain(SendDisco {
                             buf: buf.clone(),
                             ep,
                         })
                         .await
-                        .unwrap();
+                    {
+                        tracing::error!(error = %e, "publishing disco response");
+                    }
                 }
             }
             Some(MessageType::Ping) => {
@@ -100,13 +103,16 @@ impl Message<IncomingDiscoMsg> for Disco {
                     },
                 );
 
-                self.env
+                if let Err(e) = self
+                    .env
                     .publish_noretain(SendDisco {
                         buf,
                         ep: msg.sender,
                     })
                     .await
-                    .unwrap();
+                {
+                    tracing::error!(error = %e, "publishing disco pong");
+                }
             }
             Some(MessageType::Pong) => {
                 // ignore, handled by path discovery

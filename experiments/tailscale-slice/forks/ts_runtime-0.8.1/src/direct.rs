@@ -304,7 +304,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.reachable.insert(addr, ());
         }
 
-        self.publish_endpoints().await.unwrap()
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing direct endpoints");
+        }
     }
 }
 
@@ -313,7 +315,9 @@ impl Message<StunAddress> for DirectActor {
 
     async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
         self.stun_addr = Some(msg.addr);
-        self.publish_endpoints().await.unwrap()
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing direct endpoints");
+        }
     }
 }
 
@@ -386,9 +390,13 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 for (ep, pkts) in mp {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
 
-                    self.tx
+                    if self
+                        .tx
                         .send((self.transport_id, DynEndpoint::udp(ep), pkts))
-                        .unwrap();
+                        .is_err()
+                    {
+                        tracing::warn!("dataplane queue closed, dropping udp rx batch");
+                    }
                 }
             }
             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {

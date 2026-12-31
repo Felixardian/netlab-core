@@ -2698,8 +2698,6 @@ dependencies = [
 [[package]]
 name = "ts_derp"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cfb8eb7cb2a469a55f42f5b2986ee128c8ef35a820bbf463dd3d2fd26d795fd"
 dependencies = [
  "bytes",
  "crypto_box",

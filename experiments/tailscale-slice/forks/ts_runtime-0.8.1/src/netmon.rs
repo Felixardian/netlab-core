@@ -211,10 +211,9 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
 
         tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
 
-        self.env
-            .publish(Arc::new(self.state.clone()))
-            .await
-            .unwrap();
+        if let Err(e) = self.env.publish(Arc::new(self.state.clone())).await {
+            tracing::error!(error = %e, "publishing netmon state");
+        }
     }
 }
 

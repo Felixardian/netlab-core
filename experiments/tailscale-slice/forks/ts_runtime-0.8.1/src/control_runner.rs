@@ -338,16 +338,19 @@ impl ControlRunner {
             return;
         };
 
-        self.with_map_request(false, async |req| {
+        if let Err(e) = self
+            .with_map_request(false, async |req| {
             send_map_request(
                 req,
                 &self.params.config.server_url.join("machine/map").unwrap(),
                 conn,
             )
+                .await
+            })
             .await
-        })
-        .await
-        .unwrap();
+        {
+            tracing::error!(error = %e, "updating map request");
+        }
     }
 }
 
@@ -402,14 +405,21 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = self
+        let reader = match self
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
                 send_map_request(req, &map_url, &conn).await
             })
             .await
-            .unwrap();
+        {
+            Ok(reader) => reader,
+            Err(e) => {
+                tracing::error!(error = %e, "starting map stream");
+                ctx.stop();
+                return;
+            }
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -462,7 +472,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     true,
                 )
                 .await
-                .unwrap()
+                .unwrap_or(false)
         {
             tracing::trace!(new_dial_plan = ?dial_plan);
         }
