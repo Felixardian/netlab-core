@@ -34,7 +34,7 @@ pub async fn offline() -> Result {
 }
 
 /// Identical JNI entry on the host JVM and on Android. No Java references are retained.
-/// Run on a worker thread. No credentials, storage access, permissions or OS sockets.
+/// Run on a worker thread. No enrollment material, storage access, permissions or OS sockets.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_net_netlab_probe_SliceProbe_run(
     _env: *mut std::ffi::c_void,

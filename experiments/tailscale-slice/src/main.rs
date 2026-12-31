@@ -1,4 +1,4 @@
-//! CLI only. No endpoint, credential file or host echo service.
+//! CLI only. No endpoint, enrollment material file or host echo service.
 mod cleanup;
 mod live;
 mod observe;
