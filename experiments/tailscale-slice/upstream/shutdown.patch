@@ -204,3 +204,71 @@ index 4a2f633..fb581ce 100644
 +        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
 +    }
  }
+diff --git a/ts_dataplane-0.8.1/src/async_tokio.rs b/ts_dataplane-0.8.1/src/async_tokio.rs
+index 46e8adc..9395009 100644
+--- a/ts_dataplane-0.8.1/src/async_tokio.rs
++++ b/ts_dataplane-0.8.1/src/async_tokio.rs
+@@ -374,7 +374,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId,
+     for (id, packets) in packets {
+         if let Some(queue) = slf.overlay_transports.get(&id) {
+             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
+-            queue.send(packets).unwrap();
++            if queue.send(packets).is_err() {
++                tracing::warn!("overlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -384,7 +386,9 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
+         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
+ 
+         if let Some(queue) = slf.underlay_transports.get(&tid) {
+-            queue.send((endpoint, packets)).unwrap();
++            if queue.send((endpoint, packets)).is_err() {
++                tracing::warn!("underlay packets dropped: transport closed");
++            }
+         }
+     }
+ }
+@@ -395,3 +399,41 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
+         None => core::future::pending().await,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Batch 125: shutdown drops the transport receivers before the dataplane
++    // task drains; routed packets must be dropped, not panic the task.
++    #[tokio::test]
++    async fn closed_transport_queues_drop_packets() {
++        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
++        let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
++        drop(underlay_rx);
++        drop(overlay_rx);
++        let (disco_out, _disco_rx) = mpsc::unbounded_channel();
++        let (stun_out, _stun_rx) = mpsc::unbounded_channel();
++        let (peer_activity_out, _peer_rx) = watch::channel(Default::default());
++        let core = CoreState {
++            sync: crate::DataPlane::new(NodeKeyPair::random()),
++            overlay_transports: HashMap::from([(0.into(), overlay_tx)]),
++            underlay_transports: HashMap::from([(0.into(), underlay_tx)]),
++            disco_out,
++            stun_out,
++            peer_activity_out,
++        };
++        let ep: DynEndpoint =
++            ts_transport::UdpEndpoint("127.0.0.1:1".parse().unwrap()).into();
++        write_to_underlay(
++            &core,
++            HashMap::from([((0.into(), ep), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++        write_to_overlay(
++            &core,
++            HashMap::from([(0.into(), vec![b"pkt".as_slice().into()])]),
++        )
++        .await;
++    }
++}

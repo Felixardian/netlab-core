@@ -2679,8 +2679,6 @@ dependencies = [
 [[package]]
 name = "ts_dataplane"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dac0f737c249d029e498380120bc92e1ccc382acde54adfa868c7b7e528b9102"
 dependencies = [
  "bitrs",
  "bytes",
