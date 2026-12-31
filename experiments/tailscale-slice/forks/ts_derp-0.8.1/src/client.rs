@@ -331,3 +331,19 @@ where
             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression (batch 129): an empty/unreachable region used to panic at
+    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
+    #[tokio::test]
+    async fn connect_empty_region_errors_instead_of_panicking() {
+        let keypair = NodeKeyPair::random();
+        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
+        assert!(result.is_err());
+        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
+        assert!(none.is_none());
+    }
+}
