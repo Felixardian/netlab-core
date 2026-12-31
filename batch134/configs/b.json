@@ -1,0 +1,23 @@
+{
+  "log": { "disabled": true },
+  "dns": {
+    "servers": [
+      { "type": "local", "tag": "bootstrap" },
+      { "type": "tailscale", "tag": "magic", "endpoint": "ts-b", "accept_default_resolvers": false }
+    ],
+    "final": "magic"
+  },
+  "endpoints": [{
+    "type": "tailscale",
+    "tag": "ts-b",
+    "hostname": "ts134-b",
+    "ephemeral": true,
+    "state_directory": "ephemeral-b",
+    "listen_port": 45135,
+    "accept_routes": false,
+    "exit_node_allow_lan_access": false,
+    "domain_resolver": "bootstrap",
+    "inner_domain_resolver": "magic"
+  }],
+  "route": { "default_domain_resolver": "bootstrap", "final": "ts-b" }
+}
