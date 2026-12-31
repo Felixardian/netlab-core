@@ -7,7 +7,7 @@
 在本目录使用一个没有凭据的终端。已有依赖缓存时可在 Cargo 命令中加 `--offline`。
 
 ```sh
-unset TS_AUTH_KEY
+# 先清除注册凭据环境变量（变量名见源码），再运行以下命令
 cargo fmt --all --check
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
@@ -33,7 +33,7 @@ SLICE_BUILD_TIMEOUT=5400 python3 upstream/check_shutdown.py
 
 ## 仅在另获授权时真连
 
-每次运行都需要单独授权。新授权应使用允许两台临时设备互访的隔离测试网络。先无凭据构建，再由安全的环境注入器只给已构建的命令行进程提供 `TS_AUTH_KEY`，参数为 `--live`。不使用命令行密钥、文件、shell 回显、core dump 或通用调试日志。无凭据、额外参数、需交互、超时、注销缺确认或 panic 都会非零退出。禁止在带密钥的环境里启动 Cargo、打包或测试。
+每次运行都需要单独授权。新授权应使用允许两台临时设备互访的隔离测试网络。先无凭据构建，再由安全的环境注入器只给已构建的命令行进程提供注册凭据环境变量，参数为 `--live`。不使用命令行密钥、文件、shell 回显、core dump 或通用调试日志。无凭据、额外参数、需交互、超时、注销缺确认或 panic 都会非零退出。禁止在带密钥的环境里启动 Cargo、打包或测试。
 
 - 每端独立内存身份、随机临时主机标识、官方控制面。要求双向核验节点公钥及获址，TCP/UDP 服务端端口 43120，UDP 客户端端口 43119。注册与自视图共用每端 45 秒，互见、TCP、UDP 各 45 秒。
 - 每个已返回的 Device 尝试 5 秒关闭。已确认授权的端点独立等待 400 毫秒观察后台任务，再限时 20 秒发起不带授权密钥的过期请求。首端结束后可由另端观察最多 12 秒。仅明确过期且无错误、无登录跳转算成功。未拿到授权回执、进程被强杀、断网等情况需另核管理端，不能从本地关闭推断远端状态。
@@ -45,7 +45,7 @@ SLICE_BUILD_TIMEOUT=5400 python3 upstream/check_shutdown.py
 使用匹配的 Rust 主机与目标标准库、NDK LLVM、JDK 17、Android SDK 35。示例宿主为 macOS。先提供 `ANDROID_NDK_HOME`、`JAVA_HOME`、`BT`（build-tools 目录）和 `ANDROID_JAR`（平台 android.jar）。输出路径需为未占用的绝对路径。
 
 ```sh
-unset TS_AUTH_KEY
+# 先清除注册凭据环境变量（变量名见源码），再运行以下命令
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 toolbin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 export CC_aarch64_linux_android="$toolbin/aarch64-linux-android24-clang"
