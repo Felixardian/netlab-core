@@ -1,61 +1,8 @@
---- a/ts_runtime-0.8.1/src/env.rs
-+++ b/ts_runtime-0.8.1/src/env.rs
-@@ -194,21 +194,23 @@
- 
-             match result {
-                 Ok(x) => return Ok(x),
--                Err(e) => match e.unwrap_err() {
--                    SendError::ActorNotRunning(m) if wait => {
--                        msg = m;
--                    }
--                    e => {
--                        return Err(e).with_actor_info(&self.registry);
--                    }
--                },
-+                Err(SendError::HandlerError(SendError::ActorNotRunning(m))) if wait => {
-+                    msg = m;
-+                }
-+                Err(SendError::HandlerError(e)) => return Err(e).with_actor_info(&self.registry),
-+                // The registry itself can stop while a forwarded request is pending.
-+                Err(e) => return Err(e).with_actor_info(&self.registry),
-             }
- 
-             tracing::trace!("in ask: actor not available, wait until register");
--            self.registry
-+            let next = self.registry
-                 .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
-                 .await
-                 .with_actor_info(&self.registry)?;
-+            // A dead registration can outlive its receiver. Do not retry it forever.
-+            if !next.is_some_and(|actor| actor.is_alive() && actor.upgrade().is_some()) {
-+                return Err(SendError::<M, ()>::ActorNotRunning(msg)).with_actor_info(&self.registry);
-+            }
-         }
-     }
- 
---- a/ts_runtime-0.8.1/src/path_discoverer.rs
-+++ b/ts_runtime-0.8.1/src/path_discoverer.rs
-@@ -101,10 +101,15 @@ impl kameo::Actor for PathDiscoverer {
- 
- impl PathDiscoverer {
-     async fn publish_best_paths(&self) {
--        self.env
-+        // Teardown can stop the retained bus before on_stop publishes the
-+        // cleared paths; a gone bus must not panic the stopping actor.
-+        if let Err(e) = self
-+            .env
-             .publish(BestPaths(Arc::new(self.best_paths.clone())))
-             .await
--            .unwrap();
-+        {
-+            tracing::error!(error = %e, "publishing best paths");
-+        }
-     }
- }
- 
+diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
+index 30c1169..42060df 100644
 --- a/kameo-0.21.1/src/request/ask.rs
 +++ b/kameo-0.21.1/src/request/ask.rs
-@@ -304,9 +304,29 @@
+@@ -304,9 +304,29 @@ where
          };
  
          let tx = self.actor_ref.mailbox_sender();
@@ -88,3 +35,172 @@
      }
  }
  
+diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
+index 1c42d30..97f3157 100644
+--- a/ts_runtime-0.8.1/src/dataplane.rs
++++ b/ts_runtime-0.8.1/src/dataplane.rs
+@@ -200,8 +200,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
+                 Some(pkt)
+             });
+ 
+-            if let Some(pkt) = pkt {
+-                self.env.publish_noretain(pkt).await.unwrap();
++            if let Some(pkt) = pkt
++                && let Err(e) = self.env.publish_noretain(pkt).await
++            {
++                // Teardown can stop the bus before this handler publishes.
++                tracing::error!(error = %e, "publishing incoming disco message");
+             }
+         }
+     }
+@@ -221,14 +224,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
+         };
+ 
+         for pkt in pkts {
+-            self.env
++            if let Err(e) = self
++                .env
+                 .publish_noretain(IncomingStunMsg {
+                     transport: transport_id,
+                     pkt: pkt.freeze(),
+                     sender: ep.clone(),
+                 })
+                 .await
+-                .unwrap();
++            {
++                tracing::error!(error = %e, "publishing incoming stun message");
++            }
+         }
+     }
+ }
+@@ -256,7 +262,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
+ 
+         tracing::debug!(active_peers = ?peers, "new active_peers");
+ 
+-        self.env.publish(peers).await.unwrap();
++        if let Err(e) = self.env.publish(peers).await {
++            tracing::error!(error = %e, "publishing active peers");
++        }
+     }
+ }
+ 
+diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
+index 81f0c13..403eca5 100644
+--- a/ts_runtime-0.8.1/src/env.rs
++++ b/ts_runtime-0.8.1/src/env.rs
+@@ -194,21 +194,23 @@ impl Env {
+ 
+             match result {
+                 Ok(x) => return Ok(x),
+-                Err(e) => match e.unwrap_err() {
+-                    SendError::ActorNotRunning(m) if wait => {
+-                        msg = m;
+-                    }
+-                    e => {
+-                        return Err(e).with_actor_info(&self.registry);
+-                    }
+-                },
++                Err(SendError::HandlerError(SendError::ActorNotRunning(m))) if wait => {
++                    msg = m;
++                }
++                Err(SendError::HandlerError(e)) => return Err(e).with_actor_info(&self.registry),
++                // The registry itself can stop while a forwarded request is pending.
++                Err(e) => return Err(e).with_actor_info(&self.registry),
+             }
+ 
+             tracing::trace!("in ask: actor not available, wait until register");
+-            self.registry
++            let next = self.registry
+                 .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
+                 .await
+                 .with_actor_info(&self.registry)?;
++            // A dead registration can outlive its receiver. Do not retry it forever.
++            if !next.is_some_and(|actor| actor.is_alive() && actor.upgrade().is_some()) {
++                return Err(SendError::<M, ()>::ActorNotRunning(msg)).with_actor_info(&self.registry);
++            }
+         }
+     }
+ 
+diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path_discoverer.rs
+index 33c576c..98331bc 100644
+--- a/ts_runtime-0.8.1/src/path_discoverer.rs
++++ b/ts_runtime-0.8.1/src/path_discoverer.rs
+@@ -101,10 +101,15 @@ impl kameo::Actor for PathDiscoverer {
+ 
+ impl PathDiscoverer {
+     async fn publish_best_paths(&self) {
+-        self.env
++        // Teardown can stop the retained bus before on_stop publishes the
++        // cleared paths; a gone bus must not panic the stopping actor.
++        if let Err(e) = self
++            .env
+             .publish(BestPaths(Arc::new(self.best_paths.clone())))
+             .await
+-            .unwrap();
++        {
++            tracing::error!(error = %e, "publishing best paths");
++        }
+     }
+ }
+ 
+diff --git a/ts_runtime-0.8.1/src/task.rs b/ts_runtime-0.8.1/src/task.rs
+index 4a2f633..fb581ce 100644
+--- a/ts_runtime-0.8.1/src/task.rs
++++ b/ts_runtime-0.8.1/src/task.rs
+@@ -126,16 +126,26 @@ where
+         if handle.is_finished()
+             && let Err(e) = handle.detach().await
+         {
+-            // The task was never canceled because it was still in the abort handle (the
+-            // only way this particular task would be canceled), so the error must be due to
+-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
+-            std::panic::resume_unwind(e.into_panic())
++            // The abort handle is not the only way the worker can be canceled:
++            // runtime teardown cancels pending tasks before on_stop runs, so a
++            // finished handle can also report cancellation. Only a real worker
++            // panic is rethrown here to make it appear as this actor's panic to
++            // kameo; into_panic() on a cancelled task would itself panic.
++            rethrow_worker_panic(e);
+         }
+ 
+         Ok(())
+     }
+ }
+ 
++/// Rethrow a worker task's panic, if it panicked. Cancellation (e.g. runtime
++/// teardown aborting a pending worker before `on_stop`) is not an error here.
++fn rethrow_worker_panic(e: tokio::task::JoinError) {
++    if e.is_panic() {
++        std::panic::resume_unwind(e.into_panic())
++    }
++}
++
+ impl<Fut> Message<Infallible> for Task<Fut>
+ where
+     Fut: Future<Output = ()> + Send + 'static,
+@@ -243,4 +253,25 @@ mod test {
+         let result = task.get_shutdown_result().unwrap().unwrap_err();
+         assert!(matches!(result, HookError::Panicked(_)));
+     }
++
++    #[tokio::test]
++    async fn cancelled_worker_is_not_rethrown() {
++        // Runtime teardown cancels a pending worker before on_stop; that
++        // JoinError must not turn into a panic via into_panic().
++        let handle = tokio::spawn(std::future::pending::<()>());
++        handle.abort();
++        let err = handle.await.unwrap_err();
++        assert!(err.is_cancelled());
++        rethrow_worker_panic(err);
++    }
++
++    #[tokio::test]
++    async fn panicked_worker_is_rethrown() {
++        let handle = tokio::spawn(async { panic!("worker boom") });
++        let err = handle.await.unwrap_err();
++        assert!(err.is_panic());
++        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| rethrow_worker_panic(err)));
++        let payload = caught.unwrap_err();
++        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
++    }
+ }

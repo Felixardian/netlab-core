@@ -126,13 +126,23 @@ where
         if handle.is_finished()
             && let Err(e) = handle.detach().await
         {
-            // The task was never canceled because it was still in the abort handle (the
-            // only way this particular task would be canceled), so the error must be due to
-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
-            std::panic::resume_unwind(e.into_panic())
+            // The abort handle is not the only way the worker can be canceled:
+            // runtime teardown cancels pending tasks before on_stop runs, so a
+            // finished handle can also report cancellation. Only a real worker
+            // panic is rethrown here to make it appear as this actor's panic to
+            // kameo; into_panic() on a cancelled task would itself panic.
+            rethrow_worker_panic(e);
         }
 
         Ok(())
+    }
+}
+
+/// Rethrow a worker task's panic, if it panicked. Cancellation (e.g. runtime
+/// teardown aborting a pending worker before `on_stop`) is not an error here.
+fn rethrow_worker_panic(e: tokio::task::JoinError) {
+    if e.is_panic() {
+        std::panic::resume_unwind(e.into_panic())
     }
 }
 
@@ -242,5 +252,26 @@ mod test {
 
         let result = task.get_shutdown_result().unwrap().unwrap_err();
         assert!(matches!(result, HookError::Panicked(_)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_is_not_rethrown() {
+        // Runtime teardown cancels a pending worker before on_stop; that
+        // JoinError must not turn into a panic via into_panic().
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.unwrap_err();
+        assert!(err.is_cancelled());
+        rethrow_worker_panic(err);
+    }
+
+    #[tokio::test]
+    async fn panicked_worker_is_rethrown() {
+        let handle = tokio::spawn(async { panic!("worker boom") });
+        let err = handle.await.unwrap_err();
+        assert!(err.is_panic());
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| rethrow_worker_panic(err)));
+        let payload = caught.unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
     }
 }

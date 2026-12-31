@@ -175,6 +175,24 @@ pub async fn run() {
         }
     }
     if fixed {
+        // Batch 123: a pending Task stopped normally, and a dataplane publish
+        // after the bus stops, must both close without panic.
+        let task = crate::Task::spawn(std::future::pending::<()>());
+        task.stop_gracefully().await.unwrap();
+        assert!(task.wait_for_shutdown_result().await.is_ok());
+        let env = Env::new(ts_keys::PersistState::default().into());
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        dataplane.wait_for_startup_result().await.unwrap();
+        env.bus.kill();
+        env.bus.wait_for_shutdown().await;
+        let peers: ts_dataplane::async_tokio::ActivePeers =
+            std::sync::Arc::new(std::collections::HashSet::new());
+        dataplane
+            .ask(kameo::message::StreamMessage::<_, (), ()>::Next(peers))
+            .await
+            .unwrap();
+        assert_eq!(PANICS.load(SeqCst), 0);
+        println!("task+dataplane sites=0");
         for _ in 0..32 {
             timeout(Duration::from_secs(3), teardown())
                 .await

@@ -200,8 +200,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 Some(pkt)
             });
 
-            if let Some(pkt) = pkt {
-                self.env.publish_noretain(pkt).await.unwrap();
+            if let Some(pkt) = pkt
+                && let Err(e) = self.env.publish_noretain(pkt).await
+            {
+                // Teardown can stop the bus before this handler publishes.
+                tracing::error!(error = %e, "publishing incoming disco message");
             }
         }
     }
@@ -221,14 +224,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         };
 
         for pkt in pkts {
-            self.env
+            if let Err(e) = self
+                .env
                 .publish_noretain(IncomingStunMsg {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
                 })
                 .await
-                .unwrap();
+            {
+                tracing::error!(error = %e, "publishing incoming stun message");
+            }
         }
     }
 }
@@ -256,7 +262,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
-        self.env.publish(peers).await.unwrap();
+        if let Err(e) = self.env.publish(peers).await {
+            tracing::error!(error = %e, "publishing active peers");
+        }
     }
 }
 
