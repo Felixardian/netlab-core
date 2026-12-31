@@ -1,4 +1,4 @@
-# Tailscale Rust 探针 · 第 121 批
+# Tailscale Rust 探针 · 第 122 批
 
 独立 Cargo 工作区。默认只做内存 TCP/UDP 往返。关闭补丁经本地路径覆盖生效，详见 [fork 来源和差异](forks/README.md)。持久身份只供显式调用的 Unix 实验 API 使用。双端真连仍为纯内存临时身份。主仓与 Go 侧车均不依赖本实验。
 

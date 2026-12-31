@@ -101,10 +101,15 @@ impl kameo::Actor for PathDiscoverer {
 
 impl PathDiscoverer {
     async fn publish_best_paths(&self) {
-        self.env
+        // Teardown can stop the retained bus before on_stop publishes the
+        // cleared paths; a gone bus must not panic the stopping actor.
+        if let Err(e) = self
+            .env
             .publish(BestPaths(Arc::new(self.best_paths.clone())))
             .await
-            .unwrap();
+        {
+            tracing::error!(error = %e, "publishing best paths");
+        }
     }
 }
 

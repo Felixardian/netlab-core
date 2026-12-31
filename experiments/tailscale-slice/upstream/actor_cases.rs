@@ -30,6 +30,19 @@ impl Message<u32> for Echo {
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 async fn scenario(case: &str) -> Result<u32, crate::Error> {
     let env = Env::new(ts_keys::PersistState::default().into());
+    if case == "drop" {
+        // Batch 122: runtime teardown can stop the retained bus before
+        // PathDiscoverer::on_stop publishes the cleared best paths.
+        let discoverer = crate::path_discoverer::PathDiscoverer::spawn(env.clone());
+        discoverer.wait_for_startup_result().await.unwrap();
+        env.bus.kill();
+        env.bus.wait_for_shutdown().await;
+        let _ = discoverer.stop_gracefully().await;
+        return Ok(match discoverer.wait_for_shutdown_result().await {
+            Ok(_) => 7,
+            Err(_) => 0,
+        });
+    }
     if case == "registry" {
         env.registry.stop_gracefully().await.unwrap();
         env.registry.wait_for_shutdown().await;
@@ -108,6 +121,14 @@ async fn teardown() {
     };
     let (res, ()) = tokio::join!(biased; wait, stop);
     assert_eq!(res.unwrap_err().kind, ErrorKind::ActorGone);
+    // Two discoverers closing normally (bus alive) must publish cleanly.
+    for _ in 0..2 {
+        let env = Env::new(ts_keys::PersistState::default().into());
+        let discoverer = crate::path_discoverer::PathDiscoverer::spawn(env);
+        discoverer.wait_for_startup_result().await.unwrap();
+        discoverer.stop_gracefully().await.unwrap();
+        assert!(discoverer.wait_for_shutdown_result().await.is_ok());
+    }
 }
 
 /// Exercise real registry requests with deterministic mailbox states.
@@ -133,6 +154,7 @@ pub async fn run() {
         ("registry", Err(ErrorKind::ActorGone), 1),
         ("closed", Err(ErrorKind::ActorGone), 2),
         ("full", Err(ErrorKind::MailboxFull), 4),
+        ("drop", Ok(7), 8),
     ] {
         PANICS.store(0, SeqCst);
         let res = timeout(
