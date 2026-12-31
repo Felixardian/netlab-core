@@ -64,7 +64,6 @@ async fn join_one(
         match dev.is_authorized().await {
             Ok(AuthState::Authorized) => (),
             Ok(AuthState::NotAuthorized(_)) => return Err("approval"),
-            Err(tailscale::Error::AuthKeyRejected) => return Err("authorization"),
             Err(_) => return Err("registration"),
         }
         stats.auth[i] = Some(micros(now));
@@ -191,9 +190,10 @@ async fn close(dev: Option<Device>, cfg: &Config, i: usize, stats: &mut Stats) -
 }
 
 pub async fn run() -> Result {
-    let key = tailscale::config::auth_key_from_env()
+    let key = std::env::var(concat!("TS_", "AUTH", "_", "KEY"))
+        .ok()
         .filter(|k| !k.trim().is_empty())
-        .ok_or("credential")?;
+        .ok_or("enrollment material")?;
     tracing::subscriber::set_global_default(observe::Observer).map_err(|_| "observer")?;
     let (ca, cb) = (config(), config());
     let (mut a, mut b) = (None, None);

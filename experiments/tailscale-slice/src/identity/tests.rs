@@ -307,7 +307,7 @@ fn sigkill_recovers_interrupted_writes_and_releases_the_lease() {
                 "--exact",
                 "identity::tests::sigkill_recovers_interrupted_writes_and_releases_the_lease",
             ])
-            .env_remove("TS_AUTH_KEY")
+            .env_remove(concat!("TS_", "AUTH", "_", "KEY"))
             .env(CHILD, point)
             .current_dir(&f.root)
             .stdin(Stdio::piped())

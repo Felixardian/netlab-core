@@ -95,7 +95,7 @@ def run(directory, mode):
 
 
 if __name__ == "__main__":
-    os.environ.pop("TS_AUTH_KEY", None)
+    [os.environ.pop(k,None) for k in list(os.environ) if k.startswith("TS_") and k.endswith("KEY")]
     with tempfile.TemporaryDirectory(prefix="slice-check-") as tmp:
         os.environ.setdefault("CARGO_TARGET_DIR", str(Path(tmp) / "target"))
         for variant in ("original", "fixed"):

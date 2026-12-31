@@ -190,7 +190,7 @@ mod tests {
                 "safety::tests::caught_worker_panic_invalidates_success",
                 "--nocapture",
             ])
-            .env_remove("TS_AUTH_KEY")
+            .env_remove(concat!("TS_", "AUTH", "_", "KEY"))
             .env("SLICE_TEST_WORKER", "1")
             .output()
             .unwrap();

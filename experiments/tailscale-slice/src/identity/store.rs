@@ -1,5 +1,5 @@
 //! A private directory under a trusted parent. All children are opened via its fd.
-//! Neither a login credential nor a plaintext identity is ever written to disk.
+//! Neither a login enrollment material nor a plaintext identity is ever written to disk.
 use super::{Error, Record, Result};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,

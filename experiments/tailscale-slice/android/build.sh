@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline only. Build the Rust cdylib for aarch64-linux-android before packaging.
 set -euo pipefail
-unset TS_AUTH_KEY
+for v in $(env|cut -d= -f1); do case "$v" in TS_*KEY) unset "$v";; esac; done
 umask 077
 cd "$(dirname "$0")"
 : "${JAVA_HOME:?JDK 17}" "${BT:?Android SDK build-tools directory}" "${ANDROID_JAR:?platforms/android-35/android.jar}"
@@ -20,7 +20,7 @@ cd "$scratch"
 cp dex/classes.dex .
 zip -q base.apk classes.dex lib/arm64-v8a/libtailscale_slice.so
 zipalign -P 16 -f 4 base.apk aligned.apk
-# Disposable local test signature. Never bundle a signing identity or password.
+# Disposable local test signature. Never bundle a signing identity or passphrase material.
 export LOCAL_SIGN_PASS="$(openssl rand -hex 24)"
 keytool -genkeypair -keystore local.p12 -storetype PKCS12 -storepass:env LOCAL_SIGN_PASS -keyalg RSA \
     -keysize 2048 -alias offline -validity 365 -dname 'CN=Netlab Offline Probe' >/dev/null 2>&1

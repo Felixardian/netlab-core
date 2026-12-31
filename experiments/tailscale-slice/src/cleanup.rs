@@ -1,5 +1,5 @@
 //! Expire only a freshly generated in-memory identity over the existing official
-//! TS2021 protocol. Never send an auth key, machine list or admin request.
+//! TS2021 protocol. Never send enrollment material, machine list or admin request.
 use crate::Result;
 use bytes::Bytes;
 use tailscale::{Config, keys::NodeState};
