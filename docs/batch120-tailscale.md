@@ -118,7 +118,7 @@
 | 源码与离线 CLI | 根和实验 `cargo fmt --all --check` 均通过。实验 `cargo test --offline --locked --all-targets` 9 通过、0 失败，`cargo clippy --offline --locked --all-targets -- -D warnings` 通过。release `--mock` 成功，无密钥 `--live` 在注册前返回 `credential FAIL`、退出 1 |
 | 补丁专项 | 原版和候选版各 7 个场景，原版按预期重现异常，候选版 7 项预期均满足、无 panic。临时工作区的默认 CLI 均通过编译检查 |
 | Android | 匹配的 Rust 1.101.0、NDK r30、API 24、SDK 35，arm64 release 同时链接 CLI、JNI 库和空载例程。宿主 JVM 调用同一 JNI 入口连续 3 次通过。接口样例用 SDK 35 的 `javac --release 8 -Xlint:all -Werror` 通过；临时 JVM 测试替身覆盖 protect 拒绝、绑定异常、代次变化、撤权、复制 fd 释放，仅为调用顺序测试 |
-| APK | 487,954 字节，单一 arm64-v8a，签名 v2/v3 及 `zipalign -P 16 -c 4` 通过。无权限声明，ELF LOAD 对齐为 16 KiB，JNI 符号存在，内置库与本次产物逐字节一致。已重映射本机构建路径并扫描包内文件。一次性测试签名，无私钥交付。没有上机安装或真实 Android 网络结果 |
+| APK | 487,954 字节，单一 arm64-v8a，签名 v2/v3 及 `zipalign -P 16 -c 4` 通过。无权限声明，ELF LOAD 对齐为 16 KiB，JNI 符号存在，内置库与本次产物逐字节一致。已重映射本机构建路径并扫描包内文件。一次性测试签名，无签名材料交付。没有上机安装或真实 Android 网络结果 |
 | 主仓 | 本批前段的两轮 `scripts/difftest/run_difftest.py` 与 `scripts/interop/run_matrix.py` 使用官方二进制 v1.15.0-beta.6。本次复核同基线、候选和当前主仓二进制一致，按用例清单从两轮结果重建 [125 行对照表](batch120-matrix.csv)，逐字节匹配前段记录。此次没有重跑这两套网络矩阵或整仓测试 |
 
 ### 对照表读法
