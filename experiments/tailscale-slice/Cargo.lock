@@ -1382,8 +1382,6 @@ dependencies = [
 [[package]]
 name = "kameo"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aea00bfc3709c5b95be7c9a93289d0c3ff42cf9a3b77d532387242992705bca7"
 dependencies = [
  "downcast-rs",
  "dyn-clone",
@@ -2356,9 +2354,12 @@ name = "tailscale-slice"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chacha20poly1305",
  "futures-util",
  "jiff 1.1.1",
  "rand 0.10.5",
+ "rustix",
+ "serde",
  "serde_json",
  "tailscale",
  "tokio",
@@ -2368,6 +2369,7 @@ dependencies = [
  "ts_control_serde",
  "ts_http_util",
  "ts_netstack_smoltcp",
+ "zeroize",
 ]
 
 [[package]]
@@ -2969,8 +2971,6 @@ dependencies = [
 [[package]]
 name = "ts_runtime"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476"
 dependencies = [
  "bytes",
  "futures",

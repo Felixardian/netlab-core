@@ -1,4 +1,6 @@
 //! Shared offline probe. No auth or control-plane entry point is exported over JNI.
+#[cfg(unix)]
+pub mod identity;
 pub mod probe;
 
 use std::net::Ipv4Addr;

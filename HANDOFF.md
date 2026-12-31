@@ -1,28 +1,36 @@
-# HANDOFF · netlab-core 空载 CPU
+# HANDOFF · 第 121 批
 
 ## 1. 当前总目标与验收标准
 
-修复 `stack=go` 下 TCP 小窗口停发引起的空载忙循环，保持收发和 DNS 语义，五分钟进程 CPU 增量少于 10 秒，定向回归、fmt、clippy 通过。**本地完成，Android 真机未验。** 工作副本基线 `main@9388a54`，含 119/120，内核和 `8dc3997` 相同。
+在 `main@9388a54` 隔离验证补丁版 Rust Tailscale 的关闭、双端真连注销、持久身份和 Android 接口，要求两端显式过期且直至运行时释放零 panic，主仓对照无新增差异。**双端过期已通过，析构时 2 次未分类 panic，验收未全过。已用完一对临时设备，不得自动重新注册。**
 
 ## 2. 已完成改动清单
 
-- `crates/netstack/src/tcp_engine/mod.rs` 的 `TcpEngine::emit` 按实际可发长度计算 pacing。旧版小窗口导致 1 ms 重排。增加 `tun_pacing_respects_a_sub_mss_peer_window` 和 `tun_pacing_waits_only_for_tokens_the_window_can_use`。
-- `crates/engine/src/engine_tunnel.rs::Engine::connection_count`、`crates/ffi/src/exports/state.rs::impl_status` 改用活动表长度。`crates/ffi/tests/hub.rs::hub_service_lifecycle_and_events` 核对详情数量。
-- `scripts/idle_cpu.py` 的 `flow`、`dns_failures`、`run` 验证本地 Hub 与 TUN。详细报告 `docs/idle-cpu.md`，数据 `docs/idle-cpu-matrix.csv`，交接 `HANDOFF.md`。增量 ZIP 含以上 8 个文件，按仓库相对路径覆盖 `9388a54`。第 120 批旧交接可用 `git show 9388a54:HANDOFF.md` 查看。未提交或推送。
+仓根 `docs/batch121-tailscale.md` 是结论、证据和限制，`docs/batch121-matrix.csv` 是实跑 125 行，`HANDOFF.md` 为本交接。下列路径相对 `experiments/tailscale-slice/`。
+
+| 文件 | 要点 |
+|---|---|
+| `Cargo.toml`、`Cargo.lock`、`README.md` | 只覆盖两份本地路径依赖，新增已有依赖图中的状态存储直接依赖、宿主约定及复核流程 |
+| `forks/ts_runtime-0.8.1/{Cargo.toml,README.md,src/**}` 和 `forks/kameo-0.21.1/{Cargo.toml,README.md,src/**}` | 53 个发布包构建输入。仅 `src/env.rs::Env::ask` 和 `src/request/ask.rs::AskRequest::try_forward` 按 `upstream/shutdown.patch` 改动 |
+| `forks/README.md`、`forks/LICENSE-APACHE` | 摘要、许可和重建依据。保留 `upstream/LICENSE`、`PATENTS` |
+| `upstream/check_shutdown.py`、`upstream/actor_cases.rs` | `verify` 校验归档、源码、实际路径。`teardown` 增加取消、并发停止和弱引用检查 |
+| `src/lib.rs`、`src/identity.rs`、`src/identity/store.rs`、`src/identity/tests.rs` | Unix 模块 `Identity`、`Store`、真实子进程强杀和离线状态机测试 |
+| `src/safety.rs` | 真连后新增 `source_code`、`FIRST_OTHER`、`install/verdict` 固定来源与行号，仅做离线复核 |
+| `android/UNDERLAY.md` | 实例级监测、逐 fd 工厂、DNS、代次、撤权、fork 入口和测试门槛 |
 
 ## 3. 已运行验证与真实结果
 
-- 排查会话分别重建 `7bb5ee4 → e05a377 → 8dc3997`，30 秒对照均复现，最早实测版本已存在此问题。五分钟配对组为 `8dc3997` 与修复版，进程 CPU 78.993 → 2.403 秒，下降 97.0%。修复版 VLESS、VMess、Hysteria2 均低于 2.4 秒。读线程停在 poll，热点在 run_stack 与 TCP 定时器。
-- 旧代码新增断言失败 `left: 0, right: 1` 和 `left: Some(29), right: Some(21)`。改后 `cargo test --locked --offline -p sing-box-netstack --lib` 64/64，全部定向测试 437/437，`cargo fmt --all --check`、`git diff --check`、`cargo clippy --locked --offline -p sing-box-ffi -p sing-box-netstack -p sing-box-engine --lib --tests --no-deps` 通过，依赖仍有警告。arm64 Android netstack 与 tunnel 的 cargo check 通过。整仓、完整 Android 应用及真机未验。
-- 历史库首次误复用已废弃。临时 TLS 证书配置失败和探针 `socket.timeout: timed out` 已在测试侧修正，随后回环通过。当前定向范围无未解失败。
-- **本次收尾复核**沿用原始日志，未重新运行五分钟验收或回归套件。22 组 CPU 记录和 12 组回归汇总核对一致。重新执行 fmt、上述 Clippy 命令及完整差异检查均通过，依赖的 32 条警告与前次一致。增量 ZIP 在干净的 `9388a54` 副本上解压验证，5 改 3 增。Rust 和 Python 文件与排查时的归档逐字节一致，仅更新文档及 CSV 行尾。
+- `python3 upstream/check_shutdown.py` 原版 7 项中 4 项复现 panic。补丁 7/7、32 轮并发零异常。早期构建出现 `unresolved import serde` 和外层构建超时，锁定最终清单、扩大构建排队限时后通过。两处 fork 与原补丁完全一致。
+- `cargo build --release --offline --locked --bin tailscale-slice` 后真连一次。互见、TCP、UDP、两次 shutdown 和两次明确过期全部通过，对端见首端移除。随后 `panic FAIL runtime-drop other count=2`、`panic-observed FAIL`，退出 1。未证明管理记录删除。不要把阶段归类当作根因。
+- 真连之后仅离线排查。3 次启动未完成的回环探针和 8 次省略控制面启动的临时副本均未复现。后者在关闭后 400 毫秒仍有 8 个任务。临时副本不在交付中。
+- 根与实验 fmt 通过。实验 `cargo test --locked --offline --all-targets` 17 项通过，`cargo clippy --locked --offline --all-targets -- -D warnings` 通过。主仓定向 21 项通过，包括 mock 侧车 7 项。difftest 每轮 38 一致、3 已知差异，interop 84/84，基线与候选 125 行无变化。SDK 35 编译 Java 样例通过，未验证真机。
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 本次本地收尾无待办。接收增量包时先在干净仓库执行 `git rev-parse --short=7 HEAD`，应为 `9388a54`。保留本地修改后在仓库根解压，阅读 `docs/idle-cpu.md`、CSV 和上列关键文件。无需重跑五分钟验收。
-2. 仅在用户安排接机后，同一配置和同一 PID 计 300 秒 CPU 与流量，核对原始设备症状。
-3. 若仍超过阈值，先取得匿名线程热点栈，再对照 DNS 新请求、URLTest 组规模和网络变更。保留现有失败语义。
+1. 先执行 `cd experiments/tailscale-slice && unset TS_AUTH_KEY && SLICE_BUILD_TIMEOUT=5400 python3 upstream/check_shutdown.py`。完整阅读 `src/{live,cleanup,safety}.rs`、`forks/ts_runtime-0.8.1/src/{lib,task,path_discoverer}.rs`、`docs/batch121-tailscale.md` 和 `android/UNDERLAY.md`。先用带可控连接和活跃对端的离线夹具重建析构顺序，记录任务退出屏障和固定来源编号。
+2. 确定具体调用点后补最小回归和修复。仅在另获明确授权后才可再用一对临时设备复验。保持运行时释放后再判定，必须零后台异常、双端明确过期、进程 0。当前附加诊断无法追溯已用完的一轮。
+3. 之后按设计接入实例网络桥与安全存储。持久身份尚未接入控制事件，Android 需补全隧道真机切网、撤权、失败和资源验证。
 
 ## 5. 关键约束与已排雷结论
 
-仅在工作副本改动。禁止记录真实凭据、订阅、节点、私钥或用户信息。遵守仓库 AGENTS.md，参考 sing-box 1914b70 与 sing-tun a487cbded42e。当前不接测试机。不要给热路径加固定 sleep，不要吞掉 DNS 错误或删除 URLTest。fd 空读返回 poll，单组 197 秒只测到一次 URLTest。不要把本地 socketpair 验收当成真机结论。不同 checkout 共享 target 时强制重编差异 crate 并核对产物特征。
+只在实验和文档内工作。保留主仓 endpoint、Go 侧车、根 Cargo 清单及锁文件。不得取用 Concord 或 mihomo。禁存真实授权材料、地址、设备名、原始事件和 panic 正文。禁用通用 tracing，凭据不传给构建和测试。使用 sccache 与共享 target，构建排队不等于 actor 超时。普通离线、身份撤销、VPN 撤权和远端显式过期必须分开。不要吞异常、延长固定等待后直接宣布修复，或用 force_shutdown 绕过验证。未提交或推送。
