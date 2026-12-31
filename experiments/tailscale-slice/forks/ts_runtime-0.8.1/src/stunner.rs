@@ -36,13 +36,16 @@ impl Stunner {
             {
                 tracing::debug!(stun_addr = %x);
 
-                self.env
+                if let Err(e) = self
+                    .env
                     .publish(StunAddress {
                         addr: x,
                         measured: Instant::now(),
                     })
                     .await
-                    .unwrap();
+                {
+                    tracing::error!(error = %e, "publishing stun address");
+                }
 
                 return;
             }

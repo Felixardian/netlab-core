@@ -182,7 +182,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
                         self.runner_state.region = region;
 
                         self.task.unlink(ctx.actor_ref()).await;
-                        self.task.stop_gracefully().await.unwrap();
+                        let _ = self.task.stop_gracefully().await;
                         self.task
                             .wait_for_shutdown_with_result(|e| {
                                 if let Err(e) = e {

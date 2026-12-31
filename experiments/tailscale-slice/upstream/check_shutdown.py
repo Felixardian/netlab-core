@@ -15,6 +15,7 @@ CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry" 
 PACKAGES = {
     "ts_runtime-0.8.1": "92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476",
     "ts_dataplane-0.8.1": "dac0f737c249d029e498380120bc92e1ccc382acde54adfa868c7b7e528b9102",
+    "ts_derp-0.8.1": "0cfb8eb7cb2a469a55f42f5b2986ee128c8ef35a820bbf463dd3d2fd26d795fd",
     "kameo-0.21.1": "aea00bfc3709c5b95be7c9a93289d0c3ff42cf9a3b77d532387242992705bca7",
 }
 

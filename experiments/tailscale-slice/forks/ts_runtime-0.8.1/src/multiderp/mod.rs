@@ -79,13 +79,12 @@ impl Multiderp {
 
     #[tracing::instrument(skip_all, fields(region_id = %id))]
     async fn ensure_region(&self, slf: &ActorRef<Self>, id: RegionId, region: DerpRegion) {
-        if self
-            .env
-            .lookup_opt::<Uniderp>(Some(Uniderp::name(id)))
-            .await
-            .unwrap()
-            .is_some()
-        {
+        if matches!(
+            self.env
+                .lookup_opt::<Uniderp>(Some(Uniderp::name(id)))
+                .await,
+            Ok(Some(_))
+        ) {
             return;
         }
 
@@ -114,7 +113,8 @@ impl Multiderp {
             return;
         }
 
-        self.env
+        if let Err(e) = self
+            .env
             .scheduler
             .ask(SetTimeout::new(
                 slf.downgrade(),
@@ -122,16 +122,22 @@ impl Multiderp {
                 DebouncedPublish,
             ))
             .await
-            .unwrap();
+        {
+            tracing::error!(error = %e, "scheduling derp map publish");
+            return;
+        }
 
         self.debounce_state.publish_enqueued = true;
     }
 
     async fn do_map_publish(&mut self) {
-        self.env
+        if let Err(e) = self
+            .env
             .publish(DerpTransportMap(Arc::new(self.region_map.clone())))
             .await
-            .unwrap();
+        {
+            tracing::error!(error = %e, "publishing derp transport map");
+        }
 
         self.debounce_state.last_publish = Some(Instant::now());
     }
@@ -256,8 +262,7 @@ impl Message<SendDisco> for Multiderp {
                 },
                 true,
             )
-            .await
-            .unwrap();
+            .await;
 
         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
     }

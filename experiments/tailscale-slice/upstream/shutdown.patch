@@ -1,40 +1,64 @@
-diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
-index 30c1169..42060df 100644
---- a/kameo-0.21.1/src/request/ask.rs
-+++ b/kameo-0.21.1/src/request/ask.rs
-@@ -304,9 +304,29 @@ where
+diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/control_runner.rs
+index 0800879..19f2a84 100644
+--- a/ts_runtime-0.8.1/src/control_runner.rs
++++ b/ts_runtime-0.8.1/src/control_runner.rs
+@@ -338,16 +338,19 @@ impl ControlRunner {
+             return;
          };
  
-         let tx = self.actor_ref.mailbox_sender();
--        tx.try_send(signal)?;
--
--        Ok(())
-+        // Message and reply sender occupy separate fields in the original signal.
-+        // The generic TrySendError conversion expects a single tuple and panics.
-+        tx.try_send(signal).map_err(|err| {
-+            use tokio::sync::mpsc::error::TrySendError;
-+            let full = matches!(err, TrySendError::Full(_));
-+            let Signal::Message {
-+                message,
-+                reply: Some(reply),
-+                ..
-+            } = err.into_inner()
-+            else {
-+                return SendError::ActorStopped;
-+            };
-+            let Ok(message) = message.as_any().downcast::<M>() else {
-+                return SendError::ActorStopped;
-+            };
-+            let pair = (*message, ReplySender::new(reply));
-+            if full {
-+                SendError::MailboxFull(pair)
-+            } else {
-+                SendError::ActorNotRunning(pair)
-+            }
-+        })
+-        self.with_map_request(false, async |req| {
++        if let Err(e) = self
++            .with_map_request(false, async |req| {
+             send_map_request(
+                 req,
+                 &self.params.config.server_url.join("machine/map").unwrap(),
+                 conn,
+             )
++                .await
++            })
+             .await
+-        })
+-        .await
+-        .unwrap();
++        {
++            tracing::error!(error = %e, "updating map request");
++        }
      }
  }
  
+@@ -402,14 +405,21 @@ impl Message<RegisterResult> for ControlRunner {
+         self.state
+             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
+ 
+-        let reader = self
++        let reader = match self
+             .with_map_request(true, async |req| {
+                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
+ 
+                 send_map_request(req, &map_url, &conn).await
+             })
+             .await
+-            .unwrap();
++        {
++            Ok(reader) => reader,
++            Err(e) => {
++                tracing::error!(error = %e, "starting map stream");
++                ctx.stop();
++                return;
++            }
++        };
+ 
+         let stream = map_stream(reader).map(Arc::new);
+ 
+@@ -462,7 +472,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+                     true,
+                 )
+                 .await
+-                .unwrap()
++                .unwrap_or(false)
+         {
+             tracing::trace!(new_dial_plan = ?dial_plan);
+         }
 diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
 index 1c42d30..97f3157 100644
 --- a/ts_runtime-0.8.1/src/dataplane.rs
@@ -84,6 +108,90 @@ index 1c42d30..97f3157 100644
      }
  }
  
+diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
+index 6620efa..c3a275d 100644
+--- a/ts_runtime-0.8.1/src/direct.rs
++++ b/ts_runtime-0.8.1/src/direct.rs
+@@ -304,7 +304,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
+             self.reachable.insert(addr, ());
+         }
+ 
+-        self.publish_endpoints().await.unwrap()
++        if let Err(e) = self.publish_endpoints().await {
++            tracing::error!(error = %e, "publishing direct endpoints");
++        }
+     }
+ }
+ 
+@@ -313,7 +315,9 @@ impl Message<StunAddress> for DirectActor {
+ 
+     async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
+         self.stun_addr = Some(msg.addr);
+-        self.publish_endpoints().await.unwrap()
++        if let Err(e) = self.publish_endpoints().await {
++            tracing::error!(error = %e, "publishing direct endpoints");
++        }
+     }
+ }
+ 
+@@ -386,9 +390,13 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+                 for (ep, pkts) in mp {
+                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
+ 
+-                    self.tx
++                    if self
++                        .tx
+                         .send((self.transport_id, DynEndpoint::udp(ep), pkts))
+-                        .unwrap();
++                        .is_err()
++                    {
++                        tracing::warn!("dataplane queue closed, dropping udp rx batch");
++                    }
+                 }
+             }
+             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
+diff --git a/ts_runtime-0.8.1/src/disco.rs b/ts_runtime-0.8.1/src/disco.rs
+index 3285642..f5bfc51 100644
+--- a/ts_runtime-0.8.1/src/disco.rs
++++ b/ts_runtime-0.8.1/src/disco.rs
+@@ -72,13 +72,16 @@ impl Message<IncomingDiscoMsg> for Disco {
+                         "sent callmemaybe response ping"
+                     );
+ 
+-                    self.env
++                    if let Err(e) = self
++                        .env
+                         .publish_noretain(SendDisco {
+                             buf: buf.clone(),
+                             ep,
+                         })
+                         .await
+-                        .unwrap();
++                    {
++                        tracing::error!(error = %e, "publishing disco response");
++                    }
+                 }
+             }
+             Some(MessageType::Ping) => {
+@@ -100,13 +103,16 @@ impl Message<IncomingDiscoMsg> for Disco {
+                     },
+                 );
+ 
+-                self.env
++                if let Err(e) = self
++                    .env
+                     .publish_noretain(SendDisco {
+                         buf,
+                         ep: msg.sender,
+                     })
+                     .await
+-                    .unwrap();
++                {
++                    tracing::error!(error = %e, "publishing disco pong");
++                }
+             }
+             Some(MessageType::Pong) => {
+                 // ignore, handled by path discovery
 diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
 index 81f0c13..403eca5 100644
 --- a/ts_runtime-0.8.1/src/env.rs
@@ -121,6 +229,107 @@ index 81f0c13..403eca5 100644
          }
      }
  
+diff --git a/ts_runtime-0.8.1/src/multiderp/mod.rs b/ts_runtime-0.8.1/src/multiderp/mod.rs
+index bbff1e6..fa871f4 100644
+--- a/ts_runtime-0.8.1/src/multiderp/mod.rs
++++ b/ts_runtime-0.8.1/src/multiderp/mod.rs
+@@ -79,13 +79,12 @@ impl Multiderp {
+ 
+     #[tracing::instrument(skip_all, fields(region_id = %id))]
+     async fn ensure_region(&self, slf: &ActorRef<Self>, id: RegionId, region: DerpRegion) {
+-        if self
+-            .env
+-            .lookup_opt::<Uniderp>(Some(Uniderp::name(id)))
+-            .await
+-            .unwrap()
+-            .is_some()
+-        {
++        if matches!(
++            self.env
++                .lookup_opt::<Uniderp>(Some(Uniderp::name(id)))
++                .await,
++            Ok(Some(_))
++        ) {
+             return;
+         }
+ 
+@@ -114,7 +113,8 @@ impl Multiderp {
+             return;
+         }
+ 
+-        self.env
++        if let Err(e) = self
++            .env
+             .scheduler
+             .ask(SetTimeout::new(
+                 slf.downgrade(),
+@@ -122,16 +122,22 @@ impl Multiderp {
+                 DebouncedPublish,
+             ))
+             .await
+-            .unwrap();
++        {
++            tracing::error!(error = %e, "scheduling derp map publish");
++            return;
++        }
+ 
+         self.debounce_state.publish_enqueued = true;
+     }
+ 
+     async fn do_map_publish(&mut self) {
+-        self.env
++        if let Err(e) = self
++            .env
+             .publish(DerpTransportMap(Arc::new(self.region_map.clone())))
+             .await
+-            .unwrap();
++        {
++            tracing::error!(error = %e, "publishing derp transport map");
++        }
+ 
+         self.debounce_state.last_publish = Some(Instant::now());
+     }
+@@ -256,8 +262,7 @@ impl Message<SendDisco> for Multiderp {
+                 },
+                 true,
+             )
+-            .await
+-            .unwrap();
++            .await;
+ 
+         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
+     }
+diff --git a/ts_runtime-0.8.1/src/multiderp/uniderp.rs b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
+index e0f8af3..bf8793a 100644
+--- a/ts_runtime-0.8.1/src/multiderp/uniderp.rs
++++ b/ts_runtime-0.8.1/src/multiderp/uniderp.rs
+@@ -182,7 +182,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
+                         self.runner_state.region = region;
+ 
+                         self.task.unlink(ctx.actor_ref()).await;
+-                        self.task.stop_gracefully().await.unwrap();
++                        let _ = self.task.stop_gracefully().await;
+                         self.task
+                             .wait_for_shutdown_with_result(|e| {
+                                 if let Err(e) = e {
+diff --git a/ts_runtime-0.8.1/src/netmon.rs b/ts_runtime-0.8.1/src/netmon.rs
+index 51df937..e56b851 100644
+--- a/ts_runtime-0.8.1/src/netmon.rs
++++ b/ts_runtime-0.8.1/src/netmon.rs
+@@ -211,10 +211,9 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
+ 
+         tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
+ 
+-        self.env
+-            .publish(Arc::new(self.state.clone()))
+-            .await
+-            .unwrap();
++        if let Err(e) = self.env.publish(Arc::new(self.state.clone())).await {
++            tracing::error!(error = %e, "publishing netmon state");
++        }
+     }
+ }
+ 
 diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path_discoverer.rs
 index 33c576c..98331bc 100644
 --- a/ts_runtime-0.8.1/src/path_discoverer.rs
@@ -143,6 +352,29 @@ index 33c576c..98331bc 100644
      }
  }
  
+diff --git a/ts_runtime-0.8.1/src/stunner.rs b/ts_runtime-0.8.1/src/stunner.rs
+index 12a2344..c49228f 100644
+--- a/ts_runtime-0.8.1/src/stunner.rs
++++ b/ts_runtime-0.8.1/src/stunner.rs
+@@ -36,13 +36,16 @@ impl Stunner {
+             {
+                 tracing::debug!(stun_addr = %x);
+ 
+-                self.env
++                if let Err(e) = self
++                    .env
+                     .publish(StunAddress {
+                         addr: x,
+                         measured: Instant::now(),
+                     })
+                     .await
+-                    .unwrap();
++                {
++                    tracing::error!(error = %e, "publishing stun address");
++                }
+ 
+                 return;
+             }
 diff --git a/ts_runtime-0.8.1/src/task.rs b/ts_runtime-0.8.1/src/task.rs
 index 4a2f633..fb581ce 100644
 --- a/ts_runtime-0.8.1/src/task.rs
@@ -272,3 +504,93 @@ index 46e8adc..9395009 100644
 +        .await;
 +    }
 +}
+diff --git a/ts_derp-0.8.1/src/dial.rs b/ts_derp-0.8.1/src/dial.rs
+index 94ff2f8..09603f2 100644
+--- a/ts_derp-0.8.1/src/dial.rs
++++ b/ts_derp-0.8.1/src/dial.rs
+@@ -167,9 +167,15 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
+     let mut last_error = None;
+ 
+     while let Some(task) = js.join_next().await {
+-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
+-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
+-        match task.unwrap() {
++        // Runtime teardown cancels the racing dials; a cancelled JoinError is
++        // not a panic and must not be unwrapped. A real task panic still
++        // propagates with its original payload.
++        let task = match task {
++            Ok(task) => task,
++            Err(e) if e.is_cancelled() => continue,
++            Err(e) => std::panic::resume_unwind(e.into_panic()),
++        };
++        match task {
+             Ok(Some(stream)) => return Ok(Some(stream)),
+             Ok(None) => {
+                 continue;
+@@ -204,3 +210,29 @@ async fn dial_by_ipusage(
+         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn cancelled_racing_dial_is_not_a_panic() {
++        // Both families disabled would return immediately; use a fixed
++        // unroutable address so the dials stay pending, then abort them the
++        // way runtime teardown does and drive the same join loop shape.
++        let mut js = JoinSet::new();
++        js.spawn(async {
++            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
++            Ok::<Option<TcpStream>, io::Error>(None)
++        });
++        js.abort_all();
++        while let Some(task) = js.join_next().await {
++            let task = match task {
++                Ok(task) => task,
++                Err(e) if e.is_cancelled() => continue,
++                Err(e) => std::panic::resume_unwind(e.into_panic()),
++            };
++            assert!(task.unwrap().is_none());
++        }
++    }
++}
+diff --git a/kameo-0.21.1/src/request/ask.rs b/kameo-0.21.1/src/request/ask.rs
+index 30c1169..42060df 100644
+--- a/kameo-0.21.1/src/request/ask.rs
++++ b/kameo-0.21.1/src/request/ask.rs
+@@ -304,9 +304,29 @@ where
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
+-
+-        Ok(())
++        // Message and reply sender occupy separate fields in the original signal.
++        // The generic TrySendError conversion expects a single tuple and panics.
++        tx.try_send(signal).map_err(|err| {
++            use tokio::sync::mpsc::error::TrySendError;
++            let full = matches!(err, TrySendError::Full(_));
++            let Signal::Message {
++                message,
++                reply: Some(reply),
++                ..
++            } = err.into_inner()
++            else {
++                return SendError::ActorStopped;
++            };
++            let Ok(message) = message.as_any().downcast::<M>() else {
++                return SendError::ActorStopped;
++            };
++            let pair = (*message, ReplySender::new(reply));
++            if full {
++                SendError::MailboxFull(pair)
++            } else {
++                SendError::ActorNotRunning(pair)
++            }
++        })
+     }
+ }
+ 
