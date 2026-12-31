@@ -33,6 +33,26 @@
          }
      }
  
+--- a/ts_runtime-0.8.1/src/path_discoverer.rs
++++ b/ts_runtime-0.8.1/src/path_discoverer.rs
+@@ -101,10 +101,15 @@ impl kameo::Actor for PathDiscoverer {
+ 
+ impl PathDiscoverer {
+     async fn publish_best_paths(&self) {
+-        self.env
++        // Teardown can stop the retained bus before on_stop publishes the
++        // cleared paths; a gone bus must not panic the stopping actor.
++        if let Err(e) = self
++            .env
+             .publish(BestPaths(Arc::new(self.best_paths.clone())))
+             .await
+-            .unwrap();
++        {
++            tracing::error!(error = %e, "publishing best paths");
++        }
+     }
+ }
+ 
 --- a/kameo-0.21.1/src/request/ask.rs
 +++ b/kameo-0.21.1/src/request/ask.rs
 @@ -304,9 +304,29 @@
