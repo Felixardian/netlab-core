@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "netlab-peer-state"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Pure peer lifecycle state machine for a Tailscale node (experiment)"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
