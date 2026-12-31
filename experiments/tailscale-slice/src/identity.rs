@@ -1,12 +1,17 @@
 //! Opt-in persistent identity for the isolated experiment. Keep this lease alive
 //! until its Device stops. Authorization and Disco keys never survive a restart.
-//! The host supplies a stable, per-directory wrapping key from protected storage.
+//! See StorageOptions for desktop and Android persistence policy.
 //! This module never reads the environment or contacts a control server.
+mod crypto;
+mod format;
 mod store;
+#[cfg(not(target_os = "android"))]
+pub use crypto::LocalCipher;
+pub use crypto::{CryptoError, CryptoResult, StorageCrypto};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use store::Store;
 use tailscale::{
     Config, NodeInfo,
@@ -21,6 +26,11 @@ pub enum Error {
     Missing,
     UnsafePath,
     InvalidState,
+    UnsupportedVersion(u8),
+    ProtectionMismatch,
+    CryptoRequired,
+    Crypto(CryptoError),
+    Closed,
     Io,
     NeedsAuthorization,
     WrongNode,
@@ -55,22 +65,84 @@ enum Phase {
 }
 
 pub struct Identity {
-    store: Store,
+    store: Option<Store>,
     // A failed write poisons the lease until the host closes it and recovers.
     record: Option<Record>,
     phase: Phase,
 }
 
-impl Identity {
-    /// Explicit enrollment only. A missing or unreadable snapshot on restart
-    /// must never silently turn into a new identity.
-    pub fn create(path: &Path, wrapping_key: &[u8; 32]) -> Result<Self> {
-        let store = Store::open(path, wrapping_key, true)?;
-        match store.recover() {
-            Err(Error::Missing) => (),
-            Ok(_) => return Err(Error::Exists),
-            Err(err) => return Err(err),
+/// Storage-only projection of sing-box options. The host supplies a trusted private
+/// base directory, never shared with a production node. Relative paths use that base.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageOptions {
+    #[serde(rename = "state_directory", alias = "state_dir")]
+    pub state_dir: PathBuf,
+    pub ephemeral: bool,
+}
+
+impl StorageOptions {
+    /// Explicit enrollment. Without a provider desktop Unix writes **plaintext**.
+    /// On Android persistent storage always requires a host provider.
+    pub fn create(&self, base: &Path, crypto: Option<Box<dyn StorageCrypto>>) -> Result<Identity> {
+        self.open(base, crypto, true)
+    }
+
+    /// Restart never enrolls a missing persistent identity. An ephemeral session
+    /// starts fresh on every invocation, without consulting the path or provider.
+    pub fn resume(&self, base: &Path, crypto: Option<Box<dyn StorageCrypto>>) -> Result<Identity> {
+        self.open(base, crypto, false)
+    }
+
+    fn open(
+        &self,
+        base: &Path,
+        crypto: Option<Box<dyn StorageCrypto>>,
+        create: bool,
+    ) -> Result<Identity> {
+        if self.ephemeral {
+            return Identity::fresh(None);
         }
+        let path = if self.state_dir.as_os_str().is_empty() {
+            Path::new("tailscale")
+        } else {
+            &self.state_dir
+        };
+        let store = Store::open(base, path, crypto, create)?;
+        match store.recover(create) {
+            Err(Error::Missing) if create => Identity::fresh(Some(store)),
+            Ok(_) if create => Err(Error::Exists),
+            Ok(record) => Ok(Identity {
+                store: Some(store),
+                record: Some(record),
+                phase: Phase::Offline,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Identity {
+    /// Compatibility API for hosts using the original encrypted format.
+    #[cfg(not(target_os = "android"))]
+    pub fn create(path: &Path, material: &[u8; 32]) -> Result<Self> {
+        StorageOptions {
+            state_dir: path.into(),
+            ephemeral: false,
+        }
+        .create(Path::new("."), Some(Box::new(LocalCipher::new(material))))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn resume(path: &Path, material: &[u8; 32]) -> Result<Self> {
+        StorageOptions {
+            state_dir: path.into(),
+            ephemeral: false,
+        }
+        .resume(Path::new("."), Some(Box::new(LocalCipher::new(material))))
+    }
+
+    fn fresh(store: Option<Store>) -> Result<Self> {
         let mut id = Self {
             store,
             record: None,
@@ -83,22 +155,21 @@ impl Identity {
         Ok(id)
     }
 
-    pub fn resume(path: &Path, wrapping_key: &[u8; 32]) -> Result<Self> {
-        let store = Store::open(path, wrapping_key, false)?;
-        let record = Some(store.recover()?);
-        Ok(Self {
-            store,
-            record,
-            phase: Phase::Offline,
-        })
-    }
-
     fn commit(&mut self, next: Record) -> Result<()> {
         self.record = None;
-        self.store.stage(&next)?;
-        self.store.publish()?;
+        if let Some(store) = &self.store {
+            store.commit(&next)?;
+        }
         self.record = Some(next);
         Ok(())
+    }
+
+    fn unavailable(&self) -> Error {
+        if self.store.is_none() {
+            Error::Closed
+        } else {
+            Error::Io
+        }
     }
 
     fn current(&self) -> Result<(&PersistState, Option<Timestamp>)> {
@@ -106,12 +177,12 @@ impl Identity {
             Some(Record::Current { keys, expiry }) => Ok((keys, *expiry)),
             Some(Record::Expired { .. }) => Err(Error::Expired),
             Some(Record::Revoked) => Err(Error::Revoked),
-            None => Err(Error::Io),
+            None => Err(self.unavailable()),
         }
     }
 
     fn expire(&mut self) -> Result<()> {
-        self.stop();
+        self.phase = Phase::Offline;
         let (keys, _) = self.current()?;
         self.commit(Record::Expired {
             machine: keys.machine_key.clone(),
@@ -130,7 +201,8 @@ impl Identity {
     /// Only for joining. A config is not proof of authorization.
     pub fn begin(&mut self) -> Result<Config> {
         self.check_time(Timestamp::now())?;
-        let config = Config::from(self.current()?.0.clone());
+        let mut config = Config::from(self.current()?.0.clone());
+        config.ephemeral = self.store.is_none();
         self.phase = Phase::Registering;
         Ok(config)
     }
@@ -142,7 +214,7 @@ impl Identity {
         if self.phase != Phase::Registering {
             return Err(Error::NeedsAuthorization);
         }
-        self.stop();
+        self.phase = Phase::Offline;
         if !reply.error.is_empty() {
             return Err(Error::NeedsAuthorization);
         }
@@ -171,7 +243,7 @@ impl Identity {
         if !matches!(self.phase, Phase::WaitingForMap | Phase::Online) {
             return Err(Error::NeedsAuthorization);
         }
-        self.stop();
+        self.phase = Phase::Offline;
         let (keys, old_expiry) = self.current()?;
         if node != keys.node_key.import().public {
             return Err(Error::WrongNode);
@@ -199,15 +271,20 @@ impl Identity {
         Ok(self.current()?.1)
     }
 
-    /// Ordinary disconnect. The durable identity is deliberately retained.
+    /// Disconnect. A persistent lease can reconnect. Ephemeral stop is final:
+    /// drop the upstream zeroizing material now, even if the handle survives.
+    /// The caller must also stop Device and drop all returned Config copies.
     pub fn stop(&mut self) {
         self.phase = Phase::Offline;
+        if self.store.is_none() {
+            self.record = None;
+        }
     }
 
     /// Explicit reauthorization after expiry. The replacement node needs a
     /// new authorization and self map. Revocation cannot be undone this way.
     pub fn rotate_expired_node(&mut self) -> Result<()> {
-        self.stop();
+        self.phase = Phase::Offline;
         match &self.record {
             Some(Record::Expired {
                 machine,
@@ -221,7 +298,7 @@ impl Identity {
                 expiry: None,
             }),
             Some(Record::Revoked) => Err(Error::Revoked),
-            None => Err(Error::Io),
+            None => Err(self.unavailable()),
             _ => Err(Error::NotExpired),
         }
     }
@@ -229,14 +306,21 @@ impl Identity {
     /// Call only for a confirmed revocation or deliberate local identity removal.
     /// This tombstone is local evidence only. It does not expire a remote node.
     pub fn revoke(&mut self) -> Result<()> {
-        self.stop();
+        self.phase = Phase::Offline;
         match self.record {
-            None => Err(Error::Io),
+            None => Err(self.unavailable()),
             Some(Record::Revoked) => Ok(()),
             _ => self.commit(Record::Revoked),
         }
     }
 }
 
-#[cfg(test)]
+impl Drop for Identity {
+    fn drop(&mut self) {
+        // Release material before the directory lease, including unwinding.
+        self.record = None;
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
 mod tests;

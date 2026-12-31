@@ -60,6 +60,8 @@ ts_netcheck = "=0.8.1"
 [target.'cfg(unix)'.dependencies]
 jni = "0.21.1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+crc = "3"
+serde = { version = "1", features = ["derive"] }
 rustix = { version = "1", features = ["fs", "process"] }
 zeroize = "1"
 

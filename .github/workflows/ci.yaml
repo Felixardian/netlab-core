@@ -150,7 +150,7 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --all-targets -- -D warnings
-      - run: "cargo test --offline --locked --lib -- node:: probe::"
+      - run: "cargo test --offline --locked --all-targets"
   clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
