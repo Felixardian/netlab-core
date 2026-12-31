@@ -8,11 +8,24 @@ use ts_control_serde::{HostInfo, RegisterRequest, RegisterResponse};
 use ts_http_util::{ClientExt, ResponseExt};
 
 pub async fn expire(cfg: &Config) -> Result<&'static str> {
+    expire_with_underlay(cfg, &slice_underlay::Underlay::default()).await
+}
+
+pub async fn expire_with_underlay(
+    cfg: &Config,
+    network: &slice_underlay::Underlay,
+) -> Result<&'static str> {
     let keys = NodeState::from(&cfg.key_state);
     let base = &cfg.control_server_url;
-    let conn = ts_control::connect(base, &keys.machine_keys)
+    let conn = ts_control::connect_with_underlay(network, base, &keys.machine_keys)
         .await
-        .map_err(|_| "logout-connect")?;
+        .map_err(|error| {
+            if error.protection_failed() {
+                "logout-protect"
+            } else {
+                "logout-connect"
+            }
+        })?;
     let req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: keys.node_keys.public,

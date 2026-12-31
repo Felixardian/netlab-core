@@ -31,12 +31,27 @@ pub struct Client<Io> {
 
 /// Establish and upgrade a http connection to the derp region.
 #[tracing::instrument(skip_all, err)]
+#[cfg(test)]
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
+    connect_with_underlay(&slice_underlay::Underlay::default(), region).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn connect_with_underlay<'c>(
+    network: &slice_underlay::Underlay,
+    region: impl IntoIterator<Item = &'c ServerConnInfo>,
+) -> Result<Option<DefaultIo>, Error> {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(|e| {
+            if e == crate::dial::Error::Protect {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
+            } else {
+                std::io::Error::other(e)
+            }
+        })?
     else {
         return Ok(None);
     };
@@ -228,9 +243,21 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
-        })?;
+        Self::connect_with_underlay(&slice_underlay::Underlay::default(), region, node_keypair)
+            .await
+    }
+
+    /// Use the per-device network for every connection attempt.
+    pub async fn connect_with_underlay<'c>(
+        network: &slice_underlay::Underlay,
+        region: impl IntoIterator<Item = &'c ServerConnInfo>,
+        node_keypair: &NodeKeyPair,
+    ) -> Result<Self, Error> {
+        let conn = connect_with_underlay(network, region)
+            .await?
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
+            })?;
 
         Client::handshake(conn, node_keypair).await
     }

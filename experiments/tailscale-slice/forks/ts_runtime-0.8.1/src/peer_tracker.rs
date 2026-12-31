@@ -67,6 +67,7 @@ impl kameo::Actor for PeerTracker {
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<slice_underlay::NetworkState>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
@@ -347,6 +348,32 @@ impl PeerTracker {
                     reply.send(self.get_route(ip.into()));
                 }
             }
+        }
+    }
+}
+
+// Keep control's authoritative records. Recompute consumers' derived state
+// after invalidation, even if the next map update contains no peer delta.
+impl Message<slice_underlay::NetworkState> for PeerTracker {
+    type Reply = ();
+    async fn handle(&mut self, state: slice_underlay::NetworkState, _: &mut Context<Self, ()>) {
+        if self.env.network.state() != state {
+            return;
+        }
+        let upserts = self
+            .env
+            .kv_store()
+            .Peers
+            .with_iter(KV_OWNER, |it| it.map(|(id, _)| *id).collect());
+        if let Err(e) = self
+            .env
+            .publish(Arc::new(PeerState {
+                upserts,
+                deletions: Default::default(),
+            }))
+            .await
+        {
+            tracing::error!(error=%e, "refreshing peer state");
         }
     }
 }

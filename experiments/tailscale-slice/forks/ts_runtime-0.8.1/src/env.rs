@@ -22,6 +22,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Env {
+    pub network: slice_underlay::Underlay,
     pub bus: ActorRef<RetainedBus>,
     pub scheduler: ActorRef<Scheduler>,
     pub registry: ActorRef<Registry>,
@@ -35,6 +36,7 @@ impl Env {
     pub fn new(keys: ts_keys::NodeState) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
+            network: Default::default(),
             bus: RetainedBus::spawn_default(),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
@@ -203,13 +205,15 @@ impl Env {
             }
 
             tracing::trace!("in ask: actor not available, wait until register");
-            let next = self.registry
+            let next = self
+                .registry
                 .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
                 .await
                 .with_actor_info(&self.registry)?;
             // A dead registration can outlive its receiver. Do not retry it forever.
             if !next.is_some_and(|actor| actor.is_alive() && actor.upgrade().is_some()) {
-                return Err(SendError::<M, ()>::ActorNotRunning(msg)).with_actor_info(&self.registry);
+                return Err(SendError::<M, ()>::ActorNotRunning(msg))
+                    .with_actor_info(&self.registry);
             }
         }
     }

@@ -1,7 +1,13 @@
 //! Shared offline probe. No auth or control-plane entry point is exported over JNI.
 #[cfg(unix)]
+pub mod android;
+pub mod cleanup;
+#[cfg(unix)]
 pub mod identity;
 pub mod probe;
+pub use netmon::{NetworkEvent, NetworkEventSource, ProtectHook, Underlay};
+pub use slice_underlay as netmon;
+pub use tailscale::Device;
 
 use std::net::Ipv4Addr;
 use tokio::time::{Duration, timeout};

@@ -7,10 +7,10 @@ import android.os.ParcelFileDescriptor;
 import java.io.IOException;
 import java.net.InetAddress;
 
-// Compile-only contract. Not included in the offline APK or connected to Device.
+// Host callback example. The selector and Device lifecycle belong to the embedding app.
 // One instance per VPN service. The host publishes serialized, complete snapshots
 // of its selected non-VPN network. A negative/zero generation never authorizes I/O.
-public final class AndroidUnderlay {
+public final class AndroidUnderlay implements UnderlayBridge.Host {
     private static final class Snapshot {
         final long epoch;
         final Network network;

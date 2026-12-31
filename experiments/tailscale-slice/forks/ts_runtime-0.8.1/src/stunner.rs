@@ -20,25 +20,33 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 pub struct Stunner {
     env: Env,
     servers: Vec<SocketAddr>,
+    server_epoch: u64,
 }
 
 impl Stunner {
     #[tracing::instrument(skip_all, fields(n_server = self.servers.len()), level = "trace")]
     async fn try_stun(&self) {
+        let state = self.env.network.state();
+        if !state.online || self.server_epoch != state.epoch {
+            return;
+        }
         if self.servers.is_empty() {
             tracing::debug!("skipping stun, servers not populated yet");
             return;
         }
 
         for &server in &self.servers {
-            if let Ok(Some(x)) =
-                tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
-            {
+            if let Ok(Some(x)) = tokio::select! {
+                biased;
+                _ = self.env.network.invalidated(state.epoch) => return,
+                r = tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)) => r,
+            } {
                 tracing::debug!(stun_addr = %x);
 
                 if let Err(e) = self
                     .env
                     .publish(StunAddress {
+                        epoch: state.epoch,
                         addr: x,
                         measured: Instant::now(),
                     })
@@ -70,6 +78,7 @@ impl Stunner {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct StunAddress {
+    pub epoch: u64,
     pub addr: SocketAddr,
     pub measured: Instant,
 }
@@ -82,6 +91,7 @@ impl kameo::Actor for Stunner {
     type Error = crate::Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        env.subscribe::<slice_underlay::NetworkState>(&slf).await?;
         env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
         env.scheduler
@@ -100,6 +110,7 @@ impl kameo::Actor for Stunner {
         Ok(Self {
             env,
             servers: vec![],
+            server_epoch: 0,
         })
     }
 }
@@ -130,8 +141,28 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
             _ => {}
         }
 
+        self.rebuild(false).await;
+    }
+}
+
+impl Message<slice_underlay::NetworkState> for Stunner {
+    type Reply = ();
+    async fn handle(&mut self, state: slice_underlay::NetworkState, _: &mut Context<Self, ()>) {
+        if self.env.network.state() == state {
+            self.rebuild(true).await;
+        }
+    }
+}
+
+impl Stunner {
+    async fn rebuild(&mut self, force: bool) {
+        let state = self.env.network.state();
+        self.server_epoch = state.epoch;
         let was_empty = self.servers.is_empty();
         self.servers.clear();
+        if !state.online {
+            return;
+        }
 
         let mut use_dns = Vec::new();
         self.env
@@ -157,10 +188,13 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
 
         // Loop over these servers separately since we can't hold a kv store iterator over an await point.
         for host in use_dns {
-            let addr = tokio::net::lookup_host(host)
+            let addr = self
+                .env
+                .network
+                .resolve(&host.0, host.1)
                 .await
                 .ok()
-                .and_then(|mut x| x.next());
+                .and_then(|x| x.into_iter().next());
 
             let Some(addr) = addr else {
                 continue;
@@ -172,7 +206,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
 
         tracing::debug!(n_server = self.servers.len(), "updated stun servers");
 
-        if was_empty && !self.servers.is_empty() {
+        if (force || was_empty) && !self.servers.is_empty() {
             tracing::trace!("stun server set became populated, trying stun now");
             self.try_stun().await;
         }

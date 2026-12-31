@@ -1,6 +1,6 @@
 # 可复现的关闭修复
 
-仅 `experiments/tailscale-slice/Cargo.toml` 使用四个本地路径覆盖。保持发布版本、实验对外接口和默认特性。主工作区不使用这些 fork。四个目录由对应 crates.io 归档中的 `src/**`、规范化后的 `Cargo.toml` 和编译需要的 `README.md` 组成。排除发布元数据、原始清单和包内锁文件。未修改 Cargo 注册表缓存。
+第 128 批的四个路径覆盖仅在 `experiments/tailscale-slice/Cargo.toml` 生效。保持发布版本、实验对外接口和默认特性。主工作区不使用这些 fork。四个目录由对应 crates.io 归档中的 `src/**`、规范化后的 `Cargo.toml` 和编译需要的 `README.md` 组成。排除发布元数据、原始清单和包内锁文件。未修改 Cargo 注册表缓存。
 
 | 包 | 发布归档 SHA-256 | 变更说明 |
 |---|---|---|
@@ -19,3 +19,13 @@ ts_runtime、ts_dataplane 与 ts_derp 遵循 BSD-3-Clause，见 [LICENSE](../ups
 - ts_runtime 的路径探测在发布失败时终止本轮，发送成功后才写入在途表。注册表使用真实的弱引用类型，已停止的目标不会被复用。网络监视器注册、UDP 收包、控制面地址构造、事务提交及发现包解析遇错分别返回、记录或停止受监督组件。单区 DERP 的队列关闭和空闲重连分开处理。
 - ts_dataplane 接收分支只处理实际收到的批次。ts_derp 将空连接、拨号和帧错误交还调用方。任务和拨号竞速只在确有 panic 载荷时传播，取消由正常关闭路径处理。
 - 发布包重建、依赖选择和原版对照使用 `upstream/check_shutdown.py`。三个 ts 包的独立单测使用 `upstream/check_forks.py`。路径相对于实验根目录。
+
+## 第 131 批网络桥
+
+本实验沿用上表四个包，增加同版本 `tailscale`、`ts_control`、`ts_netcheck` 三个本地包（BSD-3-Clause，许可同上）。发布包 SHA-256 固定在 `upstream/check_shutdown.py`。先应用 `shutdown.patch`，接着应用 `android.patch`。执行 `python3 -B upstream/check_shutdown.py --verify-only` 可核对七个源码目录和依赖选择。
+
+- `tailscale` 提供按实例构造及启动错误，在 `ts_runtime` 的 Env 传入同一个 Underlay。
+- `ts_control` 为计划地址、按名拨号和独立 HTTPS 请求传递保护策略。保留原有 TLS 验证和升级过程。
+- `ts_netcheck` 为区域测速任务传递同一个实例。`ts_derp` 在每个 IPv4 / IPv6 竞速候选处执行保护。
+- `ts_runtime` 让直连、STUN、中继与 peer 响应宿主快照。原四个包的关闭回归仍由原脚本检查。
+- 桥本身位于 `bridge/`，通过只读路径依赖复用 `experiments/portmap`。实验主清单以外的工作区不使用这些覆盖。

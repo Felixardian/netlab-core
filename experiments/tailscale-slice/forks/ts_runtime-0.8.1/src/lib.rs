@@ -48,6 +48,8 @@ pub struct Runtime {
 /// Configuration for starting a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Network shared by this runtime only.
+    pub network: slice_underlay::Underlay,
     /// The control configuration to use.
     pub control_config: ts_control::Config,
     /// The auth key to use to connect to the control server.
@@ -61,8 +63,9 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let mut env = Env::new(config.keys);
 
+        env.network = config.network;
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
         env.registry.link(&slf).await;
@@ -104,7 +107,9 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        if let Some(mon) = ts_netmon::platform_mon() {
+        if !env.network.managed()
+            && let Some(mon) = ts_netmon::platform_mon()
+        {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
                 .spawn()
                 .await;

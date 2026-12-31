@@ -1,11 +1,11 @@
 //! Logic for connecting to a derp server.
 
 use core::net::{IpAddr, SocketAddr};
+use slice_underlay::GuardedTcp as TcpStream;
 use std::io;
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     task::JoinSet,
 };
 use ts_tls_util::ServerName;
@@ -15,6 +15,9 @@ use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
 /// Error that may occur while dialing a derp server.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    /// Permission was denied before any connection could be attempted.
+    #[error("socket protection failed")]
+    Protect,
     /// IO error occurred.
     #[error("io error occurred")]
     Io,
@@ -25,8 +28,12 @@ pub enum Error {
 }
 
 impl From<io::Error> for Error {
-    fn from(_: io::Error) -> Self {
-        Error::Io
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            Error::Protect
+        } else {
+            Error::Io
+        }
     }
 }
 
@@ -49,7 +56,22 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp(servers).await else {
+    dial_region_tls_with_underlay(&slice_underlay::Underlay::default(), servers).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn dial_region_tls_with_underlay<'c, I: IntoIterator<Item = &'c ServerConnInfo>>(
+    network: &slice_underlay::Underlay,
+    servers: I,
+) -> Result<
+    Option<(
+        impl AsyncRead + AsyncWrite + Unpin + Send + 'static + use<I>,
+        &'c ServerConnInfo,
+        SocketAddr,
+    )>,
+    Error,
+> {
+    let Some((conn, server)) = dial_region_tcp_with_underlay(network, servers).await? else {
         return Ok(None);
     };
     let remote_addr = conn.peer_addr()?;
@@ -99,6 +121,18 @@ pub async fn dial_region_tls<'c>(
 pub async fn dial_region_tcp<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Option<(TcpStream, &'c ServerConnInfo)> {
+    dial_region_tcp_with_underlay(&slice_underlay::Underlay::default(), servers)
+        .await
+        .inspect_err(|e| tracing::error!(error=%e,"DERP dial failed"))
+        .ok()
+        .flatten()
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn dial_region_tcp_with_underlay<'c>(
+    network: &slice_underlay::Underlay,
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+) -> Result<Option<(TcpStream, &'c ServerConnInfo)>, Error> {
     for server in servers {
         if server.stun_only {
             tracing::trace!(%server.hostname, "server is stun only, skip");
@@ -119,14 +153,15 @@ pub async fn dial_region_tcp<'c>(
 
         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
 
-        match dial_server(server).await {
+        match dial_server_with_underlay(network, server).await {
+            Err(Error::Protect) => return Err(Error::Protect),
             Ok(Some(conn)) => {
                 tracing::trace!(
                     remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
                     %server.hostname,
                     "derp tcp dial ok",
                 );
-                return Some((conn, server));
+                return Ok(Some((conn, server)));
             }
             Ok(None) => {
                 continue;
@@ -138,7 +173,7 @@ pub async fn dial_region_tcp<'c>(
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Attempt a TCP connection to a single server.
@@ -148,17 +183,27 @@ pub async fn dial_region_tcp<'c>(
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
 pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
+    dial_server_with_underlay(&slice_underlay::Underlay::default(), server).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn dial_server_with_underlay(
+    network: &slice_underlay::Underlay,
+    server: &ServerConnInfo,
+) -> Result<Option<TcpStream>, Error> {
     let mut js = JoinSet::new();
 
     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
     //  the ipv4 sample in this case.
 
     js.spawn(dial_by_ipusage(
+        network.clone(),
         server.ipv4,
         server.hostname.clone(),
         server.https_port,
     ));
     js.spawn(dial_by_ipusage(
+        network.clone(),
         server.ipv6,
         server.hostname.clone(),
         server.https_port,
@@ -186,6 +231,9 @@ async fn first_connected(
                 continue;
             }
             Err(e) => {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    return Err(Error::Protect);
+                }
                 last_error = Some(e);
                 continue;
             }
@@ -201,6 +249,7 @@ async fn first_connected(
 
 #[tracing::instrument(skip_all, level = "trace")]
 async fn dial_by_ipusage(
+    network: slice_underlay::Underlay,
     ip: IpUsage<impl Into<IpAddr>>,
     hostname: String,
     port: u16,
@@ -210,9 +259,9 @@ async fn dial_by_ipusage(
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
 
-            TcpStream::connect((ip, port)).await.map(Some)
+            network.connect_addr((ip, port).into()).await.map(Some)
         }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        IpUsage::UseDns => network.connect(&hostname, port).await.map(Some),
     }
 }
 
