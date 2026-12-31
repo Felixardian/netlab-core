@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "netlab-subnet-router"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Pure logic for subnet-router route selection and lookup (experiment)"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
