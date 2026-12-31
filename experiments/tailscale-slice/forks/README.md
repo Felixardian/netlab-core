@@ -4,7 +4,7 @@
 
 | 包 | 发布归档 SHA-256 | 变更说明 |
 |---|---|---|
-| [ts_runtime 0.8.1](https://crates.io/crates/ts_runtime/0.8.1) | `92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476` | `src/env.rs` 的 `Env::ask` 分开处理注册表错误与内部转发错误，等待时拒绝已经失效的注册；`src/path_discoverer.rs` 发布最佳路径失败只记日志，析构时总线已停不再 panic（第 122 批） |
+| [ts_runtime 0.8.1](https://crates.io/crates/ts_runtime/0.8.1) | `92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476` | `src/env.rs` 的 `Env::ask` 分开处理注册表错误与内部转发错误，等待时拒绝已经失效的注册；`src/path_discoverer.rs` 发布最佳路径失败只记日志，析构时总线已停不再 panic（第 122 批）；`src/task.rs` 的 `on_stop` 区分 worker 取消与 panic，运行时析构先取消挂起 worker 不再重抛，真实 panic 保留；`src/dataplane.rs` 三条 publish（disco/stun/active peers）失败只记日志（第 123 批） |
 | [kameo 0.21.1](https://crates.io/crates/kameo/0.21.1) | `aea00bfc3709c5b95be7c9a93289d0c3ff42cf9a3b77d532387242992705bca7` | `src/request/ask.rs` 的 `try_forward` 分别取回消息和回复通道，按原错误返回满队列或已关闭 |
 
 补丁原件是 `../upstream/shutdown.patch`。运行 `python3 upstream/check_shutdown.py` 时，脚本在临时目录展开已校验的发布包，应用补丁，逐字节对照本地构建输入，再用 Cargo 依赖树检查实际路径。只在临时副本注入 actor 探针。升级时要同时复核摘要、路径、错误位置和等待语义。上游合入后再移除相应覆盖。
