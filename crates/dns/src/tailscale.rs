@@ -12,7 +12,8 @@
 // exposes the netmap DNS config through endpoint status, so
 // selection happens here instead of inside a Go resolver:
 // a name with no route and no accepted default resolvers is
-// an explicit error, never silently forwarded.
+// an explicit error. With opt-in and no tailnet upstream the configured
+// kernel resolver handles public names. Never forward a MagicDNS miss.
 
 use super::*;
 
@@ -88,10 +89,14 @@ impl DnsRouter {
             .to_ascii_lowercase();
         let timeout = self.ctx_remaining(ctx);
         // Tailnet names are answered by MagicDNS itself.
-        let magic_suffix = status.magic_dns_suffix.trim_end_matches('.');
+        let magic_suffix = status
+            .magic_dns_suffix
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if (!magic_suffix.is_empty()
             && (name == magic_suffix || name.ends_with(&format!(".{magic_suffix}"))))
-            || (!status.dns_name.is_empty() && name == status.dns_name)
+            || (!status.dns_name.is_empty()
+                && name.eq_ignore_ascii_case(status.dns_name.trim_end_matches('.')))
         {
             return self.exchange_magicdns(node, query, timeout).await;
         }
@@ -99,7 +104,7 @@ impl DnsRouter {
         // parsing sorts them).
         for (suffix, resolvers) in &status.dns_routes {
             let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
-            if name == suffix || name.ends_with(&format!(".{suffix}")) {
+            if suffix.is_empty() || name == suffix || name.ends_with(&format!(".{suffix}")) {
                 if resolvers.is_empty() {
                     // Empty route = handled by MagicDNS
                     // (tailcfg.DNSConfig.Routes).
@@ -112,9 +117,13 @@ impl DnsRouter {
         }
         if accept_default_resolvers {
             if status.dns_resolvers.is_empty() {
-                // No default resolvers in the netmap: MagicDNS
-                // forwards to its fallback resolvers.
-                return self.exchange_magicdns(node, query, timeout).await;
+                // Never retry search candidates, private MagicDNS names, or a
+                // failed explicit split resolver through a public transport.
+                if !name.contains('.') {
+                    return Err(msg("tailscale DNS: no upstream for single-label name"));
+                }
+                let tag = self.tailscale_fallback()?;
+                return Box::pin(self.exchange_via(query, &tag, ctx)).await;
             }
             return self
                 .exchange_via_resolvers(node, query, &status.dns_resolvers, timeout)
@@ -123,6 +132,30 @@ impl DnsRouter {
         Err(msg(format!(
             "dns tailscale server: no resolver route for {name} (set accept_default_resolvers to use the tailnet default resolvers)"
         )))
+    }
+
+    fn tailscale_fallback(&self) -> Result<String, CoreError> {
+        let configured = self
+            .ctx()
+            .default_domain_resolver()
+            .and_then(|resolver| resolver.server_tag().map(str::to_owned))
+            .or_else(|| self.default_dns_server(true))
+            .ok_or_else(|| msg("tailscale DNS: no kernel resolver configured"))?;
+        let Some(server) = self
+            .options
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.tag == configured)
+        else {
+            return Err(msg("tailscale DNS: missing kernel resolver"));
+        };
+        if matches!(&server.kind,DnsServerKind::Endpoint { type_name, .. } if type_name=="tailscale")
+            || matches!(&server.kind, DnsServerKind::FakeIp { .. })
+        {
+            return Err(msg("tailscale DNS: recursive or synthetic kernel resolver"));
+        }
+        Ok(configured)
     }
 
     async fn exchange_magicdns(

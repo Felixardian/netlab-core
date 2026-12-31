@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 with_wireguard = ["adapter/with_wireguard"]
-with_tailscale = ["adapter/with_tailscale"]
+with_tailscale = ["adapter/with_tailscale", "dep:native-ts"]
 with_ikev2 = ["adapter/with_ikev2"]
 with_sstp = ["adapter/with_sstp"]
 with_openconnect = ["adapter/with_openconnect"]
@@ -22,6 +22,7 @@ name = "endpoint"
 path = "src/lib.rs"
 
 [dependencies]
+native-ts = { package = "sing-box-tailscale-node", path = "tailscale-node", optional = true }
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
 net = { path = "../net", package = "sing-box-net" }
@@ -60,4 +61,5 @@ crypto_box = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
 option = { path = "../option", package = "sing-box-option" }

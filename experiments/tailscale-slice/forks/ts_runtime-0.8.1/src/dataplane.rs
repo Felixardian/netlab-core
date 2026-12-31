@@ -20,6 +20,7 @@ use crate::{
     Error, Task,
     env::Env,
     packetfilter::PacketFilterState,
+    path_discoverer::PeerRtt,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
@@ -32,6 +33,9 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 pub(crate) mod offline;
 
 pub struct DataplaneActor {
+    // Do not rely on application traffic to probe alternative exits.
+    active: ActivePeers,
+    exits: Vec<ts_transport::PeerId>,
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
 }
@@ -127,6 +131,9 @@ impl kameo::Actor for DataplaneActor {
             (),
         );
 
+        if env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
+            env.subscribe::<PeerRtt>(&slf).await?;
+        }
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
         env.subscribe::<PacketFilterState>(&slf).await?;
@@ -143,7 +150,12 @@ impl kameo::Actor for DataplaneActor {
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            env,
+            active: Default::default(),
+            exits: Vec::new(),
+        })
     }
 }
 
@@ -267,6 +279,17 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
+        self.active = peers;
+        self.publish_active().await;
+    }
+}
+
+impl DataplaneActor {
+    async fn publish_active(&self) {
+        let mut peers = self.active.clone();
+        if !self.exits.is_empty() {
+            Arc::make_mut(&mut peers).extend(self.exits.iter().copied());
+        }
         if let Err(e) = self.env.publish(peers).await {
             tracing::error!(error = %e, "publishing active peers");
         }
@@ -359,10 +382,45 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             // from the committed KV snapshot, never from a partial delta.
             if let Some(policy) = &self.env.policy {
                 let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
+                if policy.probe_exits() {
+                    self.exits = snapshot
+                        .iter()
+                        .filter_map(|(id, peer)| {
+                            (matches!(peer.status, ts_control::NodeStatus::Online)
+                                && peer.accepted_routes.iter().any(|r| r.prefix_len() == 0))
+                            .then_some(*id)
+                        })
+                        .collect();
+                }
                 crate::policy::install(&mut dp, policy.as_ref(), msg.local.as_ref(), &snapshot);
             }
         }
 
+        if self.env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
+            self.publish_active().await;
+        }
         tracing::trace!("applied new peer state");
+    }
+}
+
+impl Message<PeerRtt> for DataplaneActor {
+    type Reply = ();
+    async fn handle(&mut self, msg: PeerRtt, _: &mut Context<Self, ()>) {
+        let Some(policy) = &self.env.policy else {
+            return;
+        };
+        let mut dp = self.dataplane.inner().await;
+        if msg.epoch != self.env.network.state().epoch || !self.exits.contains(&msg.peer) {
+            return;
+        }
+        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+        let Some(node) = peers.get(&msg.peer) else {
+            return;
+        };
+        if node.disco_key != Some(msg.disco) || !policy.rtt(&node, msg.sample) {
+            return;
+        }
+        let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
+        crate::policy::install(&mut dp, policy.as_ref(), None, &snapshot);
     }
 }

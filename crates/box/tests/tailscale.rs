@@ -629,3 +629,43 @@ async fn batch116_taildrop_transfer_and_absent_inbox() {
     );
     engine.close_endpoints().await;
 }
+
+#[tokio::test]
+#[ignore = "local tsnet mock and hosts DNS only"]
+async fn tailscale_no_upstream_uses_kernel_dns_without_recursion() {
+    mock_gate();
+    for (accept, recursive) in [(true, false), (false, false), (true, true)] {
+        let mut config = serde_json::json!({
+            "log":{"disabled":true},
+            "dns":{"servers":[
+              {"type":"tailscale","tag":"tail","endpoint":"ts","accept_default_resolvers":accept},
+              {"type":"hosts","tag":"kernel","predefined":{"outside.test":"192.0.2.87"}}
+            ],"final":"tail"},
+            "endpoints":[{"type":"tailscale","tag":"ts","hostname":"mock","ephemeral":true}],
+            "outbounds":[{"type":"direct","tag":"direct"}]
+        });
+        if !recursive {
+            config["route"] = serde_json::json!({"default_domain_resolver":"kernel"});
+        }
+        let engine = Engine::new(option::parse(&config.to_string()).unwrap());
+        engine.start_endpoints().await.unwrap();
+        let q = dns::Message::query(237, "outside.test", 1);
+        let answer = tokio::time::timeout(Duration::from_secs(3), engine.dns_exchange(&q, "test"))
+            .await
+            .expect("DNS loop");
+        if accept && !recursive {
+            let r = answer.unwrap();
+            assert_eq!(r.id, q.id);
+            assert_eq!(r.answers[0].ip(), Some("192.0.2.87".parse().unwrap()));
+        } else {
+            assert!(!answer.is_ok_and(|r| !r.answers.is_empty()));
+        }
+        let q = dns::Message::query(238, "mock.ts.net", 1);
+        let response = engine.dns_exchange(&q, "test").await.unwrap();
+        assert_eq!(
+            response.answers[0].ip(),
+            Some("100.64.0.99".parse().unwrap())
+        );
+        engine.close_endpoints().await;
+    }
+}

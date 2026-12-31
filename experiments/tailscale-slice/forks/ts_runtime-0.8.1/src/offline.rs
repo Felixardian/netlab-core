@@ -67,6 +67,9 @@ impl Offline {
         &mut self,
         update: ts_control::StateUpdate,
     ) -> Result<Arc<DataPlane>, &'static str> {
+        if let (Some(policy), Some(dns)) = (&self.env.policy, &update.dns) {
+            policy.dns(dns.clone());
+        }
         let msg = Arc::new(update);
         self.tracker
             .ask(msg.clone())
@@ -89,6 +92,25 @@ impl Offline {
             .map_err(|_| "route bus")?;
         let (plane,) = self.plane.ask(ReadPlane).await.map_err(|_| "reading")?;
         Ok(plane)
+    }
+
+    /// Inject a completed measurement through the production dataplane mailbox.
+    pub async fn rtt(
+        &self,
+        peer: ts_transport::PeerId,
+        disco: ts_keys::DiscoPublicKey,
+        epoch: u64,
+        sample: Option<std::time::Duration>,
+    ) -> Result<(), &'static str> {
+        self.plane
+            .ask(super::PeerRtt {
+                peer,
+                disco,
+                epoch,
+                sample,
+            })
+            .await
+            .map_err(|_| "rtt")
     }
 
     /// Stop every worker and inspect its shutdown result.

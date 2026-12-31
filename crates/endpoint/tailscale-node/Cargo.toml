@@ -1,0 +1,47 @@
+[package]
+name = "sing-box-tailscale-node"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license.workspace = true
+publish = false
+
+[dependencies]
+slice-underlay = { path = "../../../experiments/tailscale-slice/bridge" }
+netlab-acl = { path = "../../../experiments/acl" }
+netlab-endpoint-config = { path = "../../../experiments/endpoint-config" }
+netlab-exit-node = { path = "../../../experiments/exit-node" }
+netlab-magicdns = { path = "../../../experiments/magicdns" }
+netlab-peer-state = { path = "../../../experiments/peer-state" }
+netlab-portmap = { path = "../../../experiments/portmap" }
+netlab-subnet-router = { path = "../../../experiments/subnet-router" }
+serde = { version = "1", features = ["derive"] }
+ipnet = "2"
+ts_runtime = "=0.8.1"
+ts_transport = "=0.8.1"
+ts_packetfilter = "=0.8.1"
+
+tailscale = { version = "=0.8.1", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+
+# Already in the 0.8.1 dependency graph.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+rand = "0.10"
+serde_json = "1"
+ts_control = "=0.8.1"
+ts_control_serde = "=0.8.1"
+
+[dev-dependencies]
+ts_dataplane = "=0.8.1"
+ts_packet = "=0.8.1"
+ts_runtime = { version = "=0.8.1", features = ["offline-node"] }
+
+# Persistent identity is opt-in. The live probe never opens this store.
+[target.'cfg(unix)'.dependencies]
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+crc = "3"
+serde = { version = "1", features = ["derive"] }
+rustix = { version = "1", features = ["fs", "process"] }
+zeroize = "1"

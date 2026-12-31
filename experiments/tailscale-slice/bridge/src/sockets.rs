@@ -178,9 +178,30 @@ impl Underlay {
         })
     }
 
+    /// Determine the route-selected source for PCP without sending a packet.
+    /// The route query gets the same pre-connect protection as UDP traffic.
+    pub fn source_for(&self, peer: SocketAddr) -> io::Result<IpAddr> {
+        let epoch = self.lease()?;
+        let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(unix)]
+        self.prepare(socket.as_fd(), SocketKind::Udp, epoch)?;
+        #[cfg(windows)]
+        self.prepare(socket.as_socket(), SocketKind::Udp, epoch)?;
+        self.admit(epoch, || socket.connect(&peer.into()))??;
+        socket
+            .local_addr()?
+            .as_socket()
+            .map(|s| s.ip())
+            .ok_or_else(stale)
+    }
+
     pub fn bind_udp(&self, local: SocketAddr) -> io::Result<GuardedUdp> {
         let epoch = self.lease()?;
         let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
+        // IPv4 and IPv6 are owned by distinct actors' socket slots.
+        if local.is_ipv6() && local.port() != 0 {
+            socket.set_only_v6(true)?;
+        }
         socket.set_nonblocking(true)?;
         #[cfg(unix)]
         self.prepare(socket.as_fd(), SocketKind::Udp, epoch)?;

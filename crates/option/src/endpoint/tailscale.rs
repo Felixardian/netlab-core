@@ -7,6 +7,8 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         "tag",
         "detour",
         "domain_resolver",
+        "inner_domain_resolver",
+        "tcp_congestion_control",
         "state_directory",
         "auth_key",
         "control_url",
@@ -69,6 +71,20 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         on_demand: get_bool(obj, "on_demand"),
         ..Default::default()
     };
+    parse_device_common(
+        obj,
+        what,
+        &mut problems,
+        &mut out.tcp_congestion_control,
+        &mut None,
+        &mut out.inner_domain_resolver,
+    );
+    if obj
+        .get("tcp_congestion_control")
+        .is_some_and(Value::is_null)
+    {
+        problems.push("tcp_congestion_control must be a nonempty algorithm name".into());
+    }
     out.system_interface_mtu = strict_u32(obj, "system_interface_mtu", what, &mut problems);
     out.udp_timeout = vpn_duration(obj, &mut problems, what, "udp_timeout");
     out.system_interface_gso = match get_bool_opt(obj, "system_interface_gso", what) {

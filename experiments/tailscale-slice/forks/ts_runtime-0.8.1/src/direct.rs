@@ -53,6 +53,7 @@ pub struct DirectActor {
 
     tx: Tx<FromUnderlay>,
 
+    mapped: Option<SocketAddr>,
     stun_addr: Option<SocketAddr>,
     addrs_v4: Vec<Endpoint>,
     addrs_v6: Vec<Endpoint>,
@@ -76,6 +77,10 @@ impl DirectActor {
                     .iter()
                     .copied()
                     .chain(self.addrs_v6.iter().copied())
+                    .chain(self.mapped.into_iter().map(|endpoint| Endpoint {
+                        endpoint,
+                        ty: EndpointType::PortMapped,
+                    }))
                     .chain(self.stun_addr.into_iter().map(|addr| Endpoint {
                         endpoint: addr,
                         ty: EndpointType::Stun,
@@ -132,13 +137,16 @@ impl kameo::Actor for DirectActor {
             sock4: None,
             sock6: None,
             env,
+            mapped: None,
             stun_addr: None,
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
             tx,
         };
-        if !actor.env.network.managed() {
+        if !actor.env.network.managed()
+            || (actor.env.policy.is_some() && actor.env.network.state().online)
+        {
             actor.bind_sockets(&slf, actor.env.network.state().epoch)?;
         }
         Ok(actor)
@@ -427,11 +435,16 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
 
 impl DirectActor {
     fn bind_sockets(&mut self, slf: &ActorRef<Self>, epoch: u64) -> io::Result<()> {
+        let port = self.env.policy.as_ref().map_or(0, |p| p.listen_port());
         let v4 = self
             .env
             .network
-            .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into())?;
-        let v6 = match self.env.network.bind_udp((Ipv6Addr::UNSPECIFIED, 0).into()) {
+            .bind_udp((Ipv4Addr::UNSPECIFIED, port).into())?;
+        let v6 = match self
+            .env
+            .network
+            .bind_udp((Ipv6Addr::UNSPECIFIED, port).into())
+        {
             Ok(s) => Some(s),
             Err(e)
                 if matches!(
@@ -449,6 +462,19 @@ impl DirectActor {
         // Discard both families if the host changed while either was being prepared.
         if v4.epoch() != epoch || self.env.network.state().epoch != epoch {
             return Err(ErrorKind::NetworkDown.into());
+        }
+        if let Some(policy) = &self.env.policy
+            && let Some(rx) = policy.map_port(self.env.network.clone(), v4.local_addr()?.port())
+        {
+            let network = self.env.network.clone();
+            slf.attach_stream(
+                tokio_stream::wrappers::WatchStream::new(rx)
+                    .map(move |addr| Mapping(epoch, addr))
+                    .take_until(async move { network.invalidated(epoch).await })
+                    .boxed(),
+                (),
+                (),
+            );
         }
         self.sock4 = Some(Arc::new(v4));
         self.sock6 = v6.map(Arc::new);
@@ -479,6 +505,20 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
         if self.env.network.state() != state {
             return;
         }
+        // A native node binds synchronously at startup so failure cannot
+        // race the first registration. Do not bind the same epoch twice.
+        if state.online
+            && self
+                .sock4
+                .as_ref()
+                .is_some_and(|s| s.epoch() == state.epoch)
+        {
+            if let Err(e) = self.env.publish(state).await {
+                tracing::error!(error=%e,"publishing initial underlay");
+            }
+            return;
+        }
+        self.mapped = None;
         self.sock4 = None;
         self.sock6 = None;
         self.stun_addr = None;
@@ -489,6 +529,10 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
             && let Err(e) = self.bind_sockets(ctx.actor_ref(), state.epoch)
         {
             tracing::error!(error=%e, "direct socket preparation failed");
+            if self.env.policy.is_some() && self.env.network.state() == state {
+                self.env.network.close();
+                return;
+            }
         }
         if self.env.network.state() != state {
             return;
@@ -499,6 +543,32 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
         // The retained signal follows rebind so STUN never races socket setup.
         if let Err(e) = self.env.publish(state).await {
             tracing::error!(error=%e, "publishing network snapshot");
+        }
+    }
+}
+
+// The first mailbox round trip cannot complete before bind_sockets succeeds.
+// This also propagates startup failure without cloning an io::Error.
+pub(crate) struct Bound;
+impl Message<Bound> for DirectActor {
+    type Reply = ();
+    async fn handle(&mut self, _: Bound, _: &mut Context<Self, ()>) {}
+}
+
+struct Mapping(u64, Option<SocketAddr>);
+
+impl Message<StreamMessage<Mapping, (), ()>> for DirectActor {
+    type Reply = ();
+    async fn handle(&mut self, msg: StreamMessage<Mapping, (), ()>, _: &mut Context<Self, ()>) {
+        let StreamMessage::Next(Mapping(epoch, addr)) = msg else {
+            return;
+        };
+        if self.env.network.state().epoch != epoch || self.mapped == addr {
+            return;
+        }
+        self.mapped = addr;
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing mapped endpoint");
         }
     }
 }

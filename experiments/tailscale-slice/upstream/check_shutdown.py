@@ -76,11 +76,12 @@ def verify(directory):
                    cwd=directory, check=True)
     subprocess.run(["git", "apply", "--no-index", str(HERE / "android.patch")],
                    cwd=directory, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(HERE / "endpoint.patch")],
+                   cwd=directory, check=True)
     for package in PACKAGES:
         local = ROOT / "forks" / package
         if sources(directory / package) != sources(local):
-            raise SystemExit("Local fork differs from release + both patches: " + package)
-            raise SystemExit("Local fork differs from release + shutdown.patch + node.patch: " + package)
+            raise SystemExit("Local fork differs from verified release plus patches: " + package)
         name = package.rsplit("-", 1)[0]
         tree = subprocess.check_output(
             ["cargo", "tree", "--offline", "--locked", "--depth", "0", "-i", name],

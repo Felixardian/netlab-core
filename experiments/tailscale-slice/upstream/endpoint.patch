@@ -1,0 +1,692 @@
+diff --git a/tailscale-0.8.1/src/lib.rs b/tailscale-0.8.1/src/lib.rs
+index ef7c9e28..dfb74c2d 100644
+--- a/tailscale-0.8.1/src/lib.rs
++++ b/tailscale-0.8.1/src/lib.rs
+@@ -238,9 +238,16 @@ impl Device {
+         auth_key: Option<String>,
+         policy: Option<std::sync::Arc<dyn ts_runtime::policy::NodePolicy>>,
+     ) -> Result<Self, Error> {
+-        Self::new_inner(&slice_underlay::Underlay::default(), config, auth_key, policy).await
++        Self::new_inner(
++            &slice_underlay::Underlay::default(),
++            config,
++            auth_key,
++            policy,
++        )
++        .await
+     }
+ 
++    /// Use only the supplied host underlay.
+     pub async fn new_with_underlay(
+         network: &slice_underlay::Underlay,
+         config: &Config,
+@@ -249,6 +256,16 @@ impl Device {
+         Self::new_inner(network, config, auth_key, None).await
+     }
+ 
++    /// Use the host network and the per-instance policy together.
++    pub async fn new_with_network_policy(
++        network: &slice_underlay::Underlay,
++        config: &Config,
++        auth_key: Option<String>,
++        policy: std::sync::Arc<dyn ts_runtime::policy::NodePolicy>,
++    ) -> Result<Self, Error> {
++        Self::new_inner(network, config, auth_key, Some(policy)).await
++    }
++
+     async fn new_inner(
+         network: &slice_underlay::Underlay,
+         config: &Config,
+@@ -271,10 +288,20 @@ impl Device {
+             keys,
+         });
+ 
++        // Cancelling startup (including the caller's timeout) must retire
++        // the supervisor even when the caller never receives a Device.
++        struct Startup(Option<ts_runtime::ActorRef<ts_runtime::Runtime>>);
++        impl Drop for Startup {
++            fn drop(&mut self) {
++                if let Some(actor) = self.0.take() {
++                    actor.kill();
++                }
++            }
++        }
++        let mut startup = Startup(Some(rt.clone()));
+         tokio::select! {
+             biased;
+             e = network.startup_failure(), if network.managed() => {
+-                rt.kill();
+                 return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                     Error::ProtectFailed
+                 } else { Error::UnderlayUnavailable });
+@@ -288,6 +315,7 @@ impl Device {
+             .await
+             .map_err(ts_runtime::Error::from)?;
+ 
++        startup.0 = None;
+         Ok(Self {
+             runtime: rt,
+             channel,
+diff --git a/ts_control-0.8.1/src/client/map_stream.rs b/ts_control-0.8.1/src/client/map_stream.rs
+index 2a110a02..8d4ff747 100644
+--- a/ts_control-0.8.1/src/client/map_stream.rs
++++ b/ts_control-0.8.1/src/client/map_stream.rs
+@@ -80,9 +80,80 @@ pub enum PeerUpdate {
+ /// These can't be merged into a single map due to the update rules.
+ pub type FilterUpdate = (Option<pf::Ruleset>, BTreeMap<String, Option<pf::Ruleset>>);
+ 
++/// An owned copy of the DNS routing fields, separate from the peer list.
++/// Missing DNSConfig on a delta means retain, an empty object replaces it.
++#[derive(Clone, Debug, Default)]
++pub struct DnsView {
++    /// Whether control enabled MagicDNS.
++    pub magic: bool,
++    /// Search domains, in control order.
++    pub search: Vec<String>,
++    /// Default resolvers.
++    pub resolvers: Vec<String>,
++    /// Longest suffix first. Empty lists select local resolution.
++    pub routes: Vec<(String, Vec<String>)>,
++    /// Additional address records.
++    pub extra: Vec<(String, std::net::IpAddr)>,
++}
++
++impl From<ts_control_serde::DnsConfig<'_>> for DnsView {
++    fn from(config: ts_control_serde::DnsConfig<'_>) -> Self {
++        use ts_control_serde::{DnsRecord, DnsResolver, DnsResolverAddr};
++        fn list(entries: Vec<Option<DnsResolver>>) -> Vec<String> {
++            entries
++                .into_iter()
++                .flatten()
++                .map(|r| match r.addr {
++                    DnsResolverAddr::Plaintext(addr) => addr.to_string(),
++                    DnsResolverAddr::Https(url)
++                    | DnsResolverAddr::Tls(url)
++                    | DnsResolverAddr::HttpWireguard(url) => url,
++                })
++                .collect()
++        }
++        let mut resolvers = list(config.resolvers);
++        if resolvers.is_empty() {
++            resolvers = list(config.fallback_resolvers);
++        }
++        let mut routes: Vec<_> = config
++            .routes
++            .into_iter()
++            .map(|(suffix, r)| {
++                (
++                    suffix.trim_end_matches('.').to_ascii_lowercase(),
++                    list(r.unwrap_or_default()),
++                )
++            })
++            .collect();
++        routes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
++        let extra = config
++            .extra_records
++            .into_iter()
++            .filter_map(|record| match record {
++                DnsRecord::A { name, value } => Some((name.to_owned(), value.into())),
++                DnsRecord::AAAA { name, value } => Some((name.to_owned(), value.into())),
++                DnsRecord::Other { .. } => None, // only A and AAAA are implemented
++            })
++            .collect();
++        Self {
++            magic: config.magic_dns,
++            search: config
++                .search_domains
++                .into_iter()
++                .map(str::to_owned)
++                .collect(),
++            resolvers,
++            routes,
++            extra,
++        }
++    }
++}
++
+ /// An update to the netmap state produced from a mapresponse.
+ #[derive(Debug)]
+ pub struct StateUpdate {
++    /// DNS configuration from this frame, when present.
++    pub dns: Option<DnsView>,
+     /// New derp map is available (the control runner in ts_runtime feeds this into the kv store,
+     /// other users should subscribe to the kv store rather than use this directly. Note(nrc): I
+     /// didn't see a good way to separate this out from the rest of `StateUpdate`, but I feel
+@@ -130,7 +201,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
+             })
+             .ok()?;
+ 
+-        tracing::trace!(?msg_len, ?map_response);
++        tracing::trace!(?msg_len, "received netmap update");
+ 
+         let packetfilter = packet_filter(&map_response);
+ 
+@@ -201,6 +272,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
+ 
+         Some((
+             StateUpdate {
++                dns: map_response.dns_config.map(Into::into),
+                 peer_update,
+                 node: map_response.node.as_ref().map(Into::into),
+                 derp: map_response
+diff --git a/ts_control-0.8.1/src/client/mod.rs b/ts_control-0.8.1/src/client/mod.rs
+index e4822def..59637521 100644
+--- a/ts_control-0.8.1/src/client/mod.rs
++++ b/ts_control-0.8.1/src/client/mod.rs
+@@ -16,7 +16,9 @@ pub use connect::{
+     CONTROL_PROTOCOL_VERSION, connect, connect_with_underlay, fetch_control_key,
+     fetch_control_key_with_underlay, read_challenge_packet, upgrade_ts2021,
+ };
+-pub use map_stream::{FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request};
++pub use map_stream::{
++    DnsView, FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request,
++};
+ pub use ping::handle_ping;
+ pub use register::{RegistrationError, register};
+ 
+diff --git a/ts_control-0.8.1/src/client/register.rs b/ts_control-0.8.1/src/client/register.rs
+index 40112506..06e0b981 100644
+--- a/ts_control-0.8.1/src/client/register.rs
++++ b/ts_control-0.8.1/src/client/register.rs
+@@ -188,7 +188,11 @@ pub async fn register(
+ 
+     let register_resp: RegisterResponse = serde_json::from_str(body)?;
+ 
+-    if !register_resp.machine_authorized {
++    // An authorized flag alone is not sufficient to resume a stored node.
++    if !register_resp.error.is_empty() || register_resp.node_key_expired {
++        return Err(RegistrationError::MachineNotAuthorized(None));
++    }
++    if !register_resp.machine_authorized || !register_resp.auth_url.is_empty() {
+         if !register_resp.auth_url.is_empty() {
+             Err(RegistrationError::MachineNotAuthorized(Some(
+                 register_resp.auth_url.parse()?,
+diff --git a/ts_control-0.8.1/src/lib.rs b/ts_control-0.8.1/src/lib.rs
+index 3c7f9a0a..9a5215f2 100644
+--- a/ts_control-0.8.1/src/lib.rs
++++ b/ts_control-0.8.1/src/lib.rs
+@@ -22,8 +22,8 @@ mod node;
+ use std::fmt;
+ 
+ pub use client::{
+-    FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, connect_with_underlay,
+-    register,
++    DnsView, FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect,
++    connect_with_underlay, register,
+ };
+ #[doc(inline)]
+ pub use config::{Config, DEFAULT_CONTROL_SERVER};
+diff --git a/ts_runtime-0.8.1/src/control_runner.rs b/ts_runtime-0.8.1/src/control_runner.rs
+index 513fabcc..ee0a1892 100644
+--- a/ts_runtime-0.8.1/src/control_runner.rs
++++ b/ts_runtime-0.8.1/src/control_runner.rs
+@@ -145,7 +145,7 @@ impl kameo::Actor for ControlRunner {
+                         .await;
+ 
+                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
+-                            tracing::warn!(auth_url = %u, "machine not authorized");
++                            tracing::warn!("machine not authorized");
+                             followup = Some(u.clone());
+ 
+                             let Some(aref) = aref.upgrade() else {
+@@ -485,6 +485,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+             tracing::trace!(new_dial_plan = ?dial_plan);
+         }
+ 
++        if let (Some(policy), Some(dns)) = (&self.params.env.policy, &msg.dns) {
++            policy.dns(dns.clone());
++        }
+         if let Some(node) = msg.node.as_ref() {
+             self.self_node = Some(node.clone());
+         }
+diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
+index 276c54d0..6e0d5b6b 100644
+--- a/ts_runtime-0.8.1/src/dataplane.rs
++++ b/ts_runtime-0.8.1/src/dataplane.rs
+@@ -20,6 +20,7 @@ use crate::{
+     Error, Task,
+     env::Env,
+     packetfilter::PacketFilterState,
++    path_discoverer::PeerRtt,
+     peer_tracker::PeerState,
+     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
+     src_filter::SourceFilterState,
+@@ -32,6 +33,9 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
+ pub(crate) mod offline;
+ 
+ pub struct DataplaneActor {
++    // Do not rely on application traffic to probe alternative exits.
++    active: ActivePeers,
++    exits: Vec<ts_transport::PeerId>,
+     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
+     env: Env,
+ }
+@@ -127,6 +131,9 @@ impl kameo::Actor for DataplaneActor {
+             (),
+         );
+ 
++        if env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
++            env.subscribe::<PeerRtt>(&slf).await?;
++        }
+         env.subscribe::<PeerRouteUpdate>(&slf).await?;
+         env.subscribe::<SelfRouteUpdate>(&slf).await?;
+         env.subscribe::<PacketFilterState>(&slf).await?;
+@@ -143,7 +150,12 @@ impl kameo::Actor for DataplaneActor {
+         tracing::trace!("dataplane running");
+         env.register(None, &slf).await?;
+ 
+-        Ok(Self { dataplane, env })
++        Ok(Self {
++            dataplane,
++            env,
++            active: Default::default(),
++            exits: Vec::new(),
++        })
+     }
+ }
+ 
+@@ -267,6 +279,17 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
+ 
+         tracing::debug!(active_peers = ?peers, "new active_peers");
+ 
++        self.active = peers;
++        self.publish_active().await;
++    }
++}
++
++impl DataplaneActor {
++    async fn publish_active(&self) {
++        let mut peers = self.active.clone();
++        if !self.exits.is_empty() {
++            Arc::make_mut(&mut peers).extend(self.exits.iter().copied());
++        }
+         if let Err(e) = self.env.publish(peers).await {
+             tracing::error!(error = %e, "publishing active peers");
+         }
+@@ -359,10 +382,45 @@ impl Message<Arc<PeerState>> for DataplaneActor {
+             // from the committed KV snapshot, never from a partial delta.
+             if let Some(policy) = &self.env.policy {
+                 let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
++                if policy.probe_exits() {
++                    self.exits = snapshot
++                        .iter()
++                        .filter_map(|(id, peer)| {
++                            (matches!(peer.status, ts_control::NodeStatus::Online)
++                                && peer.accepted_routes.iter().any(|r| r.prefix_len() == 0))
++                            .then_some(*id)
++                        })
++                        .collect();
++                }
+                 crate::policy::install(&mut dp, policy.as_ref(), msg.local.as_ref(), &snapshot);
+             }
+         }
+ 
++        if self.env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
++            self.publish_active().await;
++        }
+         tracing::trace!("applied new peer state");
+     }
+ }
++
++impl Message<PeerRtt> for DataplaneActor {
++    type Reply = ();
++    async fn handle(&mut self, msg: PeerRtt, _: &mut Context<Self, ()>) {
++        let Some(policy) = &self.env.policy else {
++            return;
++        };
++        let mut dp = self.dataplane.inner().await;
++        if msg.epoch != self.env.network.state().epoch || !self.exits.contains(&msg.peer) {
++            return;
++        }
++        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
++        let Some(node) = peers.get(&msg.peer) else {
++            return;
++        };
++        if node.disco_key != Some(msg.disco) || !policy.rtt(&node, msg.sample) {
++            return;
++        }
++        let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
++        crate::policy::install(&mut dp, policy.as_ref(), None, &snapshot);
++    }
++}
+diff --git a/ts_runtime-0.8.1/src/direct.rs b/ts_runtime-0.8.1/src/direct.rs
+index f92d42a8..24fa6edb 100644
+--- a/ts_runtime-0.8.1/src/direct.rs
++++ b/ts_runtime-0.8.1/src/direct.rs
+@@ -53,6 +53,7 @@ pub struct DirectActor {
+ 
+     tx: Tx<FromUnderlay>,
+ 
++    mapped: Option<SocketAddr>,
+     stun_addr: Option<SocketAddr>,
+     addrs_v4: Vec<Endpoint>,
+     addrs_v6: Vec<Endpoint>,
+@@ -76,6 +77,10 @@ impl DirectActor {
+                     .iter()
+                     .copied()
+                     .chain(self.addrs_v6.iter().copied())
++                    .chain(self.mapped.into_iter().map(|endpoint| Endpoint {
++                        endpoint,
++                        ty: EndpointType::PortMapped,
++                    }))
+                     .chain(self.stun_addr.into_iter().map(|addr| Endpoint {
+                         endpoint: addr,
+                         ty: EndpointType::Stun,
+@@ -132,13 +137,16 @@ impl kameo::Actor for DirectActor {
+             sock4: None,
+             sock6: None,
+             env,
++            mapped: None,
+             stun_addr: None,
+             addrs_v4: vec![],
+             addrs_v6: vec![],
+             reachable: Default::default(),
+             tx,
+         };
+-        if !actor.env.network.managed() {
++        if !actor.env.network.managed()
++            || (actor.env.policy.is_some() && actor.env.network.state().online)
++        {
+             actor.bind_sockets(&slf, actor.env.network.state().epoch)?;
+         }
+         Ok(actor)
+@@ -427,11 +435,16 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+ 
+ impl DirectActor {
+     fn bind_sockets(&mut self, slf: &ActorRef<Self>, epoch: u64) -> io::Result<()> {
++        let port = self.env.policy.as_ref().map_or(0, |p| p.listen_port());
+         let v4 = self
+             .env
+             .network
+-            .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into())?;
+-        let v6 = match self.env.network.bind_udp((Ipv6Addr::UNSPECIFIED, 0).into()) {
++            .bind_udp((Ipv4Addr::UNSPECIFIED, port).into())?;
++        let v6 = match self
++            .env
++            .network
++            .bind_udp((Ipv6Addr::UNSPECIFIED, port).into())
++        {
+             Ok(s) => Some(s),
+             Err(e)
+                 if matches!(
+@@ -450,6 +463,19 @@ impl DirectActor {
+         if v4.epoch() != epoch || self.env.network.state().epoch != epoch {
+             return Err(ErrorKind::NetworkDown.into());
+         }
++        if let Some(policy) = &self.env.policy
++            && let Some(rx) = policy.map_port(self.env.network.clone(), v4.local_addr()?.port())
++        {
++            let network = self.env.network.clone();
++            slf.attach_stream(
++                tokio_stream::wrappers::WatchStream::new(rx)
++                    .map(move |addr| Mapping(epoch, addr))
++                    .take_until(async move { network.invalidated(epoch).await })
++                    .boxed(),
++                (),
++                (),
++            );
++        }
+         self.sock4 = Some(Arc::new(v4));
+         self.sock6 = v6.map(Arc::new);
+         for sock in self.sock4.iter().chain(self.sock6.iter()) {
+@@ -479,6 +505,20 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
+         if self.env.network.state() != state {
+             return;
+         }
++        // A native node binds synchronously at startup so failure cannot
++        // race the first registration. Do not bind the same epoch twice.
++        if state.online
++            && self
++                .sock4
++                .as_ref()
++                .is_some_and(|s| s.epoch() == state.epoch)
++        {
++            if let Err(e) = self.env.publish(state).await {
++                tracing::error!(error=%e,"publishing initial underlay");
++            }
++            return;
++        }
++        self.mapped = None;
+         self.sock4 = None;
+         self.sock6 = None;
+         self.stun_addr = None;
+@@ -489,6 +529,10 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
+             && let Err(e) = self.bind_sockets(ctx.actor_ref(), state.epoch)
+         {
+             tracing::error!(error=%e, "direct socket preparation failed");
++            if self.env.policy.is_some() && self.env.network.state() == state {
++                self.env.network.close();
++                return;
++            }
+         }
+         if self.env.network.state() != state {
+             return;
+@@ -502,3 +546,29 @@ impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
+         }
+     }
+ }
++
++// The first mailbox round trip cannot complete before bind_sockets succeeds.
++// This also propagates startup failure without cloning an io::Error.
++pub(crate) struct Bound;
++impl Message<Bound> for DirectActor {
++    type Reply = ();
++    async fn handle(&mut self, _: Bound, _: &mut Context<Self, ()>) {}
++}
++
++struct Mapping(u64, Option<SocketAddr>);
++
++impl Message<StreamMessage<Mapping, (), ()>> for DirectActor {
++    type Reply = ();
++    async fn handle(&mut self, msg: StreamMessage<Mapping, (), ()>, _: &mut Context<Self, ()>) {
++        let StreamMessage::Next(Mapping(epoch, addr)) = msg else {
++            return;
++        };
++        if self.env.network.state().epoch != epoch || self.mapped == addr {
++            return;
++        }
++        self.mapped = addr;
++        if let Err(e) = self.publish_endpoints().await {
++            tracing::error!(error = %e, "publishing mapped endpoint");
++        }
++    }
++}
+diff --git a/ts_runtime-0.8.1/src/lib.rs b/ts_runtime-0.8.1/src/lib.rs
+index 8f7b3c01..b92af08c 100644
+--- a/ts_runtime-0.8.1/src/lib.rs
++++ b/ts_runtime-0.8.1/src/lib.rs
+@@ -94,9 +94,13 @@ impl kameo::Actor for Runtime {
+         disco::Disco::supervise(&slf, env.clone()).spawn().await;
+ 
+         Multiderp::supervise(&slf, env.clone()).spawn().await;
+-        direct::DirectActor::supervise(&slf, env.clone())
++        let direct = direct::DirectActor::supervise(&slf, env.clone())
+             .spawn()
+             .await;
++        // The endpoint must own its requested port before registration.
++        if env.policy.is_some() && env.network.managed() {
++            direct.ask(direct::Bound).await?;
++        }
+ 
+         route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
+             .spawn()
+@@ -112,7 +116,7 @@ impl kameo::Actor for Runtime {
+             .spawn()
+             .await;
+ 
+-        if !env.network.managed()
++        if (!env.network.managed() || (env.policy.is_some() && !cfg!(target_os = "android")))
+             && let Some(mon) = ts_netmon::platform_mon()
+         {
+             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
+diff --git a/ts_runtime-0.8.1/src/offline.rs b/ts_runtime-0.8.1/src/offline.rs
+index 2754a7fb..9fc4a5e2 100644
+--- a/ts_runtime-0.8.1/src/offline.rs
++++ b/ts_runtime-0.8.1/src/offline.rs
+@@ -67,6 +67,9 @@ impl Offline {
+         &mut self,
+         update: ts_control::StateUpdate,
+     ) -> Result<Arc<DataPlane>, &'static str> {
++        if let (Some(policy), Some(dns)) = (&self.env.policy, &update.dns) {
++            policy.dns(dns.clone());
++        }
+         let msg = Arc::new(update);
+         self.tracker
+             .ask(msg.clone())
+@@ -91,6 +94,25 @@ impl Offline {
+         Ok(plane)
+     }
+ 
++    /// Inject a completed measurement through the production dataplane mailbox.
++    pub async fn rtt(
++        &self,
++        peer: ts_transport::PeerId,
++        disco: ts_keys::DiscoPublicKey,
++        epoch: u64,
++        sample: Option<std::time::Duration>,
++    ) -> Result<(), &'static str> {
++        self.plane
++            .ask(super::PeerRtt {
++                peer,
++                disco,
++                epoch,
++                sample,
++            })
++            .await
++            .map_err(|_| "rtt")
++    }
++
+     /// Stop every worker and inspect its shutdown result.
+     pub async fn shutdown(self) -> Result<(), &'static str> {
+         let mut ok = true;
+diff --git a/ts_runtime-0.8.1/src/path_discoverer.rs b/ts_runtime-0.8.1/src/path_discoverer.rs
+index a9df8178..18d627be 100644
+--- a/ts_runtime-0.8.1/src/path_discoverer.rs
++++ b/ts_runtime-0.8.1/src/path_discoverer.rs
+@@ -65,6 +65,15 @@ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
+ #[derive(Clone)]
+ pub struct BestPaths(pub Arc<BestPathMap>);
+ 
++/// One completed generation of authenticated DISCO probes, never DERP latency.
++#[derive(Clone)]
++pub(crate) struct PeerRtt {
++    pub peer: PeerId,
++    pub disco: DiscoPublicKey,
++    pub epoch: u64,
++    pub sample: Option<Duration>,
++}
++
+ #[derive(Clone)]
+ struct PeerBestPath {
+     peer: PeerId,
+@@ -145,7 +154,7 @@ impl Message<ActivePeers> for PathDiscoverer {
+         let mut any_deleted = false;
+         for to_delete in self.active_peers.difference(&msg) {
+             // deletions are handled by the PeerPds themselves
+-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
++            any_deleted |= self.best_paths.remove(to_delete).is_some();
+         }
+ 
+         if any_deleted {
+@@ -233,6 +242,9 @@ struct PeerPd {
+     previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+ 
+     this_node_endpoints: Arc<[ts_control::Endpoint]>,
++    // Pin probes to their send generation even if a new network event is
++    // queued behind a timer or a pong in this actor's mailbox.
++    probe_epoch: u64,
+ 
+     /// Peer's endpoints learned from control which can be used for disco coordination, i.e. which
+     /// can be used to send `CallMeMaybe` messages.
+@@ -316,9 +328,9 @@ impl PeerPd {
+         self.started_probing = true;
+ 
+         self.tx_lookup.clear();
+-        self.previous_probe_latencies.clear();
+-
+         let latencies_was_empty = self.previous_probe_latencies.is_empty();
++        let had_probes = !self.current_probes.is_empty();
++        self.previous_probe_latencies.clear();
+ 
+         for (ep, state) in self.current_probes.drain() {
+             let ProbeState::Success { latency, transport } = state else {
+@@ -331,7 +343,17 @@ impl PeerPd {
+                 .insert((transport, ep), latency);
+         }
+ 
+-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
++        if had_probes && self.env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
++            self.env
++                .publish_noretain(PeerRtt {
++                    peer: self.peer_id,
++                    disco: disco_key,
++                    epoch: self.probe_epoch,
++                    sample: self.previous_probe_latencies.values().min().copied(),
++                })
++                .await?;
++        }
++        if !latencies_was_empty || !self.previous_probe_latencies.is_empty() {
+             let best = self
+                 .previous_probe_latencies
+                 .iter()
+@@ -345,6 +367,7 @@ impl PeerPd {
+                 .await?;
+         }
+ 
++        self.probe_epoch = self.env.network.state().epoch;
+         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
+         // already filtered at reception-time by Endpoint::is_disco_coordinator.
+         for ep in &self.coord_endpoints_ctrl {
+@@ -494,6 +517,7 @@ impl kameo::Actor for PeerPd {
+             started_probing: false,
+             previous_probe_latencies: Default::default(),
+             this_node_endpoints: Default::default(),
++            probe_epoch: 0,
+             disco_key: Default::default(),
+             tx_lookup: Default::default(),
+             current_probes: Default::default(),
+@@ -592,6 +616,11 @@ impl Message<Arc<PeerState>> for PeerPd {
+             return;
+         };
+ 
++        if self.disco_key != disco_key {
++            self.tx_lookup.clear();
++            self.current_probes.clear();
++            self.previous_probe_latencies.clear();
++        }
+         self.disco_key = disco_key;
+         self.coord_endpoints_ctrl = coord_endpoints;
+         self.endpoints_ctrl = endpoints;
+diff --git a/ts_runtime-0.8.1/src/policy.rs b/ts_runtime-0.8.1/src/policy.rs
+index 8dc70036..b291e297 100644
+--- a/ts_runtime-0.8.1/src/policy.rs
++++ b/ts_runtime-0.8.1/src/policy.rs
+@@ -23,6 +23,28 @@ pub struct Routes {
+ 
+ /// Implementations must not block on I/O or call back into the runtime.
+ pub trait NodePolicy: Debug + Send + Sync {
++    /// Optional native endpoint hooks. Unmodified SDK clients use the defaults.
++    fn listen_port(&self) -> u16 {
++        0
++    }
++    /// Offer the real bound UDP port to the instance mapper.
++    fn map_port(
++        &self,
++        _network: slice_underlay::Underlay,
++        _port: u16,
++    ) -> Option<tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>> {
++        None
++    }
++    /// Replace the current DNS view.
++    fn dns(&self, _view: ts_control::DnsView) {}
++    /// Include online exits when discovering paths.
++    fn probe_exits(&self) -> bool {
++        false
++    }
++    /// Called with the data plane locked. Return true to refresh routes.
++    fn rtt(&self, _peer: &Node, _sample: Option<std::time::Duration>) -> bool {
++        false
++    }
+     /// A missing self update retains the last one. Peers are always a full view.
+     fn rebuild(&self, local: Option<&Node>, peers: &[(PeerId, &Node)]) -> Routes;
+     /// Additional inbound check after the control plane filter.

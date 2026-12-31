@@ -238,15 +238,32 @@ impl Device {
         auth_key: Option<String>,
         policy: Option<std::sync::Arc<dyn ts_runtime::policy::NodePolicy>>,
     ) -> Result<Self, Error> {
-        Self::new_inner(&slice_underlay::Underlay::default(), config, auth_key, policy).await
+        Self::new_inner(
+            &slice_underlay::Underlay::default(),
+            config,
+            auth_key,
+            policy,
+        )
+        .await
     }
 
+    /// Use only the supplied host underlay.
     pub async fn new_with_underlay(
         network: &slice_underlay::Underlay,
         config: &Config,
         auth_key: Option<String>,
     ) -> Result<Self, Error> {
         Self::new_inner(network, config, auth_key, None).await
+    }
+
+    /// Use the host network and the per-instance policy together.
+    pub async fn new_with_network_policy(
+        network: &slice_underlay::Underlay,
+        config: &Config,
+        auth_key: Option<String>,
+        policy: std::sync::Arc<dyn ts_runtime::policy::NodePolicy>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(network, config, auth_key, Some(policy)).await
     }
 
     async fn new_inner(
@@ -271,10 +288,20 @@ impl Device {
             keys,
         });
 
+        // Cancelling startup (including the caller's timeout) must retire
+        // the supervisor even when the caller never receives a Device.
+        struct Startup(Option<ts_runtime::ActorRef<ts_runtime::Runtime>>);
+        impl Drop for Startup {
+            fn drop(&mut self) {
+                if let Some(actor) = self.0.take() {
+                    actor.kill();
+                }
+            }
+        }
+        let mut startup = Startup(Some(rt.clone()));
         tokio::select! {
             biased;
             e = network.startup_failure(), if network.managed() => {
-                rt.kill();
                 return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
                     Error::ProtectFailed
                 } else { Error::UnderlayUnavailable });
@@ -288,6 +315,7 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
 
+        startup.0 = None;
         Ok(Self {
             runtime: rt,
             channel,

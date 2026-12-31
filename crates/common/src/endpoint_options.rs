@@ -146,7 +146,7 @@ impl Endpoint {
             EndpointKind::IkeV2Server(o) => o.common.inner_domain_resolver.as_ref(),
             EndpointKind::SstpClient(o) => o.common.inner_domain_resolver.as_ref(),
             EndpointKind::SstpServer(o) => o.common.inner_domain_resolver.as_ref(),
-            EndpointKind::Tailscale(_) => None,
+            EndpointKind::Tailscale(o) => o.inner_domain_resolver.as_ref(),
         }
     }
 
@@ -1081,6 +1081,8 @@ impl NestedDialerOptions {
 /// impossible without forking the Tailscale stack.
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleOptions {
+    pub inner_domain_resolver: Option<DomainResolver>,
+    pub tcp_congestion_control: String,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
     pub state_directory: String,

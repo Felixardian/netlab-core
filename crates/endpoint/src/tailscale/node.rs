@@ -234,7 +234,7 @@ pub(super) fn dl_error() -> String {
 // Endpoint
 // ----------------------------------------------------------------
 
-pub struct TailscaleEndpoint {
+pub(super) struct GoEndpoint {
     pub(super) tag: String,
     pub(super) sidecar: Arc<Sidecar>,
     pub(super) handle: i64,
@@ -253,7 +253,7 @@ pub struct TailscaleEndpoint {
     pub(super) node_keys_cache: Mutex<Option<(std::time::Instant, Vec<[u8; 32]>)>>,
 }
 
-impl Drop for TailscaleEndpoint {
+impl Drop for GoEndpoint {
     fn drop(&mut self) {
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
@@ -267,7 +267,7 @@ impl Drop for TailscaleEndpoint {
     }
 }
 
-impl TailscaleEndpoint {
+impl GoEndpoint {
     pub fn tag(&self) -> &str {
         &self.tag
     }
@@ -313,10 +313,6 @@ impl TailscaleEndpoint {
             .map_err(|e| msg(format!("tailscale sidecar task: {e}")))?
     }
 
-    pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
-        self.dial_tcp_exit(dst, None).await
-    }
-
     /// Dial with a parameterized-reference exit_node
     /// selection; the sidecar validates it against the
     /// configured exit node and errors explicitly when it
@@ -350,10 +346,6 @@ impl TailscaleEndpoint {
         } else {
             Ok(stream)
         }
-    }
-
-    pub async fn listen_packet(&self) -> Result<PacketConn, CoreError> {
-        self.listen_packet_exit(None).await
     }
 
     pub async fn listen_packet_exit(
@@ -682,13 +674,13 @@ impl adapter::Endpoint for TailscaleEndpoint {
         Box::pin(async move { TailscaleEndpoint::listen_packet(self).await })
     }
     fn local_addresses(&self) -> Vec<IpAddr> {
-        self.status.lock().unwrap().ips.clone()
+        self.cached_status().ips
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
     fn set_keep_idle_connections(&self, keep: bool) {
-        self.on_demand.set_keep_idle_connections(keep);
+        TailscaleEndpoint::set_keep_idle_connections(self, keep);
     }
 }
 
@@ -734,12 +726,12 @@ impl adapter::Endpoint for ExitNodeEndpoint {
 /// not block on authentication (official endpoint start does
 /// not either); dial/DNS/cert wait in the sidecar and the
 /// auth URL is logged + exposed in status.
-pub async fn start_endpoint(
+pub(super) async fn start_go(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: TailscaleOptions,
     dialer: common::DialerOptions,
-) -> Result<Arc<TailscaleEndpoint>, CoreError> {
+) -> Result<Arc<GoEndpoint>, CoreError> {
     let problems = dialer_problems(&dialer);
     if !problems.is_empty() {
         return Err(msg(format!(
@@ -875,7 +867,7 @@ pub async fn start_endpoint(
         engine.log_tagged(
             LogLevel::Info,
             &common::instance_log_tag("endpoint", "tailscale", &tag),
-            format!("waiting for authentication: {}", status.auth_url),
+            "waiting for Tailscale authentication".to_string(),
         );
     }
     if !status.prefs_error.is_empty() {
@@ -910,7 +902,7 @@ pub async fn start_endpoint(
         },
     );
 
-    let endpoint = Arc::new(TailscaleEndpoint {
+    let endpoint = Arc::new(GoEndpoint {
         tag: tag.clone(),
         sidecar: sidecar.clone(),
         handle,
@@ -1017,7 +1009,7 @@ pub async fn start_endpoint(
                             engine.log_tagged(
                                 LogLevel::Info,
                                 &common::instance_log_tag("endpoint", "tailscale", &tag),
-                                format!("waiting for authentication: {}", status.auth_url),
+                                "waiting for Tailscale authentication".to_string(),
                             );
                             last_auth_url = status.auth_url;
                         }

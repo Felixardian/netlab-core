@@ -23,6 +23,28 @@ pub struct Routes {
 
 /// Implementations must not block on I/O or call back into the runtime.
 pub trait NodePolicy: Debug + Send + Sync {
+    /// Optional native endpoint hooks. Unmodified SDK clients use the defaults.
+    fn listen_port(&self) -> u16 {
+        0
+    }
+    /// Offer the real bound UDP port to the instance mapper.
+    fn map_port(
+        &self,
+        _network: slice_underlay::Underlay,
+        _port: u16,
+    ) -> Option<tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>> {
+        None
+    }
+    /// Replace the current DNS view.
+    fn dns(&self, _view: ts_control::DnsView) {}
+    /// Include online exits when discovering paths.
+    fn probe_exits(&self) -> bool {
+        false
+    }
+    /// Called with the data plane locked. Return true to refresh routes.
+    fn rtt(&self, _peer: &Node, _sample: Option<std::time::Duration>) -> bool {
+        false
+    }
     /// A missing self update retains the last one. Peers are always a full view.
     fn rebuild(&self, local: Option<&Node>, peers: &[(PeerId, &Node)]) -> Routes;
     /// Additional inbound check after the control plane filter.
