@@ -1486,6 +1486,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "netlab-acl"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-endpoint-config"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-exit-node"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-magicdns"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-peer-state"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-portmap"
+version = "0.1.0"
+
+[[package]]
+name = "netlab-subnet-router"
+version = "0.1.0"
+
+[[package]]
 name = "netlink-packet-core"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2331,8 +2359,6 @@ dependencies = [
 [[package]]
 name = "tailscale"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d24ff7bfeedaf9bf8c3b198a9d306843f939df610bbc8c6b97d104a7c4f7a6da"
 dependencies = [
  "cfg-if",
  "rand 0.10.5",
@@ -2356,7 +2382,15 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "futures-util",
+ "ipnet",
  "jiff 1.1.1",
+ "netlab-acl",
+ "netlab-endpoint-config",
+ "netlab-exit-node",
+ "netlab-magicdns",
+ "netlab-peer-state",
+ "netlab-portmap",
+ "netlab-subnet-router",
  "rand 0.10.5",
  "rustix",
  "serde",
@@ -2367,8 +2401,13 @@ dependencies = [
  "ts_capabilityversion",
  "ts_control",
  "ts_control_serde",
+ "ts_dataplane",
  "ts_http_util",
  "ts_netstack_smoltcp",
+ "ts_packet",
+ "ts_packetfilter",
+ "ts_runtime",
+ "ts_transport",
  "zeroize",
 ]
 
