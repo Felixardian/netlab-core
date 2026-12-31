@@ -23,6 +23,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Env {
     pub network: slice_underlay::Underlay,
+    pub policy: Option<Arc<dyn crate::policy::NodePolicy>>,
     pub bus: ActorRef<RetainedBus>,
     pub scheduler: ActorRef<Scheduler>,
     pub registry: ActorRef<Registry>,
@@ -37,6 +38,7 @@ impl Env {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
             network: Default::default(),
+            policy: None,
             bus: RetainedBus::spawn_default(),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),

@@ -1,0 +1,389 @@
+diff --git a/tailscale-0.8.1/src/lib.rs b/tailscale-0.8.1/src/lib.rs
+--- a/tailscale-0.8.1/src/lib.rs
++++ b/tailscale-0.8.1/src/lib.rs
+@@ -228,6 +228,15 @@
+     /// # Ok(()) }
+     /// ```
+     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
++        Self::new_with_policy(config, auth_key, None).await
++    }
++
++    /// Experimental per-device policy. Installed before the runtime starts.
++    pub async fn new_with_policy(
++        config: &Config,
++        enrollment: Option<String>,
++        policy: Option<Arc<dyn ts_runtime::policy::NodePolicy>>,
++    ) -> Result<Self, Error> {
+         tracing::warn!(
+             "tailscale-rs is early software in active development, expect more bugs and missing features than usual."
+         );
+@@ -235,7 +244,8 @@
+         let keys = (&config.key_state).into();
+         let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
+             control_config: config.into(),
+-            auth_key,
++            auth_key: enrollment,
++            policy,
+             keys,
+         });
+
+diff --git a/ts_runtime-0.8.1/Cargo.toml b/ts_runtime-0.8.1/Cargo.toml
+--- a/ts_runtime-0.8.1/Cargo.toml
++++ b/ts_runtime-0.8.1/Cargo.toml
+@@ -34,6 +34,7 @@
+ ignored = ["tokio-test"]
+
+ [features]
++offline-node = []
+ console = ["kameo/console"]
+ otel = [
+     "kameo/otel",
+diff --git a/ts_runtime-0.8.1/src/lib.rs b/ts_runtime-0.8.1/src/lib.rs
+--- a/ts_runtime-0.8.1/src/lib.rs
++++ b/ts_runtime-0.8.1/src/lib.rs
+@@ -27,6 +27,8 @@
+ mod packetfilter;
+ mod path_discoverer;
+ pub mod peer_tracker;
++/// Optional, instance-local netmap and forwarding policy.
++pub mod policy;
+ mod registry;
+ mod retained_bus;
+ mod route_updater;
+@@ -50,6 +52,8 @@
+ pub struct Config {
+     /// The control configuration to use.
+     pub control_config: ts_control::Config,
++    /// Extra local restrictions for this device, installed before any I/O.
++    pub policy: Option<Arc<dyn policy::NodePolicy>>,
+     /// The auth key to use to connect to the control server.
+     pub auth_key: Option<String>,
+     /// The keys to use.
+@@ -61,7 +65,8 @@
+     type Args = Config;
+
+     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+-        let env = Env::new(config.keys);
++        let mut env = Env::new(config.keys);
++        env.policy = config.policy;
+
+         env.bus.link(&slf).await;
+         env.scheduler.link(&slf).await;
+diff --git a/ts_runtime-0.8.1/src/env.rs b/ts_runtime-0.8.1/src/env.rs
+--- a/ts_runtime-0.8.1/src/env.rs
++++ b/ts_runtime-0.8.1/src/env.rs
+@@ -22,6 +22,7 @@
+
+ #[derive(Clone)]
+ pub struct Env {
++    pub policy: Option<Arc<dyn crate::policy::NodePolicy>>,
+     pub bus: ActorRef<RetainedBus>,
+     pub scheduler: ActorRef<Scheduler>,
+     pub registry: ActorRef<Registry>,
+@@ -35,6 +36,7 @@
+     pub fn new(keys: ts_keys::NodeState) -> Self {
+         let notifier = ts_kv_store_kameo::Notifier::new();
+         Self {
++            policy: None,
+             bus: RetainedBus::spawn_default(),
+             scheduler: Scheduler::spawn_default(),
+             registry: Registry::spawn_default(),
+diff --git a/ts_runtime-0.8.1/src/peer_tracker.rs b/ts_runtime-0.8.1/src/peer_tracker.rs
+--- a/ts_runtime-0.8.1/src/peer_tracker.rs
++++ b/ts_runtime-0.8.1/src/peer_tracker.rs
+@@ -189,6 +189,7 @@
+
+ #[derive(Debug, Clone, Default)]
+ pub(crate) struct PeerState {
++    pub local: Option<Node>,
+     pub deletions: HashSet<PeerId>,
+     pub upserts: HashSet<PeerId>,
+ }
+@@ -201,7 +202,19 @@
+         msg: Arc<ts_control::StateUpdate>,
+         ctx: &mut Context<Self, Self::Reply>,
+     ) {
++        let local = self.env.policy.as_ref().and(msg.node.as_ref()).cloned();
+         let Some(peer_update) = &msg.peer_update else {
++            if local.is_some()
++                && let Err(e) = self
++                    .env
++                    .publish(Arc::new(PeerState {
++                        local,
++                        ..Default::default()
++                    }))
++                    .await
++            {
++                tracing::error!(error = %e, "publishing self update");
++            }
+             return;
+         };
+
+@@ -301,7 +314,11 @@
+
+         if let Err(e) = self
+             .env
+-            .publish(Arc::new(PeerState { upserts, deletions }))
++            .publish(Arc::new(PeerState {
++                local,
++                upserts,
++                deletions,
++            }))
+             .await
+         {
+             tracing::error!(error = %e, "publishing peer state update");
+diff --git a/ts_runtime-0.8.1/src/dataplane.rs b/ts_runtime-0.8.1/src/dataplane.rs
+--- a/ts_runtime-0.8.1/src/dataplane.rs
++++ b/ts_runtime-0.8.1/src/dataplane.rs
+@@ -26,6 +26,10 @@
+ };
+
+ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
++
++#[cfg(feature = "offline-node")]
++#[path = "offline.rs"]
++pub(crate) mod offline;
+
+ pub struct DataplaneActor {
+     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
+@@ -276,7 +280,9 @@
+         tracing::trace!("applying peer route update");
+
+         let dp = &mut *self.dataplane.inner().await;
+-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
++        if self.env.policy.is_none() {
++            dp.or_out.swap(msg.inner.overlay_out_routes.clone());
++        }
+
+         dp.ur_out.table = msg.inner.underlay_routes.clone();
+     }
+@@ -301,7 +307,10 @@
+     async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
+         {
+             let dp = &mut *self.dataplane.inner().await;
+-            dp.packet_filter = msg.0;
++            dp.packet_filter = match &self.env.policy {
++                Some(policy) => Arc::new(crate::policy::Intersection(msg.0, policy.clone())),
++                None => msg.0,
++            };
+         }
+
+         tracing::trace!("applied new packet filter");
+@@ -314,7 +323,9 @@
+     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
+         {
+             let dp = &mut *self.dataplane.inner().await;
+-            dp.src_filter_in = msg.0;
++            if self.env.policy.is_none() {
++                dp.src_filter_in = msg.0;
++            }
+         }
+
+         tracing::trace!("applied new source filter");
+@@ -343,6 +354,13 @@
+             for delete in &msg.deletions {
+                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
+             }
++
++            // Change both directions while packet processing is paused. Rebuild
++            // from the committed KV snapshot, never from a partial delta.
++            if let Some(policy) = &self.env.policy {
++                let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
++                crate::policy::install(&mut dp, policy.as_ref(), msg.local.as_ref(), &snapshot);
++            }
+         }
+
+         tracing::trace!("applied new peer state");
+diff --git a/ts_runtime-0.8.1/src/policy.rs b/ts_runtime-0.8.1/src/policy.rs
+new file mode 100644
+--- /dev/null
++++ b/ts_runtime-0.8.1/src/policy.rs
+@@ -0,0 +1,71 @@
++//! Per-runtime extension for experiments. No process-wide callbacks.
++use std::{fmt::Debug, sync::Arc};
++
++use ipnet::IpNet;
++use ts_bart::{RoutingTable, Table};
++use ts_control::Node;
++use ts_dataplane::{DataPlane, overlay_router::outbound::RouteAction};
++use ts_packetfilter::{Filter, PacketInfo, filter::CapIter};
++use ts_transport::PeerId;
++
++#[cfg(feature = "offline-node")]
++pub use crate::dataplane::offline::Offline;
++
++/// The selected subset of control-authorized routes. A block is a more
++/// specific exception (for example the LAN inside an exit default).
++#[derive(Default)]
++pub struct Routes {
++    /// One owner per prefix, used in both directions.
++    pub forward: Vec<(IpNet, PeerId)>,
++    /// Additional destinations excluded from the overlay.
++    pub block: Vec<IpNet>,
++}
++
++/// Implementations must not block on I/O or call back into the runtime.
++pub trait NodePolicy: Debug + Send + Sync {
++    /// A missing self update retains the last one. Peers are always a full view.
++    fn rebuild(&self, local: Option<&Node>, peers: &[(PeerId, &Node)]) -> Routes;
++    /// Additional inbound check after the control plane filter.
++    fn allow(&self, packet: &PacketInfo) -> bool;
++}
++
++pub(crate) fn install(
++    dp: &mut DataPlane,
++    policy: &dyn NodePolicy,
++    local: Option<&Node>,
++    peers: &[(PeerId, &Node)],
++) {
++    let routes = policy.rebuild(local, peers);
++    let mut outbound = Table::default();
++    let mut sources = Table::default();
++    // Never let an application grant a peer an unapproved source prefix.
++    let authorized: std::collections::HashSet<_> = peers
++        .iter()
++        .flat_map(|(id, node)| {
++            node.accepted_routes
++                .iter()
++                .map(move |net| (net.trunc(), *id))
++        })
++        .collect();
++    for (prefix, id) in routes.forward {
++        if authorized.contains(&(prefix, id)) {
++            outbound.insert(prefix, RouteAction::Wireguard(id));
++            sources.insert(prefix, id);
++        }
++    }
++    for prefix in routes.block {
++        outbound.insert(prefix, RouteAction::Drop);
++    }
++    dp.or_out.swap(outbound);
++    dp.src_filter_in = Arc::new(sources);
++}
++
++pub(crate) struct Intersection(pub Arc<dyn Filter + Send + Sync>, pub Arc<dyn NodePolicy>);
++
++impl Filter for Intersection {
++    fn match_for(&self, packet: &PacketInfo, caps: CapIter) -> Option<&str> {
++        self.0
++            .match_for(packet, caps)
++            .filter(|_| self.1.allow(packet))
++    }
++}
+diff --git a/ts_runtime-0.8.1/src/offline.rs b/ts_runtime-0.8.1/src/offline.rs
+new file mode 100644
+--- /dev/null
++++ b/ts_runtime-0.8.1/src/offline.rs
+@@ -0,0 +1,112 @@
++//! Only enabled by the experiment's dev dependency. No control runner,
++//! real underlay, resolver, host monitor or enrollment.
++use super::{ActorRef, Arc, Context, DataplaneActor, Env, Message, Spawn};
++use crate::{
++    packetfilter::PacketfilterUpdater, peer_tracker::PeerTracker, policy::NodePolicy,
++    retained_bus::Publish, route_updater::RouteUpdater,
++};
++use ts_dataplane::async_tokio::DataPlane;
++
++struct ReadPlane;
++
++impl Message<ReadPlane> for DataplaneActor {
++    type Reply = (Arc<DataPlane>,);
++
++    async fn handle(&mut self, _: ReadPlane, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
++        (self.dataplane.clone(),)
++    }
++}
++
++/// In-memory driver for the same peer tracker, packet filter, bus and
++/// dataplane actors used by a device. Only the control stream is injected.
++pub struct Offline {
++    env: Env,
++    tracker: ActorRef<PeerTracker>,
++    filter: ActorRef<PacketfilterUpdater>,
++    routes: ActorRef<RouteUpdater>,
++    plane: ActorRef<DataplaneActor>,
++}
++
++impl Offline {
++    /// Start just the offline subset of the runtime.
++    pub async fn start(
++        policy: Arc<dyn NodePolicy>,
++        state: &ts_keys::PersistState,
++    ) -> Result<Self, &'static str> {
++        let mut env = Env::new(state.into());
++        env.policy = Some(policy);
++        let tracker = PeerTracker::spawn(env.clone());
++        let filter = PacketfilterUpdater::spawn(env.clone());
++        let routes = RouteUpdater::spawn((env.clone(), 1.into()));
++        let plane = DataplaneActor::spawn(env.clone());
++        tracker
++            .wait_for_startup_result()
++            .await
++            .map_err(|_| "tracker")?;
++        filter
++            .wait_for_startup_result()
++            .await
++            .map_err(|_| "filter")?;
++        routes
++            .wait_for_startup_result()
++            .await
++            .map_err(|_| "routes")?;
++        plane.wait_for_startup_result().await.map_err(|_| "plane")?;
++        Ok(Self {
++            env,
++            tracker,
++            filter,
++            routes,
++            plane,
++        })
++    }
++
++    /// Drain both publishers and the bus in FIFO order, then synchronize on
++    /// the dataplane mailbox. No timing assumptions or background polling.
++    pub async fn apply(
++        &mut self,
++        update: ts_control::StateUpdate,
++    ) -> Result<Arc<DataPlane>, &'static str> {
++        let msg = Arc::new(update);
++        self.tracker
++            .ask(msg.clone())
++            .await
++            .map_err(|_| "tracking")?;
++        self.filter
++            .ask(msg.clone())
++            .await
++            .map_err(|_| "filtering")?;
++        self.env
++            .bus
++            .ask(Publish::unretained(()))
++            .await
++            .map_err(|_| "bus")?;
++        self.routes.ask(msg).await.map_err(|_| "self routes")?;
++        self.env
++            .bus
++            .ask(Publish::unretained(()))
++            .await
++            .map_err(|_| "route bus")?;
++        let (plane,) = self.plane.ask(ReadPlane).await.map_err(|_| "reading")?;
++        Ok(plane)
++    }
++
++    /// Stop every worker and inspect its shutdown result.
++    pub async fn shutdown(self) -> Result<(), &'static str> {
++        let mut ok = true;
++        macro_rules! stop {
++            ($actor:expr) => {{
++                ok &= $actor.stop_gracefully().await.is_ok();
++                ok &= $actor.wait_for_shutdown_result().await.is_ok();
++            }};
++        }
++        stop!(self.tracker);
++        stop!(self.filter);
++        stop!(self.routes);
++        stop!(self.plane);
++        stop!(self.env.scheduler);
++        stop!(self.env.registry);
++        stop!(self.env.bus);
++        ok.then_some(()).ok_or("offline shutdown")
++    }
++}

@@ -232,10 +232,28 @@ impl Device {
     }
 
     /// Use the per-device network for every connection attempt.
+    /// Use the default network with a local node policy.
+    pub async fn new_with_policy(
+        config: &Config,
+        auth_key: Option<String>,
+        policy: Option<std::sync::Arc<dyn ts_runtime::policy::NodePolicy>>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(&slice_underlay::Underlay::default(), config, auth_key, policy).await
+    }
+
     pub async fn new_with_underlay(
         network: &slice_underlay::Underlay,
         config: &Config,
         auth_key: Option<String>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(network, config, auth_key, None).await
+    }
+
+    async fn new_inner(
+        network: &slice_underlay::Underlay,
+        config: &Config,
+        auth_key: Option<String>,
+        policy: Option<std::sync::Arc<dyn ts_runtime::policy::NodePolicy>>,
     ) -> Result<Self, Error> {
         tracing::warn!(
             "tailscale-rs is early software in active development, expect more bugs and missing features than usual."
@@ -247,6 +265,7 @@ impl Device {
             .map_err(|_| Error::UnderlayUnavailable)?;
         let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
             network: network.clone(),
+            policy,
             control_config: config.into(),
             auth_key,
             keys,

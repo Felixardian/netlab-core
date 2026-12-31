@@ -19,6 +19,19 @@ bridge-checks = []
 
 [dependencies]
 slice-underlay = { path = "bridge" }
+netlab-acl = { path = "../acl" }
+netlab-endpoint-config = { path = "../endpoint-config" }
+netlab-exit-node = { path = "../exit-node" }
+netlab-magicdns = { path = "../magicdns" }
+netlab-peer-state = { path = "../peer-state" }
+netlab-portmap = { path = "../portmap" }
+netlab-subnet-router = { path = "../subnet-router" }
+serde = { version = "1", features = ["derive"] }
+ipnet = "2"
+ts_runtime = "=0.8.1"
+ts_transport = "=0.8.1"
+ts_packetfilter = "=0.8.1"
+
 tailscale = { version = "=0.8.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
@@ -35,11 +48,18 @@ ts_control = "=0.8.1"
 ts_control_serde = "=0.8.1"
 ts_http_util = "=0.8.1"
 
+[dev-dependencies]
+ts_dataplane = "=0.8.1"
+ts_packet = "=0.8.1"
+ts_runtime = { version = "=0.8.1", features = ["offline-node"] }
+socket2 = "0.6"
+ts_derp = "=0.8.1"
+ts_netcheck = "=0.8.1"
+
 # Persistent identity is opt-in. The live probe never opens this store.
 [target.'cfg(unix)'.dependencies]
 jni = "0.21.1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
-serde = { version = "1", features = ["derive"] }
 rustix = { version = "1", features = ["fs", "process"] }
 zeroize = "1"
 
@@ -53,10 +73,6 @@ kameo = { path = "forks/kameo-0.21.1" }
 ts_dataplane = { path = "forks/ts_dataplane-0.8.1" }
 ts_derp = { path = "forks/ts_derp-0.8.1" }
 
-[dev-dependencies]
-socket2 = "0.6"
-ts_derp = "=0.8.1"
-ts_netcheck = "=0.8.1"
 
 [profile.release]
 opt-level = "s"

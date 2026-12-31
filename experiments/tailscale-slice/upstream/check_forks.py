@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from check_shutdown import PACKAGES, ROOT, sources, copy_bridge
+from check_shutdown import PACKAGES, ROOT, copy_bridge, copy_logic, sources
 
 
 def check(work):
@@ -16,7 +16,8 @@ def check(work):
     shutil.copyfile(ROOT / "Cargo.lock", work / "Cargo.lock")
     manifest = (ROOT / "Cargo.toml").read_text()
     copy_bridge(work)
-    packages = [p for p in PACKAGES if p.startswith(("ts_runtime-", "ts_derp-", "ts_dataplane-"))]
+    copy_logic(work.parent)
+    packages = [p for p in PACKAGES if p.startswith("ts_")]
     members = ", ".join(f'"forks/{p}"' for p in packages)
     manifest = manifest.replace('members = ["bridge"]', '')
     excluded = ", ".join(f'"forks/{p}"' for p in PACKAGES if p not in packages)

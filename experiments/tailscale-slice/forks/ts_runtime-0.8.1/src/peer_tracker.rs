@@ -190,6 +190,7 @@ pub use msg_impl::*;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerState {
+    pub local: Option<Node>,
     pub deletions: HashSet<PeerId>,
     pub upserts: HashSet<PeerId>,
 }
@@ -202,7 +203,19 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
+        let local = self.env.policy.as_ref().and(msg.node.as_ref()).cloned();
         let Some(peer_update) = &msg.peer_update else {
+            if local.is_some()
+                && let Err(e) = self
+                    .env
+                    .publish(Arc::new(PeerState {
+                        local,
+                        ..Default::default()
+                    }))
+                    .await
+            {
+                tracing::error!(error = %e, "publishing self update");
+            }
             return;
         };
 
@@ -302,7 +315,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState { upserts, deletions }))
+            .publish(Arc::new(PeerState {
+                local,
+                upserts,
+                deletions,
+            }))
             .await
         {
             tracing::error!(error = %e, "publishing peer state update");
@@ -370,6 +387,7 @@ impl Message<slice_underlay::NetworkState> for PeerTracker {
             .publish(Arc::new(PeerState {
                 upserts,
                 deletions: Default::default(),
+                local: None,
             }))
             .await
         {

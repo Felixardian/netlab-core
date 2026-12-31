@@ -57,12 +57,22 @@ def copy_bridge(app):
         for rel, data in sources(src).items():
             (dest / rel).parent.mkdir(exist_ok=True, parents=True)
             (dest / rel).write_bytes(data)
+def copy_logic(directory):
+    # The slice is still an independent workspace. Copy only build inputs
+    # for its seven sibling path dependencies, never their target trees.
+    for crate in ("acl", "endpoint-config", "exit-node", "magicdns",
+                  "peer-state", "portmap", "subnet-router"):
+        for rel, data in sources(ROOT.parent / crate).items():
+            dest = directory / crate / rel
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            dest.write_bytes(data)
 
 
 def verify(directory):
     # Apply the exact upstream diff to *fresh*, checksum-verified releases.
     # Reject local drift before adding any test-only instrumentation.
-    subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch")],
+    subprocess.run(["git", "apply", "--no-index", str(HERE / "shutdown.patch"),
+                    str(HERE / "node.patch")],
                    cwd=directory, check=True)
     subprocess.run(["git", "apply", "--no-index", str(HERE / "android.patch")],
                    cwd=directory, check=True)
@@ -70,6 +80,7 @@ def verify(directory):
         local = ROOT / "forks" / package
         if sources(directory / package) != sources(local):
             raise SystemExit("Local fork differs from release + both patches: " + package)
+            raise SystemExit("Local fork differs from release + shutdown.patch + node.patch: " + package)
         name = package.rsplit("-", 1)[0]
         tree = subprocess.check_output(
             ["cargo", "tree", "--offline", "--locked", "--depth", "0", "-i", name],
@@ -89,6 +100,7 @@ def run(directory, mode, repeat):
         for package in PACKAGES:
             for path, data in sources(ROOT / "forks" / package).items():
                 (directory / package / path).write_bytes(data)
+    copy_logic(directory)
     app = directory / "app"
     app.mkdir()
     copy_bridge(app)
@@ -101,7 +113,11 @@ def run(directory, mode, repeat):
         (app / "src/lib.rs").write_text("// Original actor harness only.\n")
     shutil.copyfile(ROOT / "Cargo.lock", app / "Cargo.lock")
     manifest = (ROOT / "Cargo.toml").read_text()
-    manifest = manifest.replace("[dependencies]", '[dependencies]\nts_runtime = "=0.8.1"', 1)
+    if mode == "original":
+        # Only the candidate SDK has the opt-in node constructor and test driver.
+        manifest = manifest.replace(', features = ["offline-node"]', '')
+        lib = app / "src/lib.rs"
+        lib.write_text(lib.read_text().replace("pub mod node;", ""))
     manifest = manifest.replace('path = "forks/', 'path = "../')
     # Keep all seven release folders at the same depth as the real forks.
     # Their bridge path is relative to the original fork directories.
@@ -120,7 +136,7 @@ def run(directory, mode, repeat):
     (app / "src/bin/actor-cases.rs").write_text(
         'fn main() { ts_runtime::actor_cases::run(); }\n')
     print(mode, flush=True)
-    # Only the temporary lock gets a direct dependency for the harness.
+    # Both builds use the same set of dependency versions.
     # Execute through Cargo in the corresponding source tree, even when both
     # variants share a build cache. Never pick a binary by its filename alone.
     command = ["cargo", "run", "--offline", "--quiet", "--bin", "actor-cases", "--", mode]
