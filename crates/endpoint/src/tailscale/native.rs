@@ -17,6 +17,13 @@ mod ssh_server;
 #[cfg(unix)]
 mod taildrop;
 
+mod ingress;
+mod relay;
+mod udp;
+
+use tokio_util::sync::CancellationToken;
+const UDP_IDLE: Duration = Duration::from_secs(300);
+
 struct Host {
     engine: Weak<dyn DialContext>,
     tag: String,
@@ -60,8 +67,25 @@ impl sdk::ProtectHook for Host {
 
 // The control packet filter and source ownership check are mandatory. The
 // optional extra local ACL must not swallow all replies to outbound flows.
-fn local_policy() -> LocalPolicy {
+fn prefixes(entries: &[platform::EgressPrefix]) -> Vec<sdk::IpNet> {
+    let mut nets = entries
+        .iter()
+        .filter_map(|entry| {
+            let bits = u8::try_from(entry.bits).ok()?;
+            if bits == 0 || !platform::is_global_unicast(entry.network) {
+                return None;
+            }
+            Some(sdk::IpNet::new(entry.network, bits).ok()?.trunc())
+        })
+        .collect::<Vec<_>>();
+    nets.sort_unstable();
+    nets.dedup();
+    nets
+}
+
+fn local_policy(lan: Vec<sdk::IpNet>) -> LocalPolicy {
     LocalPolicy {
+        lan,
         rules: vec![sdk::AclRule {
             action: sdk::AclAction::Accept,
             src: vec!["*".into()],
@@ -107,9 +131,15 @@ fn preflight(
     options: &TailscaleOptions,
     dialer: &common::DialerOptions,
     has_crypto: bool,
-) -> Result<String, CoreError> {
+) -> Result<(String, Vec<sdk::IpNet>), CoreError> {
+    let lan = if options.exit_node_allow_lan_access || options.advertise_exit_node {
+        prefixes(&platform::egress_prefixes(true))
+    } else {
+        Vec::new()
+    };
     let mut errors = capability_problems(options, true);
     errors.extend(dialer_problems(dialer));
+    relay::validate(options, &mut errors);
     if options.ssh_server_enabled
         && !cfg!(all(
             unix,
@@ -124,11 +154,6 @@ fn preflight(
     for (set, name) in [
         (!cfg!(unix), "host socket protection on this platform"),
         (options.detour.is_some(), "detour"),
-        (options.relay_server_port.is_some(), "relay_server_port"),
-        (
-            !options.relay_server_static_endpoints.is_empty(),
-            "relay_server_static_endpoints",
-        ),
         (options.on_demand, "on_demand"),
         (
             options.ephemeral && options.auth_key.trim().is_empty(),
@@ -173,7 +198,7 @@ fn preflight(
         "advertise_routes":options.advertise_routes,"advertise_exit_node":options.advertise_exit_node,
         "advertise_tags":options.advertise_tags, "listen_port":options.listen_port,
     }).to_string();
-    if let Err(problems) = sdk::validate_with_crypto(&json, local_policy(), has_crypto) {
+    if let Err(problems) = sdk::validate_with_crypto(&json, local_policy(lan.clone()), has_crypto) {
         errors.extend(
             problems
                 .into_iter()
@@ -186,12 +211,16 @@ fn preflight(
             errors.join(", ")
         )));
     }
-    Ok(json)
+    Ok((json, lan))
 }
 
 pub(super) struct Native {
     pub tag: String,
     node: Arc<Node>,
+    engine: Weak<dyn DialContext>,
+    listeners: udp::Listeners,
+    stop: CancellationToken,
+    refresh_lan: bool,
     dial_timeout: Duration,
     idle: Option<Duration>,
     // Closing this sender also works if the endpoint drops outside a Tokio context.
@@ -223,10 +252,10 @@ impl Native {
                 }
             ),
         );
-        let config = preflight(&options, &dialer, crypto.is_some())?;
+        let (config, lan) = preflight(&options, &dialer, crypto.is_some())?;
         #[cfg(unix)]
         let prepared = services::Prepared::new(&options)?;
-        let policy = local_policy();
+        let policy = local_policy(lan);
         #[cfg(unix)]
         let policy = LocalPolicy {
             advertisement: prepared.advertisement(),
@@ -235,7 +264,7 @@ impl Native {
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
             tag: tag.clone(),
-            resolver: options.domain_resolver,
+            resolver: options.domain_resolver.clone(),
         });
         #[cfg(target_os = "android")]
         if platform::host::socket_protector().is_none() {
@@ -243,34 +272,102 @@ impl Native {
         }
         let network = Underlay::new(host.clone(), host);
         network.publish(1, sdk::NetworkEvent::Up)?;
+        let relay = relay::Prepared::new(&options, network.clone())?;
+        let ingress = Arc::new(ingress::Ingress::default());
+        let reserved = policy
+            .advertisement
+            .peer_api
+            .into_iter()
+            .chain(options.ssh_server_enabled.then_some(22))
+            .collect::<Vec<_>>();
+        let policy = LocalPolicy {
+            ingress: Some(ingress.clone()),
+            relay: relay
+                .as_ref()
+                .map(|r| r.server.clone() as Arc<dyn sdk::Relay>),
+            ..policy
+        };
         let node = Arc::new(
             Node::start_with_crypto(&config, policy, options.auth_key, network, crypto)
                 .await
                 .map_err(|e| msg(format!("native Tailscale start failed: {e}")))?,
         );
+        let idle = options
+            .udp_timeout
+            .as_deref()
+            .and_then(common::parse_duration);
+        let stop = CancellationToken::new();
         #[cfg(unix)]
-        let services = match prepared.start(node.clone()).await {
-            Ok(s) => s,
-            Err(e) => {
+        let services = services::Owner { stop: stop.clone() };
+        let engine_ref = Arc::downgrade(&engine);
+        let setup = {
+            let session = node.clone();
+            let shutdown = stop.clone();
+            let ingress = ingress.clone();
+            let engine = engine_ref.clone();
+            let tag = tag.clone();
+            async move {
+                let local = session
+                    .snapshot()
+                    .ok_or_else(|| msg("native service map unavailable"))?
+                    .me
+                    .ips;
+                #[cfg(unix)]
+                prepared.start(session, shutdown.clone()).await?;
+                ingress.start(engine, tag, local, reserved, idle.unwrap_or(UDP_IDLE))?;
+                if let Some(relay) = relay {
+                    relay.start(shutdown)
+                }
+                Ok::<_, CoreError>(())
+            }
+        };
+        // Browser login can return before a self map exists. Bind services
+        // only after identity validation, and stop the node on setup failure.
+        let setup = if matches!(node.auth_status(), AuthStatus::Ready) {
+            if let Err(e) = setup.await {
+                stop.cancel();
                 node.close().await;
                 return Err(e);
             }
+            None
+        } else {
+            Some(setup)
         };
-        #[cfg(unix)]
-        let shutdown = services.stop.clone();
-        let (stop, rx) = oneshot::channel();
+        let (drop_tx, rx) = oneshot::channel();
         let session = node.clone();
+        let shutdown = stop.clone();
+        let log_engine = engine_ref.clone();
+        let log_tag = tag.clone();
         runtime::spawn_scoped(async move {
-            tokio::select! {
-                _ = rx => {
-                    #[cfg(unix)]
-                    shutdown.cancel();
-                    session.close().await;
+            let deferred = async {
+                if let Some(setup) = setup {
+                    while !matches!(session.auth_status(), AuthStatus::Ready) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if let Err(error) = setup.await {
+                        if let Some(engine) = log_engine.upgrade() {
+                            engine.log_tagged(
+                                LogLevel::Error,
+                                &common::instance_log_tag("endpoint", "tailscale", &log_tag),
+                                format!("native listener setup failed: {error}"),
+                            );
+                        }
+                        return;
+                    }
                 }
-                _ = session.supervise() => {}
-            }
-            #[cfg(unix)]
+                std::future::pending().await
+            };
+            let close = tokio::select! {
+                _=rx=>true,
+                _=shutdown.cancelled()=>true,
+                _=deferred=>true,
+                _=session.supervise()=>false,
+            };
             shutdown.cancel();
+            ingress.stop();
+            if close {
+                session.close().await;
+            }
         });
         // Interactive login: surface the wait in the log when
         // the URL first appears (it may arrive after start
@@ -318,18 +415,24 @@ impl Native {
         Ok(Self {
             tag,
             node,
-            _stop: stop,
+            _stop: drop_tx,
+            engine: engine_ref,
+            listeners: Default::default(),
+            stop,
+            refresh_lan: options.exit_node_allow_lan_access || options.advertise_exit_node,
             #[cfg(unix)]
             services,
             dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
-            idle: options
-                .udp_timeout
-                .as_deref()
-                .and_then(common::parse_duration),
+            idle,
         })
     }
 
     pub fn rebind(&self) -> Result<(), CoreError> {
+        if self.refresh_lan {
+            self.node
+                .replace_lan(prefixes(&platform::egress_prefixes(true)))
+                .map_err(msg)?;
+        }
         self.node.rebind().map_err(msg)
     }
     pub fn status(&self) -> TailscaleStatus {
@@ -416,6 +519,12 @@ impl Native {
             .map_err(msg)?;
         Ok(Box::pin(stream))
     }
+    pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
+        self.listeners.listen(self, address).await
+    }
+    pub async fn close_listener(&self, id: i64) -> Result<(), CoreError> {
+        self.listeners.close(id).await
+    }
     pub async fn packet(&self, exit: Option<&str>) -> Result<PacketConn, CoreError> {
         check_exit(&self.node, exit)?;
         let ips = self
@@ -424,8 +533,8 @@ impl Native {
             .ok_or_else(|| msg("native Tailscale offline"))?
             .me
             .ips;
-        let v4 = self.node.bind_ephemeral(ips[0]).await.map_err(msg)?;
-        let v6 = self.node.bind_ephemeral(ips[1]).await.map_err(msg)?;
+        let v4 = self.listeners.ephemeral(&self.node, ips[0]).await?;
+        let v6 = self.listeners.ephemeral(&self.node, ips[1]).await?;
         Ok(Arc::new(Packet {
             node: self.node.clone(),
             exit: exit.map(str::to_owned),
@@ -482,9 +591,9 @@ struct DualUdp {
     readers: [tokio::task::AbortHandle; 2],
 }
 impl DualUdp {
-    fn new(v4: sdk::Datagram, v6: sdk::Datagram) -> Self {
+    fn new(v4: impl Into<Arc<sdk::Datagram>>, v6: impl Into<Arc<sdk::Datagram>>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let sockets = [Arc::new(v4), Arc::new(v6)];
+        let sockets = [v4.into(), v6.into()];
         let readers = sockets.clone().map(|s| {
             let tx = tx.clone();
             runtime::spawn_scoped(async move {
@@ -630,6 +739,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn route_and_relay_json_preserve_zero_and_reject_conflicts() {
+        let mut opts = parse(
+            r#"{"endpoints":[{"type":"tailscale","ephemeral":true,"advertise_routes":"10.4.5.0/24","advertise_exit_node":true,"relay_server_port":0,"relay_server_static_endpoints":["192.0.2.7:41000"]}]}"#,
+        );
+        assert_eq!(opts.relay_server_port, Some(0));
+        opts.auth_key = "synthetic-only".into();
+        let (json, _) = preflight(&opts, &Default::default(), false).unwrap();
+        assert!(json.contains("10.4.5.0/24") && !json.contains("synthetic-only"));
+        opts.relay_server_port = None;
+        assert!(preflight(&opts, &Default::default(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("relay_server_port"));
+        opts.relay_server_port = Some(8888);
+        opts.listen_port = 8888;
+        assert!(preflight(&opts, &Default::default(), false).is_err());
+        opts.listen_port = 0;
+        opts.advertise_routes = vec!["::/0".into()];
+        assert!(preflight(&opts, &Default::default(), false).is_err());
+    }
+
+    #[test]
+    fn host_lan_is_masked_deduplicated_and_never_default() {
+        let entry = |ip: &str, bits| platform::EgressPrefix {
+            network: ip.parse().unwrap(),
+            bits,
+            interface_index: 1,
+        };
+        let nets = prefixes(&[
+            entry("10.2.3.5", 24),
+            entry("10.2.3.0", 24),
+            entry("fd12::3", 64),
+            entry("0.0.0.0", 0),
+            entry("::1", 128),
+            entry("198.51.100.1", 33),
+        ]);
+        assert_eq!(
+            nets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["10.2.3.0/24", "fd12::/64"]
+        );
+        let json = r#"{"type":"tailscale","ephemeral":true,"exit_node":"auto","exit_node_allow_lan_access":true}"#;
+        sdk::validate(json, local_policy(nets)).unwrap();
+        assert!(sdk::validate(json, local_policy(Vec::new())).is_err());
+    }
+
     fn parse(json: &str) -> TailscaleOptions {
         let opts = option::parse(json).unwrap();
         let common::EndpointKind::Tailscale(ts) = &opts.endpoints[0].kind else {
@@ -677,7 +832,7 @@ mod tests {
         );
         ts.ephemeral = true;
         ts.auth_key = "synthetic-only".to_owned();
-        let wire = preflight(&ts, &Default::default(), false).unwrap();
+        let (wire, _) = preflight(&ts, &Default::default(), false).unwrap();
         assert!(!wire.contains("synthetic-only"));
         assert!(wire.contains("41641"));
     }
@@ -707,7 +862,7 @@ mod tests {
         let opts = parse(
             r#"{"endpoints":[{"type":"tailscale","ephemeral":true,
           "exit_node":"auto","advertise_exit_node":true,"on_demand":true,"system_interface":true,
-          "derp_region":1,"disable_control_derp_servers":true,"relay_server_port":0}]}"#,
+          "derp_region":1,"disable_control_derp_servers":true,"relay_server_port":41641,"listen_port":41641}]}"#,
         );
         let e = Native::start(
             Arc::new(super::super::tests::StubEngine {}),

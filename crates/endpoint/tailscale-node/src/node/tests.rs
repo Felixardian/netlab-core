@@ -539,14 +539,14 @@ async fn self_only_updates_rename_and_concurrent_instance_isolation() {
 
 // Only replace the physical underlay with queues. Feed complete IP packets
 // through the device actors' installed overlay, tunnel, filters and delivery.
-fn udp(port: u16) -> PacketMut {
+fn udp(port: u16, dst: [u8; 4]) -> PacketMut {
     let mut p = PacketMut::new(32);
     p[0] = 0x45;
     p[2..4].copy_from_slice(&32u16.to_be_bytes());
     p[8] = 64;
     p[9] = 17;
     p[12..16].copy_from_slice(&[100, 64, 0, 2]);
-    p[16..20].copy_from_slice(&[100, 64, 0, 1]);
+    p[16..20].copy_from_slice(&dst);
     p[20..22].copy_from_slice(&41000u16.to_be_bytes());
     p[22..24].copy_from_slice(&port.to_be_bytes());
     p[24..26].copy_from_slice(&12u16.to_be_bytes());
@@ -564,22 +564,51 @@ fn udp(port: u16) -> PacketMut {
 
 #[tokio::test]
 async fn two_encrypted_planes_only_deliver_the_permitted_datagram() {
+    encrypted_delivery(false).await;
+}
+
+#[tokio::test]
+async fn two_encrypted_planes_subnet_delivery_checks_control_and_local_acl() {
+    encrypted_delivery(true).await;
+}
+
+async fn encrypted_delivery(subnet: bool) {
+    let routes: &[&str] = if subnet { &["10.6.2.0/24"] } else { &[] };
+    let dst = if subnet {
+        [10, 6, 2, 5]
+    } else {
+        [100, 64, 0, 1]
+    };
     let mut receiver = Lab::new(
-        BASE,
+        if subnet {
+            r#"{"type":"tailscale","ephemeral":true,"advertise_routes":["10.6.2.0/24"]}"#
+        } else {
+            BASE
+        },
         LocalPolicy {
-            rules: vec![rule(AclAction::Accept, "tag:t2", "tag:t1:443")],
+            rules: vec![rule(
+                AclAction::Accept,
+                "tag:t2",
+                if subnet { "*:443" } else { "tag:t1:443" },
+            )],
             ..Default::default()
         },
     )
     .await;
-    let mut sender = Lab::new(BASE, LocalPolicy::default()).await;
-    let mut a = node(1, &[]);
+    let mut sender = Lab::new(
+        r#"{"type":"tailscale","ephemeral":true,"accept_routes":true}"#,
+        LocalPolicy::default(),
+    )
+    .await;
+    let mut a = node(1, routes);
     let mut b = node(2, &[]);
     a["Key"] = receiver.public.clone();
     b["Key"] = sender.public.clone();
     let mut send_map = full(vec![a]);
     send_map["Node"] = b.clone();
-    let rx = receiver.apply(full(vec![b])).await;
+    let mut recv_map = full(vec![b]);
+    recv_map["Node"] = node(1, routes);
+    let rx = receiver.apply(recv_map).await;
     let tx = sender.apply(send_map).await;
     {
         let mut left = tx.inner().await;
@@ -593,7 +622,7 @@ async fn two_encrypted_planes_only_deliver_the_permitted_datagram() {
             .table
             .insert(next_right, (1.into(), sink.into()));
         let init: Vec<_> = left
-            .process_outbound(vec![udp(443), udp(22)])
+            .process_outbound(vec![udp(443, dst), udp(22, dst)])
             .to_peers
             .into_values()
             .flatten()
@@ -616,7 +645,7 @@ async fn two_encrypted_planes_only_deliver_the_permitted_datagram() {
         let delivered = right.process_inbound(data).to_local;
         let packets = delivered.into_values().flatten().collect::<Vec<_>>();
         assert_eq!(packets.len(), 1);
-        assert!(packets[0].as_ref() == udp(443).as_ref());
+        assert!(packets[0].as_ref() == udp(443, dst).as_ref());
     }
     assert_eq!(
         receiver.policy.peer_state("p2").unwrap().phase,
@@ -892,6 +921,151 @@ async fn service_map_wire_advertisement_grants_and_revocation() {
         assert_eq!(p.receive_from, index == 1);
         assert_eq!(p.send_to, index == 1);
         assert_eq!(view.ssh_policy.unwrap()["rules"].is_array(), index < 2);
+    }
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn advertisement_requires_matching_self_approval_and_obeys_withdrawal() {
+    use ts_runtime::policy::NodePolicy;
+    let mut lab = Lab::new(
+        r#"{"type":"tailscale","ephemeral":true,"advertise_routes":["10.6.2.9/24","10.6.2.0/24","2001:db8:1::5/64"],"advertise_exit_node":true}"#,
+        LocalPolicy {
+            rules: vec![rule(AclAction::Accept, "*", "*:*")],
+            lan: vec!["192.0.2.0/24".parse().unwrap()],
+            ..Default::default()
+        },
+    ).await;
+    let mut host = ts_control_serde::HostInfo::default();
+    lab.policy.host_info(&mut host);
+    let value = serde_json::to_value(host).unwrap();
+    assert_eq!(
+        value["RoutableIPs"],
+        json!(["10.6.2.0/24", "2001:db8:1::/64", "0.0.0.0/0", "::/0"])
+    );
+    assert!(value.get("RoutableIps").is_none() && value.get("PeerRelay").is_none());
+    let policy = lab.policy.clone();
+    let allowed = |dst: &str| {
+        policy
+            .inbound(
+                ip(if dst.contains(':') {
+                    "fd7a:115c:a1e0::2"
+                } else {
+                    "100.64.0.2"
+                }),
+                ip(dst),
+                443,
+            )
+            .allowed
+    };
+    lab.apply(full(vec![node(2, &[])])).await;
+    assert!(!allowed("10.6.2.5") && !allowed("203.0.113.9"));
+    let mut update = full(vec![node(2, &[])]);
+    update["Node"] = node(1, &["10.6.2.0/24", "2001:db8:1::/64", "0.0.0.0/0", "::/0"]);
+    lab.apply(update).await;
+    for dst in [
+        "10.6.2.5",
+        "2001:db8:1::5",
+        "203.0.113.9",
+        "2001:db8:2::3",
+        "100.64.0.1",
+    ] {
+        assert!(allowed(dst), "{dst}");
+    }
+    for dst in [
+        "10.6.3.5",
+        "192.168.1.2",
+        "192.0.2.1",
+        "100.64.0.3",
+        "127.0.0.1",
+        "::1",
+        "fe80::1",
+        "ff02::1",
+    ] {
+        assert!(!allowed(dst), "{dst}");
+    }
+    assert!(policy.replace_lan(vec!["::/0".parse().unwrap()]).is_err());
+    policy
+        .replace_lan(vec!["203.0.113.0/24".parse().unwrap()])
+        .unwrap();
+    assert!(!allowed("203.0.113.9"));
+    lab.apply(json!({"Node":node(1,&[])})).await;
+    assert!(!allowed("10.6.2.5") && !allowed("2001:db8:1::5"));
+    lab.stop().await;
+}
+
+#[test]
+fn direct_sdk_does_not_accept_default_as_subnet_or_dual_exit() {
+    for config in [
+        r#"{"type":"tailscale","ephemeral":true,"advertise_routes":["0.0.0.0/0"]}"#,
+        r#"{"type":"tailscale","ephemeral":true,"advertise_routes":["::/0"]}"#,
+        r#"{"type":"tailscale","ephemeral":true,"advertise_exit_node":true,"exit_node":"auto"}"#,
+    ] {
+        assert!(validate(config, LocalPolicy::default()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn peer_relay_needs_current_disco_owner_and_explicit_grant() {
+    use ts_runtime::policy::NodePolicy;
+    #[derive(Default)]
+    struct Probe(std::sync::Mutex<Vec<[u8; 32]>>);
+    impl Relay for Probe {
+        fn allocate(&self, sender: [u8; 32], body: &[u8]) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().push(sender);
+            Some(body.to_vec())
+        }
+        fn retain(&self, allowed: &[[u8; 32]]) {
+            self.0.lock().unwrap().retain(|k| allowed.contains(k));
+        }
+    }
+    let relay = Arc::new(Probe::default());
+    let mut lab = Lab::new(
+        BASE,
+        LocalPolicy {
+            relay: Some(relay.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let policy = lab.policy.clone();
+    let mut host = ts_control_serde::HostInfo::default();
+    policy.host_info(&mut host);
+    let host = serde_json::to_value(&host).unwrap();
+    assert_eq!(host["PeerRelay"], true);
+    assert!(host.get("RoutableIPs").is_none());
+    let mut initial = full(vec![node(2, &[])]);
+    initial["Node"]["Key"] = lab.public.clone();
+    let key = tailscale::keys::DiscoKeyPair::random().public;
+    initial["Peers"][0]["DiscoKey"] = json!(key);
+    let sender = key.to_x25519_dalek().to_bytes();
+    let grant = json!({"PacketFilters":{"relay":[{"SrcIPs":["100.64.0.2"],"CapGrant":[{"Dsts":["100.64.0.1/32"],"CapMap":{"tailscale.com/cap/relay":null}}]}]}});
+    let mut disabled = initial["Node"].clone();
+    disabled["CapMap"] = json!({"disable-relay-server":null});
+    let mut wire = Vec::new();
+    for map in [
+        initial,
+        grant.clone(),
+        json!({"PacketFilters":{"relay":null}}),
+        grant,
+        json!({"Node":disabled}),
+    ] {
+        let encoded = serde_json::to_vec(&map).unwrap();
+        wire.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        wire.extend(encoded);
+    }
+    let stream = ts_control::client::map_stream_with(wire.as_slice(), |f, first| {
+        policy.observe_map(f, first)
+    });
+    futures_util::pin_mut!(stream);
+    for permitted in [false, true, false, true, false] {
+        lab.runtime
+            .apply(stream.next().await.unwrap())
+            .await
+            .unwrap();
+        assert!(policy.allocate_relay([0; 32], b"test").is_none());
+        assert_eq!(policy.allocate_relay(sender, b"test").is_some(), permitted);
+        assert_eq!(!relay.0.lock().unwrap().is_empty(), permitted);
     }
     lab.stop().await;
 }

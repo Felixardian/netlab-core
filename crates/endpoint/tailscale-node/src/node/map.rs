@@ -25,6 +25,7 @@ use ts_transport::PeerId;
 pub struct Peer {
     pub services: ServicePeer,
     pub(super) number: i64,
+    pub(super) disco: Option<[u8; 32]>,
     pub(super) expiry: Option<jiff::Timestamp>,
     pub(super) caps: BTreeMap<String, Vec<String>>,
     pub id: String,
@@ -40,6 +41,7 @@ impl Peer {
     fn from_node(n: &Node) -> Self {
         Self {
             number: n.id,
+            disco: n.disco_key.map(|k| k.to_x25519_dalek().to_bytes()),
             expiry: n.node_key_expiry,
             caps: n.node_capabilities.clone(),
             services: Default::default(),
@@ -66,6 +68,7 @@ pub struct Snapshot {
 #[derive(Clone)]
 struct Local {
     me: Peer,
+    accepted: Vec<ipnet::IpNet>,
     expiry: Option<jiff::Timestamp>,
     ips: [IpAddr; 2],
     suffix: String,
@@ -107,8 +110,10 @@ pub(super) struct Policy {
     dns: RwLock<Option<ts_control::DnsView>>,
     expected: tailscale::keys::NodePublicKey,
     local: LocalPolicy,
+    lan: RwLock<Vec<ipnet::IpNet>>,
     accept_dns: bool,
     accept_routes: bool,
+    advertised: Vec<ipnet::IpNet>,
     exit: ExitConfig,
     tables: RwLock<Tables>,
 }
@@ -161,8 +166,19 @@ impl Policy {
             dns: RwLock::default(),
             listen: config.listen_port,
             expected,
+            lan: RwLock::new(local.lan.clone()),
             local,
             accept_routes: config.accept_routes,
+            advertised: config
+                .advertise_routes
+                .iter()
+                .map(|route| {
+                    route
+                        .parse::<ipnet::IpNet>()
+                        .expect("normalized CIDR")
+                        .trunc()
+                })
+                .collect(),
             accept_dns: config.accept_dns,
             exit: ExitConfig {
                 mode,
@@ -177,6 +193,14 @@ impl Policy {
         self.expected = key;
     }
 
+    pub(super) fn replace_lan(&self, lan: Vec<ipnet::IpNet>) -> crate::Result {
+        if lan.iter().any(|n| n.prefix_len() == 0) || (self.exit.allow_lan_access && lan.is_empty())
+        {
+            return Err("invalid or missing host LAN prefixes");
+        }
+        *self.lan.write().map_err(|_| "LAN state unavailable")? = lan;
+        Ok(())
+    }
     pub(super) fn clear_rtt(&self) {
         if let Ok(mut t) = self.tables.write() {
             t.samples.clear();
@@ -285,6 +309,14 @@ impl Policy {
         {
             return None;
         }
+        // Rebind can precede the next control map. New LAN exclusions
+        // take effect immediately, the next route install retires old ones.
+        if view.exit.as_ref().is_some_and(|e| e.lan_access)
+            && !view.hosts.contains_key(&ip)
+            && self.lan.read().ok()?.iter().any(|n| n.contains(&ip))
+        {
+            return None;
+        }
         view.route(ip).map(str::to_owned)
     }
 
@@ -306,6 +338,52 @@ impl Policy {
         ))
     }
 
+    // The control plane must approve the same prefix we offered. A default
+    // never implicitly opens the host LAN or other tailnet destinations.
+    fn serves(&self, local: &Local, dst: IpAddr) -> bool {
+        if local.ips.contains(&dst) {
+            return true;
+        }
+        if dst.is_unspecified()
+            || dst.is_loopback()
+            || dst.is_multicast()
+            || tail_ranges().iter().any(|p| p.contains(dst))
+        {
+            return false;
+        }
+        self.advertised.iter().any(|p| {
+            p.contains(&dst)
+                && local.accepted.contains(p)
+                && (p.prefix_len() != 0
+                    || (!self
+                        .lan
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .any(|lan| lan.contains(&dst))
+                        && match dst {
+                            IpAddr::V4(v) => {
+                                !v.is_private() && !v.is_link_local() && !v.is_broadcast()
+                            }
+                            IpAddr::V6(v) => !v.is_unicast_link_local(),
+                        }))
+        })
+    }
+
+    fn relayers(&self) -> Vec<[u8; 32]> {
+        let Some(view) = self.snapshot() else {
+            return Vec::new();
+        };
+        if !view.me.services.valid || view.me.caps.contains_key("disable-relay-server") {
+            return Vec::new();
+        }
+        view.peers
+            .into_iter()
+            .filter(|peer| peer.services.relay)
+            .filter_map(|peer| peer.disco)
+            .collect()
+    }
+
     pub(super) fn inbound(&self, src: IpAddr, dst: IpAddr, port: u16) -> AclDecision {
         let Ok(view) = self.tables.read() else {
             return AclDecision::default();
@@ -316,7 +394,7 @@ impl Policy {
         if local
             .expiry
             .is_some_and(|until| until <= jiff::Timestamp::now())
-            || !local.ips.contains(&dst)
+            || !self.serves(local, dst)
             || src.is_ipv4() != dst.is_ipv4()
         {
             return AclDecision::default();
@@ -334,13 +412,18 @@ impl Policy {
                 .cloned()
                 .unwrap_or_default(),
             dst_ip: dst,
-            dst_tags: local.tags.clone(),
+            dst_tags: if local.ips.contains(&dst) {
+                local.tags.clone()
+            } else {
+                vec![]
+            },
             dst_port: port,
         };
         let dst_groups = self
             .local
             .groups
             .get(&local.id)
+            .filter(|_| local.ips.contains(&dst))
             .map(Vec::as_slice)
             .unwrap_or_default();
         acl::evaluate_with_dst_groups(&self.local.rules, &query, dst_groups)
@@ -479,9 +562,9 @@ impl Policy {
                 !next.hosts.contains_key(&net.addr) || net.prefix_len < host(net.addr).prefix_len
             })
             .collect();
+        let lan = self.lan.read().unwrap();
         if selected.lan_access {
-            next.blocks
-                .extend(self.local.lan.iter().copied().map(prefix));
+            next.blocks.extend(lan.iter().copied().map(prefix));
         }
         let mut hosts = Vec::new();
         let mut subnets = Vec::new();
@@ -516,7 +599,7 @@ impl Policy {
         };
         next.routes = subnet::build_routes(&hosts, &base);
         if selected.lan_access {
-            reserved.extend(self.local.lan.iter().copied().map(prefix));
+            reserved.extend(lan.iter().copied().map(prefix));
         }
         let imports = subnet::build_routes(
             &subnets,
@@ -544,10 +627,61 @@ impl Policy {
 impl NodePolicy for Policy {
     fn host_info<'a>(&'a self, host: &mut ts_control_serde::HostInfo<'a>) {
         self.local.advertisement.apply(host);
+        host.routable_ips = (!self.advertised.is_empty()).then(|| self.advertised.clone());
+        host.peer_relay = self.local.relay.is_some();
+    }
+    fn intercept(&self, packet: &[u8], output: &super::OverlayOutput) -> bool {
+        self.local
+            .ingress
+            .as_ref()
+            .is_some_and(|i| i.consume(packet, output))
+    }
+    fn allocate_relay(&self, sender: [u8; 32], body: &[u8]) -> Option<Vec<u8>> {
+        let relay = self.local.relay.as_ref()?;
+        if !self.relayers().contains(&sender) {
+            return None;
+        }
+        relay.allocate(sender, body)
     }
     fn observe_map(&self, frame: &ts_control_serde::MapResponse<'_>, first: bool) {
         if let Ok(mut services) = self.services.write() {
             services.update(frame, first);
+        }
+        if let Some(relay) = &self.local.relay {
+            if first || frame.derp_map.is_some() {
+                use ts_control_serde::DerpIpUsage::FixedAddr;
+                let mut servers = Vec::new();
+                for node in frame
+                    .derp_map
+                    .iter()
+                    .flat_map(|m| m.regions.values())
+                    .flat_map(|r| &r.nodes)
+                {
+                    let Some(port) = Option::<u16>::from(node.stun_port) else {
+                        continue;
+                    };
+                    if let FixedAddr(ip) = node.ipv4 {
+                        servers.push(std::net::SocketAddr::new(ip.into(), port));
+                    }
+                    if let FixedAddr(ip) = node.ipv6 {
+                        servers.push(std::net::SocketAddr::new(ip.into(), port));
+                    }
+                    if servers.len() >= 4 {
+                        break;
+                    }
+                }
+                relay.set_stun(servers);
+            }
+            if first {
+                relay.retain(&[]);
+            } else if frame.packet_filter.is_some()
+                || !frame.packet_filters.is_empty()
+                || frame.peers_removed.is_some()
+                || frame.peers.is_some()
+                || frame.peers_changed.is_some()
+            {
+                relay.retain(&self.relayers());
+            }
         }
     }
     fn listen_port(&self) -> u16 {
@@ -601,11 +735,15 @@ impl NodePolicy for Policy {
                 || addresses(n).iter().any(IpAddr::is_unspecified))
         {
             *view = Tables::default();
+            if let Some(relay) = &self.local.relay {
+                relay.retain(&[]);
+            }
             return Routes::default();
         }
         let local = update
             .map(|n| Local {
                 me: Peer::from_node(n),
+                accepted: n.accepted_routes.iter().map(ipnet::IpNet::trunc).collect(),
                 expiry: n.node_key_expiry,
                 ips: addresses(n),
                 suffix: n.tailnet.clone().unwrap_or_default(),
@@ -618,6 +756,10 @@ impl NodePolicy for Policy {
         };
         let (next, routes) = self.build(&view, local, peers);
         *view = next;
+        drop(view);
+        if let Some(relay) = &self.local.relay {
+            relay.retain(&self.relayers());
+        }
         routes
     }
 

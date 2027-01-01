@@ -2279,13 +2279,13 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slice-underlay"
 version = "0.1.0"
 dependencies = [
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
 ]
 
 [[package]]
 name = "slice-underlay"
 version = "0.1.0"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "socket2",
  "tokio",
@@ -2445,13 +2445,13 @@ dependencies = [
 [[package]]
 name = "tailscale"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "cfg-if",
  "rand 0.10.5",
  "serde",
  "serde_json",
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
  "thiserror 2.0.28",
  "tokio",
  "tracing",
@@ -2694,7 +2694,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "ts_array256"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "heapless",
  "smallvec",
@@ -2705,7 +2705,7 @@ dependencies = [
 [[package]]
 name = "ts_bart"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "ts_bart_packetfilter"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "hashbrown 0.17.2",
  "smallvec",
@@ -2732,7 +2732,7 @@ dependencies = [
 [[package]]
 name = "ts_bitset"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -2741,7 +2741,7 @@ dependencies = [
 [[package]]
 name = "ts_capabilityversion"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "serde",
 ]
@@ -2749,7 +2749,7 @@ dependencies = [
 [[package]]
 name = "ts_control"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2760,7 +2760,7 @@ dependencies = [
  "pin-project-lite",
  "serde",
  "serde_json",
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
  "thiserror 2.0.28",
  "tokio",
  "tokio-util",
@@ -2784,7 +2784,7 @@ dependencies = [
 [[package]]
 name = "ts_control_noise"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2806,7 +2806,7 @@ dependencies = [
 [[package]]
 name = "ts_control_serde"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "base64 0.23.1",
  "ipnet",
@@ -2825,7 +2825,7 @@ dependencies = [
 [[package]]
 name = "ts_dataplane"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bitrs",
  "bytes",
@@ -2845,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "ts_derp"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -2853,7 +2853,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
  "thiserror 2.0.28",
  "tokio",
  "tokio-util",
@@ -2872,7 +2872,7 @@ dependencies = [
 [[package]]
 name = "ts_disco_protocol"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "aead 0.6.1",
  "crypto_box",
@@ -2887,7 +2887,7 @@ dependencies = [
 [[package]]
 name = "ts_dynbitset"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "smallvec",
  "ts_bitset",
@@ -2896,7 +2896,7 @@ dependencies = [
 [[package]]
 name = "ts_http_util"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
  "futures",
@@ -2916,7 +2916,7 @@ dependencies = [
 [[package]]
 name = "ts_keys"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "crypto_box",
  "serde",
@@ -2929,7 +2929,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "smallvec",
  "thiserror 2.0.28",
@@ -2938,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_kameo"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "futures",
  "kameo",
@@ -2949,7 +2949,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_tokio"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "thiserror 2.0.28",
  "tokio",
@@ -2960,10 +2960,10 @@ dependencies = [
 [[package]]
 name = "ts_netcheck"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
  "stun-rs",
  "thiserror 2.0.28",
  "tokio",
@@ -2977,7 +2977,7 @@ dependencies = [
 [[package]]
 name = "ts_netmon"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bitflags 2.13.4",
  "bytes",
@@ -3004,7 +3004,7 @@ dependencies = [
 [[package]]
 name = "ts_netstack_smoltcp"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
  "flume",
@@ -3019,7 +3019,7 @@ dependencies = [
 [[package]]
 name = "ts_nodecapability"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "cfg-if",
  "serde",
@@ -3029,7 +3029,7 @@ dependencies = [
 [[package]]
 name = "ts_noise"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "aead 0.6.1",
  "blake2",
@@ -3045,7 +3045,7 @@ dependencies = [
 [[package]]
 name = "ts_packet"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "aead 0.6.1",
  "bytes",
@@ -3058,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
@@ -3069,7 +3069,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_serde"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "ipnet",
  "nom",
@@ -3082,7 +3082,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_state"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
@@ -3091,7 +3091,7 @@ dependencies = [
 [[package]]
 name = "ts_peercapability"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "serde",
  "url",
@@ -3100,7 +3100,7 @@ dependencies = [
 [[package]]
 name = "ts_runtime"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "bytes",
  "futures",
@@ -3110,7 +3110,7 @@ dependencies = [
  "kameo",
  "kameo_actors",
  "rand 0.10.5",
- "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa)",
+ "slice-underlay 0.1.0 (git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad)",
  "smallvec",
  "smol_str",
  "thiserror 2.0.28",
@@ -3144,12 +3144,12 @@ dependencies = [
 [[package]]
 name = "ts_time"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 
 [[package]]
 name = "ts_tls_util"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -3161,7 +3161,7 @@ dependencies = [
 [[package]]
 name = "ts_transport"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "dyn-eq",
  "dyn-hash",
@@ -3175,7 +3175,7 @@ dependencies = [
 [[package]]
 name = "ts_tunnel"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "aead 0.6.1",
  "aws-lc-rs",
@@ -3194,7 +3194,7 @@ dependencies = [
 [[package]]
 name = "ts_util"
 version = "0.8.1"
-source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=9378a63fc043c501968b0029b3b4f7327a061dfa#9378a63fc043c501968b0029b3b4f7327a061dfa"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=89a4ca7bd85a58402edc208ce1a901535289b0ad#89a4ca7bd85a58402edc208ce1a901535289b0ad"
 dependencies = [
  "futures-core",
  "heapless",

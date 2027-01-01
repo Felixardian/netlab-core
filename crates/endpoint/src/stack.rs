@@ -488,8 +488,8 @@ impl adapter::Endpoint for StackHandle {
 /// Forwarder for server endpoints: accepted inner flows go to the
 /// engine router with the endpoint tag as inbound (official:
 /// device handler -> router.NewConnectionEx).
-pub struct Forwarder {
-    pub engine: Arc<dyn DialContext>,
+pub struct Forwarder<E = Arc<dyn DialContext>> {
+    pub engine: E,
     pub inbound: String,
     pub udp_timeout: Duration,
     pub udp_nat_max: u32,
@@ -518,6 +518,46 @@ pub fn start_stack(
     mtu: usize,
     udp_timeout: Duration,
     forwarder: Option<Forwarder>,
+    packet_out: mpsc::Sender<Vec<u8>>,
+    stack_options: StackOptions,
+) -> Result<(Arc<StackHandle>, mpsc::Sender<Vec<u8>>), CoreError> {
+    start_stack_inner(
+        tag,
+        addresses,
+        mtu,
+        udp_timeout,
+        forwarder,
+        packet_out,
+        stack_options,
+    )
+}
+
+// A registered endpoint can be owned by its router. Let those callers
+// hold only a weak link between flows, without changing standalone servers.
+pub(crate) trait ForwardContext: Send + Sync + 'static {
+    fn router(&self) -> Option<Arc<dyn DialContext>>;
+    /// Optional notification for a packet demultiplexer sharing the device.
+    fn on_close(&self, _src: SocketAddr, _dst: SocketAddr) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+}
+impl ForwardContext for Arc<dyn DialContext> {
+    fn router(&self) -> Option<Arc<dyn DialContext>> {
+        Some(self.clone())
+    }
+}
+impl ForwardContext for std::sync::Weak<dyn DialContext> {
+    fn router(&self) -> Option<Arc<dyn DialContext>> {
+        self.upgrade()
+    }
+}
+
+pub(crate) fn start_stack_inner(
+    tag: String,
+    addresses: Vec<(IpAddr, u8)>,
+    mtu: usize,
+    udp_timeout: Duration,
+    forwarder: Option<Forwarder<impl ForwardContext>>,
     packet_out: mpsc::Sender<Vec<u8>>,
     stack_options: StackOptions,
 ) -> Result<(Arc<StackHandle>, mpsc::Sender<Vec<u8>>), CoreError> {
@@ -694,6 +734,7 @@ struct TcpFlow {
     /// Stack-dialed (local, remote) tuple, for the system
     /// bridge split; `None` for accepted server flows.
     tuple: Option<TcpTuple>,
+    on_close: Option<Box<dyn FnOnce() + Send>>,
     to_bridge: mpsc::Sender<Vec<u8>>,
     inbound: VecDeque<u8>,
     /// Bridge chunks waiting for inbound space, with
@@ -780,7 +821,7 @@ async fn run_stack(
     addresses: Vec<(IpAddr, u8)>,
     mtu: usize,
     udp_timeout: Duration,
-    forwarder: Option<Forwarder>,
+    forwarder: Option<Forwarder<impl ForwardContext>>,
     packet_out: mpsc::Sender<Vec<u8>>,
     mut cmd_rx: mpsc::Receiver<Cmd>,
     mut inner_rx: mpsc::Receiver<Vec<u8>>,
@@ -904,6 +945,9 @@ async fn run_stack(
             if dead {
                 engine.forget(id);
                 if let Some(flow) = flows.remove(&id) {
+                    if let Some(done) = flow.on_close {
+                        done();
+                    }
                     let to_bridge = flow.to_bridge;
                     runtime::spawn_scoped(async move {
                         let _ = to_bridge.send(Vec::new()).await;
@@ -974,6 +1018,7 @@ async fn run_stack(
                                 let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
                                 flows.insert(id, TcpFlow {
                                     tuple: Some((local, (dst.ip(), dst.port()))),
+                                    on_close: None,
                                     to_bridge,
                                     inbound: VecDeque::new(),
                                     held: VecDeque::new(),
@@ -1195,7 +1240,7 @@ fn handle_inner(
     udp_port_owner: &HashMap<u16, u16>,
     udp_nat: &mut UdpNatMap,
     udp_reply_tx: &mpsc::Sender<UdpReply>,
-    forwarder: &Option<Forwarder>,
+    forwarder: &Option<Forwarder<impl ForwardContext>>,
     stack_options: &StackOptions,
     packet_out: &mpsc::Sender<Vec<u8>>,
     mtu: usize,
@@ -1272,7 +1317,9 @@ fn handle_inner(
                 });
                 tx
             });
-            let engine = forwarder.engine.clone();
+            let Some(engine) = forwarder.engine.router() else {
+                return;
+            };
             let inbound = forwarder.inbound.clone();
             let timeout = forwarder.udp_timeout;
             let nat_max = forwarder.udp_nat_max;
@@ -1334,6 +1381,10 @@ fn handle_inner(
                         let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
                         entry.insert(TcpFlow {
                             tuple: None,
+                            on_close: forwarder.engine.on_close(
+                                SocketAddr::new(parsed.src, src_port),
+                                SocketAddr::new(parsed.dst, dst_port),
+                            ),
                             to_bridge,
                             inbound: VecDeque::new(),
                             held: VecDeque::new(),
@@ -1346,7 +1397,9 @@ fn handle_inner(
                         });
                         // Bridge accepted flow to the engine router.
                         let stream = bridge_stream(id, from_stack, flow_tx.clone());
-                        let engine = forwarder.engine.clone();
+                        let Some(engine) = forwarder.engine.router() else {
+                            return;
+                        };
                         let target = Target {
                             host: match &forwarder.dst_rewrite {
                                 Some(rewrite) => rewrite(parsed.dst).to_string(),
@@ -1415,7 +1468,9 @@ fn handle_inner(
                 let identifier = u16::from_be_bytes([payload[4], payload[5]]);
                 let sequence = u16::from_be_bytes([payload[6], payload[7]]);
                 let data = payload[8..].to_vec();
-                let engine = forwarder.engine.clone();
+                let Some(engine) = forwarder.engine.router() else {
+                    return;
+                };
                 let inbound = forwarder.inbound.clone();
                 let packet_out = packet_out.clone();
                 let packet_drops = packet_drops.clone();
@@ -1800,6 +1855,7 @@ mod bounded_queue_tests {
         let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
         TcpFlow {
             tuple: None,
+            on_close: None,
             to_bridge,
             inbound: vec![1u8; bytes].into(),
             held: VecDeque::new(),
