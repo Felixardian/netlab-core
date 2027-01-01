@@ -46,6 +46,7 @@ pub struct ServicePeer {
     pub valid: bool,
     pub send_to: bool,
     pub receive_from: bool,
+    pub relay: bool,
 }
 
 struct Record {
@@ -114,6 +115,7 @@ struct Grant {
     dst: Vec<ipnet::IpNet>,
     send: bool,
     target: bool,
+    relay: bool,
 }
 
 fn grants(rules: &[FilterRule<'_>]) -> Vec<Grant> {
@@ -123,7 +125,8 @@ fn grants(rules: &[FilterRule<'_>]) -> Vec<Grant> {
             let has = |name: &str| grant.peer_caps.keys().any(|k| k.0 == name);
             let target = has("https://tailscale.com/cap/file-sharing-target");
             let send = has("https://tailscale.com/cap/file-send");
-            if send || target {
+            let relay = has("tailscale.com/cap/relay");
+            if send || target || relay {
                 let src = rule
                     .src_ips
                     .iter()
@@ -137,6 +140,7 @@ fn grants(rules: &[FilterRule<'_>]) -> Vec<Grant> {
                     dst: grant.dsts.clone(),
                     send,
                     target,
+                    relay,
                 });
             }
         }
@@ -244,6 +248,7 @@ impl ServiceMap {
                 {
                     send |= g.target;
                     recv |= g.send;
+                    info.relay |= g.relay && me.services.valid && info.valid;
                 }
             }
             let enabled = me.services.valid && info.valid && me.services.file_sharing;

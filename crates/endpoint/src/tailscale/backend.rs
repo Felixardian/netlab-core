@@ -7,7 +7,7 @@ pub const BACKEND_ENV: &str = "SING_BOX_TAILSCALE_BACKEND";
 enum Backend {
     Go(Arc<node::GoEndpoint>),
     #[cfg(feature = "with_tailscale")]
-    Rust(native::Native),
+    Rust(Box<native::Native>),
 }
 
 pub struct TailscaleEndpoint(Backend);
@@ -32,7 +32,7 @@ pub async fn start_endpoint(
         #[cfg(feature = "with_tailscale")]
         return native::Native::start(engine, tag, options, dialer)
             .await
-            .map(|n| Arc::new(TailscaleEndpoint(Backend::Rust(n))));
+            .map(|n| Arc::new(TailscaleEndpoint(Backend::Rust(Box::new(n)))));
     }
     node::start_go(engine, tag, options, dialer)
         .await
@@ -100,10 +100,18 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
-        self.go("explicit UDP listeners")?.listen_udp(address).await
+        match &self.0 {
+            Backend::Go(go) => go.listen_udp(address).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.listen_udp(address).await,
+        }
     }
     pub async fn close_listener(&self, id: i64) -> Result<(), CoreError> {
-        self.go("explicit UDP listeners")?.close_listener(id).await
+        match &self.0 {
+            Backend::Go(go) => go.close_listener(id).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.close_listener(id).await,
+        }
     }
     pub async fn dns_exchange(
         &self,

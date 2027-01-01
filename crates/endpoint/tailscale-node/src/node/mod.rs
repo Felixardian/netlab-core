@@ -33,11 +33,28 @@ use tailscale::{
 };
 use tokio::time::timeout;
 
+pub use slice_underlay::GuardedUdp;
+pub use ts_runtime::policy::OverlayOutput;
+
+/// Optional second consumer, downstream of authenticated ingress filtering.
+pub trait Ingress: Send + Sync {
+    fn consume(&self, packet: &[u8], reply: &OverlayOutput) -> bool;
+}
+
+/// Device-owned peer relay. Only authenticated, authorized requesters reach allocate.
+pub trait Relay: Send + Sync {
+    fn allocate(&self, sender: [u8; 32], body: &[u8]) -> Option<Vec<u8>>;
+    fn retain(&self, allowed: &[[u8; 32]]);
+    fn set_stun(&self, _servers: Vec<SocketAddr>) {}
+}
+
 /// Extra local restrictions. An empty ACL denies all inbound packets.
 /// LANs are supplied by the host. Group membership is indexed by stable ID.
 #[derive(Default)]
 pub struct LocalPolicy {
     pub advertisement: Advertisement,
+    pub ingress: Option<Arc<dyn Ingress>>,
+    pub relay: Option<Arc<dyn Relay>>,
     pub rules: Vec<AclRule>,
     pub lan: Vec<ipnet::IpNet>,
     pub groups: BTreeMap<String, Vec<String>>,
@@ -573,6 +590,11 @@ impl Node {
                 return;
             }
         }
+    }
+
+    /// Refresh the directly connected prefixes before changing underlays.
+    pub fn replace_lan(&self, lan: Vec<IpNet>) -> crate::Result {
+        self.policy.replace_lan(lan)
     }
 
     pub fn rebind(&self) -> crate::Result {

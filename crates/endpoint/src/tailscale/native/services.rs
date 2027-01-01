@@ -57,10 +57,7 @@ impl Prepared {
             ssh_keys: vec![],
         }
     }
-    pub async fn start(self, node: Arc<Node>) -> Result<Owner, CoreError> {
-        let owner = Owner {
-            stop: CancellationToken::new(),
-        };
+    pub async fn start(self, node: Arc<Node>, stop: CancellationToken) -> Result<(), CoreError> {
         let view = node
             .snapshot()
             .ok_or_else(|| msg("service map unavailable"))?;
@@ -83,8 +80,7 @@ impl Prepared {
         let app = Arc::new(self);
         let limit = Arc::new(tokio::sync::Semaphore::new(64));
         for listener in listeners {
-            let (app, node, stop, limit) =
-                (app.clone(), node.clone(), owner.stop.clone(), limit.clone());
+            let (app, node, stop, limit) = (app.clone(), node.clone(), stop.clone(), limit.clone());
             runtime::spawn_scoped(async move {
                 loop {
                     let stream = tokio::select! {
@@ -123,7 +119,7 @@ impl Prepared {
                 }
             });
         }
-        Ok(owner)
+        Ok(())
     }
 }
 

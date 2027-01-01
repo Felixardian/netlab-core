@@ -81,23 +81,24 @@ impl Prepared {
                 "persistent identity requires a host storage crypto provider",
             ));
         }
-        if !raw.advertise_routes.is_empty() {
+        if raw.advertise_routes.iter().any(|route| {
+            route
+                .trim()
+                .parse::<ipnet::IpNet>()
+                .is_ok_and(|p| p.prefix_len() == 0)
+        }) {
             errors.push(problem(
                 "advertise_routes",
-                "route advertisement is unsupported",
+                "use advertise_exit_node for default routes",
             ));
         }
-        if raw.advertise_exit_node == Some(true) {
+        if raw.advertise_exit_node == Some(true)
+            && raw.exit_node.as_ref().is_some_and(|s| !s.trim().is_empty())
+        {
             errors.push(problem(
-                "advertise_exit_node",
-                "exit advertisement is unsupported",
+                "exit_node",
+                "cannot use and advertise an exit together",
             ));
-            if raw.exit_node.as_ref().is_some_and(|s| !s.trim().is_empty()) {
-                errors.push(problem(
-                    "exit_node",
-                    "cannot use and advertise an exit together",
-                ));
-            }
         }
         if local.lan.iter().any(|net| net.prefix_len() == 0) {
             errors.push(problem("lan", "a local prefix cannot be a default route"));
