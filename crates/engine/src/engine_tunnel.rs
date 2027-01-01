@@ -120,6 +120,11 @@ impl Engine {
         self.tunnel.connection_count()
     }
 
+    /// Active count and a per-engine change counter for snapshot consumers.
+    pub fn connection_summary(&self) -> (usize, u64) {
+        self.tunnel.connection_summary()
+    }
+
     pub fn udp_session_count(&self) -> usize {
         self.tunnel.udp_session_count()
     }

@@ -6,7 +6,7 @@ use crate::loadbalance::LoadBalanceState;
 #[allow(unused_imports)]
 use crate::manager::GroupManager;
 #[allow(unused_imports)]
-use crate::urltest::{CheckingGuard, LoopGuard, UrlTestState};
+use crate::urltest::{CheckingGuard, UrlTestState};
 #[allow(unused_imports)]
 use common::{msg, CoreError, Target};
 #[allow(unused_imports)]

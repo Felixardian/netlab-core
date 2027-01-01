@@ -2367,6 +2367,23 @@ impl FlowDispatcher {
         self.inner.lock().unwrap().entries.len()
     }
 
+    /// Align the stack wake with the dispatcher's existing 30 s gate.
+    /// A rate-limited warning still needs the normal maintenance cadence.
+    pub(crate) fn next_sweep_delay(&self) -> Option<Duration> {
+        let inner = self.inner.lock().unwrap();
+        if inner.exhausted_pending_log {
+            return Some(Duration::ZERO);
+        }
+        Self::has_entries(&inner).then(|| SWEEP_INTERVAL.saturating_sub(inner.last_sweep.elapsed()))
+    }
+
+    fn has_entries(inner: &Inner) -> bool {
+        !inner.entries.is_empty()
+            || !inner.judging.is_empty()
+            || !inner.udp_sessions.is_empty()
+            || !inner.udp_by_id.is_empty()
+    }
+
     /// Whether the periodic sweep has anything to expire:
     /// flow entries, held judging packets, accepted-UDP
     /// sessions, or a pending exhausted-selector log. The
@@ -2374,11 +2391,7 @@ impl FlowDispatcher {
     /// dispatcher is empty instead of waking on a cadence.
     pub fn has_sweepable_state(&self) -> bool {
         let inner = self.inner.lock().unwrap();
-        !inner.entries.is_empty()
-            || !inner.judging.is_empty()
-            || !inner.udp_sessions.is_empty()
-            || !inner.udp_by_id.is_empty()
-            || inner.exhausted_pending_log
+        Self::has_entries(&inner) || inner.exhausted_pending_log
     }
 
     /// Whether the selector-exhausted warning should be logged

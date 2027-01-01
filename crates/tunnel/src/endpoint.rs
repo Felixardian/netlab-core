@@ -615,14 +615,7 @@ impl TunnelManager {
                             }
                         });
                     }
-                    // protocol/tun/inbound.go: the oom-killer
-                    // service state is the stack memory-
-                    // pressure source (nil upstream when the
-                    // service is absent; ours stays None=0
-                    // until the timer runs).
-                    if channel.memory_pressure.is_none() {
-                        channel.memory_pressure = Some(self.host().oom_pressure());
-                    }
+                    self.attach_tun_pressure(&mut channel);
                     let ctx: Arc<dyn DialContext> = self.host().dial_context()?;
                     crate::tun::start_tun_stack_batched(
                         ctx,
@@ -666,14 +659,27 @@ impl TunnelManager {
             .await
     }
 
+    // protocol/tun/inbound.go: an absent oom-killer has no pressure
+    // source. Installing a permanent zero would force 1 Hz maintenance
+    // even on a completely idle fd. Preserve a host-supplied source.
+    fn attach_tun_pressure(&self, channel: &mut adapter::PacketChannel) {
+        if channel.memory_pressure.is_none()
+            && self
+                .options
+                .services
+                .iter()
+                .any(|s| s.service_type == "oom-killer")
+        {
+            channel.memory_pressure = Some(self.host().oom_pressure());
+        }
+    }
+
     async fn start_tun_entry(
         self: &Arc<Self>,
         tag: &str,
         mut channel: adapter::PacketChannel,
     ) -> Result<crate::tun::TunHandle, CoreError> {
-        if channel.memory_pressure.is_none() {
-            channel.memory_pressure = Some(self.host().oom_pressure());
-        }
+        self.attach_tun_pressure(&mut channel);
         let options = self
             .tun_options(tag)
             .ok_or_else(|| msg(format!("tun inbound not found: {tag}")))?;

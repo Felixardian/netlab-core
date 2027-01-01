@@ -252,9 +252,25 @@ def run(args, stack):
     require(before["connections"] == len(details), "status count disagrees with snapshot")
     require(len(details) >= args.flows, "lost active connections")
     print(f"Ready pid={os.getpid()} active={len(details)} first={first}", flush=True)
+    if args.threads:
+        import idle_threads
+        thread_start = idle_threads.snapshot()
+    loads = 0
+    stamp = None
     cpu0, start = time.process_time(), time.monotonic()
     for tick in range(args.seconds):
-        if args.poll != "none":
+        if args.poll == "ledger":
+            hub.call("service.connections", service=service)
+            loads += 1
+        elif args.poll == "changed":
+            current = status()
+            key = tuple(current[field] for field in (
+                "generation", "connection_revision", "traffic_up", "traffic_down"))
+            if key != stamp:
+                hub.call("service.connections", service=service)
+                loads += 1
+                stamp = key
+        elif args.poll != "none":
             status()
         if args.poll == "all":
             for method in ("service.memoryStats", "service.connections", "ui.dnsCache"):
@@ -262,13 +278,15 @@ def run(args, stack):
         time.sleep(max(0, start + tick + 1 - time.monotonic()))
     cpu = time.process_time() - cpu0
     wall = time.monotonic() - start
+    if args.threads:
+        idle_threads.report(thread_start, idle_threads.snapshot(), wall)
     after = status()
     pending = bool(select.select([host, sink], [], [], 0)[0])
     delta = {k: after[k] - before[k] for k in ("traffic_up", "traffic_down")}
     print(json.dumps(dict(uploads=args.uploads, build=args.library.stem, protocol=args.protocol, flows=args.flows,
                           window=args.window, first=first, poll=args.poll, dns_attempts=attempts,
                           active=after["connections"], wall_s=round(wall, 3), cpu_s=round(cpu, 6),
-                          pending=pending, **delta)), flush=True)
+                          pending=pending, ledger_reads=loads, **delta)), flush=True)
     require(wall >= args.seconds, "short measurement")
     require(not any(delta.values()) and not pending, "unexpected traffic during idle window")
     require(after["connections"] == len(details), "connection count changed while idle")
@@ -285,7 +303,8 @@ if __name__ == "__main__":
     parser.add_argument("--uploads", type=int, default=0, help="1400-byte packets on first flow")
     parser.add_argument("--window", type=int, default=128)
     parser.add_argument("--seconds", type=int, default=300)
-    parser.add_argument("--poll", choices=["none", "status", "all"], default="status")
+    parser.add_argument("--threads", action="store_true", help="per-thread CPU (macOS only)")
+    parser.add_argument("--poll", choices=["none", "status", "all", "ledger", "changed"], default="status")
     parser.add_argument("--baseline", action="store_true", help="measure even if stalled or hot")
     options = parser.parse_args()
     require(0 <= options.flows <= 1000 and 1 <= options.window <= 65535
