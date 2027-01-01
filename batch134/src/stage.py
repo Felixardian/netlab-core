@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = 'd35840053e9f11414aa54b4a67436c4444c70400c7e726b6e92d5fffdc01820d'
+BASE = 'b23545c9943626d71318bc7e86537940f1e05326923590e78fc948802d383f9a'
 CONFIGS = {'a': '9dc3fd1944ac2c6ff01b6c5a619873271d1f3f30e2f07016c8ca0b91213ce689',
            'b': '7a9028fd1241ead38b97ab00fce76d0664dc8939ea12a1ba3e9808a6c5814d62'}
 
@@ -35,7 +35,7 @@ def snapshot(repo, dst=None):
             check(not src.is_symlink())
             if src.is_file() and src.name != '.DS_Store' and 'target' not in src.relative_to(repo).parts:
                 files.append(src.relative_to(repo))
-    check(len(files) == 1035)
+    check(len(files) == 923)
     h = sha256()
     for rel in sorted(files):
         src = repo / rel

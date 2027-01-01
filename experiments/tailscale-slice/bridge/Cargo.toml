@@ -5,10 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 license = "GPL-3.0-only"
 publish = false
+description = "Re-export shim: the underlay now lives in the Felixardian/tailscale-rs netlab-hooks fork"
 
 [dependencies]
-netlab-portmap = { path = "../../portmap" }
-socket2 = "0.6"
-tokio = { version = "1", features = ["net", "sync", "io-util", "macros", "rt", "time"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-tracing = "0.1"
+slice-underlay-fork = { package = "slice-underlay", git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }

@@ -140,13 +140,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Populate Cargo cache with pinned SDK
-        run: |
-          mkdir -p /tmp/sdk-fetch/src
-          printf '[package]\nname="sdk-fetch"\nversion="0.0.0"\nedition="2021"\n[dependencies]\ntailscale="=0.8.1"\nts_runtime="=0.8.1"\nts_dataplane="=0.8.1"\nts_derp="=0.8.1"\nkameo="=0.21.1"\n' > /tmp/sdk-fetch/Cargo.toml
-          echo 'fn main(){}' > /tmp/sdk-fetch/src/main.rs
-          cargo fetch --manifest-path /tmp/sdk-fetch/Cargo.toml
-      - run: python3 -B upstream/prepare_node.py
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --all-targets -- -D warnings
