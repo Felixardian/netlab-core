@@ -7,7 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "89a4ca7bd85a58402edc208ce1a901535289b0ad" }
+etherparse = "0.19"
+slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "a38ebddd68921f656a8c01e684e317cbc3b223fa" }
 netlab-acl = { path = "../../../experiments/acl" }
 netlab-endpoint-config = { path = "../../../experiments/endpoint-config" }
 netlab-exit-node = { path = "../../../experiments/exit-node" }

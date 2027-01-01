@@ -675,12 +675,8 @@ impl adapter::Endpoint for TailscaleEndpoint {
 
 /// Derived exit-node endpoint (beta.5+ Tag Options,
 /// official protocol/tailscale/exit.go DeriveOutbound):
-/// shares the base tsnet node and carries the exit_node
-/// selection into every dial. The sidecar selects it
-/// only when it names the endpoint's configured exit
-/// node and errors explicitly otherwise (tsnet prefs are
-/// node-global; there is no per-dial exit node), so a
-/// mismatched selection never silently dials direct.
+/// shares the base node. Rust binds each selected socket before traffic
+/// starts. The Go adapter requires an exact match with tsnet global prefs.
 pub struct ExitNodeEndpoint {
     base: Arc<TailscaleEndpoint>,
     exit_node: String,

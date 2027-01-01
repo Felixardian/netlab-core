@@ -156,7 +156,7 @@ struct SendFile {
     size: i64,
 }
 impl Native {
-    pub(in crate::tailscale) fn taildrop_send(
+    pub(in crate::tailscale) async fn taildrop_send(
         &self,
         req: Value,
     ) -> Result<SidecarSession, CoreError> {
@@ -166,10 +166,12 @@ impl Native {
             return Err(msg("invalid Taildrop peer, name or size"));
         }
         let node = self.node.clone();
+        let lease = self.lease().await?;
         Ok(services::session(
             self.services.stop.child_token(),
             move |input, out| {
                 Box::pin(async move {
+                    let _lease = lease;
                     let target = || {
                         node.snapshot()?
                             .peers

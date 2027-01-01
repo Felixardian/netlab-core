@@ -37,6 +37,11 @@ impl Advertisement {
 pub struct ServicePeer {
     pub user: i64,
     pub login: String,
+    pub display_name: String,
+    pub profile_pic_url: String,
+    pub sharee_node: bool,
+    pub expired: bool,
+    pub last_seen: i64,
     pub os: String,
     pub keys: Vec<String>,
     pub api: Vec<SocketAddr>,
@@ -82,6 +87,9 @@ impl From<&Node<'_>> for Record {
             ips,
             info: ServicePeer {
                 user: n.user,
+                sharee_node: n.host_info.sharee_node,
+                expired: n.expired,
+                last_seen: n.last_seen.map_or(0, |t| t.as_second()),
                 os: n.host_info.os.into(),
                 keys: n
                     .host_info
@@ -151,7 +159,8 @@ fn grants(rules: &[FilterRule<'_>]) -> Vec<Grant> {
 #[derive(Default)]
 pub(super) struct ServiceMap {
     records: BTreeMap<i64, Record>,
-    profiles: BTreeMap<i64, String>,
+    profiles: BTreeMap<i64, (String, String, String)>,
+    pub(super) domains: Vec<String>,
     filters: BTreeMap<String, Vec<Grant>>,
     pub(super) ssh_policy: Option<Arc<serde_json::Value>>,
     me: Option<i64>,
@@ -160,6 +169,13 @@ impl ServiceMap {
     pub(super) fn update(&mut self, frame: &MapResponse<'_>, first: bool) {
         if first {
             *self = Self::default();
+        }
+        if let Some(dns) = &frame.dns_config {
+            self.domains = dns
+                .cert_domains
+                .iter()
+                .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+                .collect();
         }
         if let Some(policy) = frame.ssh_policy {
             self.ssh_policy = serde_json::from_str(policy.get()).ok().map(Arc::new);
@@ -185,12 +201,34 @@ impl ServiceMap {
             self.records.insert(n.id, n.into());
         }
         for change in frame.peers_changed_patch.iter().flatten() {
+            if let (Some(t), Some(r)) = (change.last_seen, self.records.get_mut(&change.node_id)) {
+                r.info.last_seen = t.as_second();
+            }
             if let (Some(key), Some(r)) = (change.key, self.records.get_mut(&change.node_id)) {
                 r.key = key.to_x25519_dalek().to_bytes();
             }
         }
+        for (id, seen) in &frame.peer_seen_change {
+            if let Some(r) = self.records.get_mut(id) {
+                r.info.last_seen = if *seen {
+                    jiff::Timestamp::now().as_second()
+                } else {
+                    0
+                };
+            }
+        }
         for p in &frame.user_profiles {
-            self.profiles.insert(p.id, p.login_name.into());
+            self.profiles.insert(
+                p.id,
+                (
+                    p.login_name.into(),
+                    p.display_name.unwrap_or_default().into(),
+                    p.profile_pic_url
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                ),
+            );
         }
         if let Some(rules) = &frame.packet_filter {
             self.filters.insert("base".into(), grants(rules));
@@ -206,6 +244,11 @@ impl ServiceMap {
             }
         }
     }
+    pub(super) fn permits_exit(&self, peer: &Peer) -> bool {
+        self.records.get(&peer.number).is_some_and(|r| {
+            r.id == peer.id && r.key == peer.key && r.ips == peer.ips && r.info.valid
+        })
+    }
     pub(super) fn attach(&self, peer: &mut Peer, local: Option<&Peer>) {
         let Some(r) = self.records.get(&peer.number) else {
             return;
@@ -214,7 +257,6 @@ impl ServiceMap {
             || r.key != peer.key
             || r.ips != peer.ips
             || local.is_none() != (self.me == Some(peer.number))
-            || peer.expiry.is_some_and(|t| t <= jiff::Timestamp::now())
         {
             return;
         }
@@ -224,7 +266,14 @@ impl ServiceMap {
             .get(&info.user)
             .filter(|_| info.user > 0 && !info.tagged)
         {
-            info.login = login.clone();
+            (info.login, info.display_name, info.profile_pic_url) = login.clone();
+        }
+        if peer.expiry.is_some_and(|t| t <= jiff::Timestamp::now()) || info.expired {
+            info.valid = false;
+            info.api.clear();
+            info.keys.clear();
+            peer.services = info;
+            return;
         }
         info.file_sharing = peer
             .caps

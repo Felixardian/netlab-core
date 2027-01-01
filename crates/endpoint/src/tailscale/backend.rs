@@ -40,13 +40,6 @@ pub async fn start_endpoint(
 }
 
 impl TailscaleEndpoint {
-    fn go(&self, _feature: &str) -> Result<&node::GoEndpoint, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => Ok(go),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(_) => Err(msg(format!("native Tailscale does not support {_feature}"))),
-        }
-    }
     pub fn tag(&self) -> &str {
         match &self.0 {
             Backend::Go(go) => go.tag(),
@@ -125,13 +118,17 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
-        self.go("certificate provisioning")?.cert_pair(domain).await
+        match &self.0 {
+            Backend::Go(go) => go.cert_pair(domain).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.cert_pair(domain).await,
+        }
     }
     pub fn set_keep_idle_connections(&self, keep: bool) {
         match &self.0 {
             Backend::Go(go) => go.set_keep_idle_connections(keep),
             #[cfg(feature = "with_tailscale")]
-            Backend::Rust(_) => {} // Always active. on_demand is rejected at startup.
+            Backend::Rust(n) => n.on_demand.set_keep_idle_connections(keep),
         }
     }
     pub async fn peers(&self) -> Result<TailscalePeers, CoreError> {
@@ -152,7 +149,7 @@ impl TailscaleEndpoint {
         match &self.0 {
             Backend::Go(go) => go.ssh_session(request).await,
             #[cfg(all(feature = "with_tailscale", unix))]
-            Backend::Rust(n) => n.ssh_session(request),
+            Backend::Rust(n) => n.ssh_session(request).await,
             #[cfg(all(feature = "with_tailscale", not(unix)))]
             Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
         }
@@ -161,7 +158,7 @@ impl TailscaleEndpoint {
         match &self.0 {
             Backend::Go(go) => go.taildrop_send(request).await,
             #[cfg(all(feature = "with_tailscale", unix))]
-            Backend::Rust(n) => n.taildrop_send(request),
+            Backend::Rust(n) => n.taildrop_send(request).await,
             #[cfg(all(feature = "with_tailscale", not(unix)))]
             Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
         }

@@ -37,6 +37,7 @@ pub struct OnDemandController {
     suspend: Callback,
     resume: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
+    serialize: Option<Mutex<()>>,
 }
 
 /// Activity lease; dropping it may trigger suspension.
@@ -61,6 +62,19 @@ impl OnDemandController {
         Self::with_grace(enabled, DEFAULT_PACKET_GRACE, suspend, resume)
     }
 
+    /// For non-reentrant, synchronous network transitions. A racing
+    /// acquisition must wait for suspension *and* the subsequent wakeup.
+    #[cfg(feature = "with_tailscale")]
+    pub(crate) fn serialized(
+        enabled: bool,
+        suspend: impl Fn() -> bool + Send + Sync + 'static,
+        resume: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let mut controller = Self::new(enabled, suspend, resume);
+        Arc::get_mut(&mut controller).unwrap().serialize = Some(Mutex::new(()));
+        controller
+    }
+
     pub fn with_grace(
         enabled: bool,
         packet_grace: Duration,
@@ -72,6 +86,7 @@ impl OnDemandController {
             packet_grace,
             suspend: Arc::new(suspend),
             resume: Arc::new(resume),
+            serialize: None,
             state: Mutex::new(State {
                 keep_idle: true,
                 active: 0,
@@ -103,6 +118,7 @@ impl OnDemandController {
     /// state. Callbacks run outside the lock; state is
     /// re-checked afterwards (official drainer loop).
     fn reconcile(self: &Arc<Self>) {
+        let _guard = self.serialize.as_ref().map(|lock| lock.lock().unwrap());
         loop {
             enum Action {
                 Suspend,
@@ -263,12 +279,12 @@ impl OnDemandController {
 
 /// Stream holding an activity lease for its lifetime
 /// (official WrapConn).
-pub struct LeaseStream {
+pub struct LeaseStream<L = OnDemandLease> {
     pub inner: BoxStream,
-    pub _lease: OnDemandLease,
+    pub _lease: L,
 }
 
-impl tokio::io::AsyncRead for LeaseStream {
+impl<L: Unpin> tokio::io::AsyncRead for LeaseStream<L> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -278,7 +294,7 @@ impl tokio::io::AsyncRead for LeaseStream {
     }
 }
 
-impl tokio::io::AsyncWrite for LeaseStream {
+impl<L: Unpin> tokio::io::AsyncWrite for LeaseStream<L> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,

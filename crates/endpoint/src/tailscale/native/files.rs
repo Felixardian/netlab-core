@@ -50,6 +50,26 @@ impl Dir {
         }
         Ok(Self(file))
     }
+    /// Internal certificate cache keys are single, hashed components.
+    pub(super) fn read_secret(&self, name: &str) -> io::Result<Option<sdk::Zeroizing<Vec<u8>>>> {
+        let mut file = match self.existing(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let mut data = sdk::Zeroizing::new(Vec::new());
+        (&mut file).take(262145).read_to_end(&mut data)?;
+        if data.len() > 262144 {
+            return Err(unsafe_path());
+        }
+        Ok(Some(data))
+    }
+    pub(super) fn replace_secret(self: &Arc<Self>, name: &str, data: &[u8]) -> io::Result<()> {
+        let (stage, mut file) = self.stage()?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::renameat(&self.0, &stage.name, &self.0, name)?;
+        self.0.sync_all()
+    }
     fn existing(&self, name: &str) -> io::Result<File> {
         let fd = fs::openat(
             &self.0,
