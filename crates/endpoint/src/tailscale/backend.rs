@@ -68,6 +68,15 @@ impl TailscaleEndpoint {
             Backend::Rust(n) => Ok(n.status()),
         }
     }
+    /// Only used by the encrypted netmap DNS transport.
+    pub async fn dial_dns_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        match &self.0 {
+            Backend::Go(go) => go.dial_tcp_exit(dst, None).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.dial_resolver(dst).await,
+        }
+    }
+
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
         self.dial_tcp_exit(dst, None).await
     }

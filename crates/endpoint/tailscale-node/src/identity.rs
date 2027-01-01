@@ -5,7 +5,7 @@
 mod crypto;
 mod format;
 mod store;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 pub use crypto::LocalCipher;
 pub use crypto::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 
@@ -68,6 +68,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    #[cfg(unix)]
     pub(crate) fn io_errno(errno: i32) -> Self {
         Error::Io(IoDetail::from_errno(errno))
     }
@@ -153,7 +154,8 @@ pub struct StorageOptions {
 
 impl StorageOptions {
     /// Explicit enrollment. Without a provider desktop Unix writes **plaintext**.
-    /// On Android persistent storage always requires a host provider.
+    /// Android requires a provider (host pair or the JNI AndroidKeyStore bridge).
+    /// Windows defaults to current-user DPAPI under a trusted private base.
     pub fn create(&self, base: &Path, crypto: Option<Box<dyn StorageCrypto>>) -> Result<Identity> {
         self.open(base, crypto, true)
     }
@@ -194,7 +196,7 @@ impl StorageOptions {
 
 impl Identity {
     /// Compatibility API for hosts using the original encrypted format.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn create(path: &Path, material: &[u8; 32]) -> Result<Self> {
         StorageOptions {
             state_dir: path.into(),
@@ -203,7 +205,7 @@ impl Identity {
         .create(Path::new("."), Some(Box::new(LocalCipher::new(material))))
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn resume(path: &Path, material: &[u8; 32]) -> Result<Self> {
         StorageOptions {
             state_dir: path.into(),
@@ -406,5 +408,5 @@ impl Drop for Identity {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, unix, not(target_os = "android")))]
 mod tests;

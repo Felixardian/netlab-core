@@ -556,11 +556,14 @@ TLS 1.0/1.1 support was removed (user decision): there is no
   `tailscale_seal`/`tailscale_open` host storage crypto for
   the native Tailscale persistent identity (key held by the
   host, e.g. Android keystore; same buffer contract as
-  `local_dns_exchange`). On Android a persistent identity
-  without both callbacks fails explicitly instead of storing
-  plaintext; JNI hosts implement
-  `tailscaleSeal(aad, input): ByteArray?` /
-  `tailscaleOpen(aad, input): ByteArray?` (null = failure).
+  `local_dns_exchange`). Android C hosts must supply both callbacks.
+  On JNI registration an existing `tailscaleSeal(aad, input): ByteArray?`
+  and `tailscaleOpen(aad, input): ByteArray?` pair takes precedence. Keep
+  both methods under R8 for an existing profile. A partial pair fails closed.
+  With neither method the JNI bridge uses AndroidKeyStore (API 23+), an
+  app-scoped AES-256 key and AES-GCM with a fresh 12-byte IV and 16-byte
+  tag. Opening never creates a key. A rejection never switches providers
+  or writes plaintext. Exclude device-bound state from app backup.
 - ABI version 2: `SbPlatformCallbacks` gained LocalDNSTransport
   callbacks (`local_dns_raw`/`local_dns_exchange`/
   `local_dns_lookup`, libbox `LocalDNSTransport` semantics:

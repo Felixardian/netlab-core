@@ -1,11 +1,16 @@
 //! Private directory under a trusted parent. Operate on children via its fd.
 //! Keep the historical filename for both modes to avoid split identities.
 use super::{Error, Record, Result, StorageCrypto, format};
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod windows;
+#[cfg(unix)]
 use rustix::fs::{self, AtFlags, Mode, OFlags};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{File, TryLockError},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
 use zeroize::Zeroizing;
@@ -15,11 +20,15 @@ const NEXT: &str = ".identity.next";
 const LOCK: &str = "tailscaled.state.lock";
 
 pub(super) struct Store {
+    #[cfg(unix)]
     dir: File,
+    #[cfg(windows)]
+    dir: windows::Directory,
     lock: File,
     crypto: Option<Box<dyn StorageCrypto>>,
 }
 
+#[cfg(unix)]
 fn check(file: &File, directory: bool) -> Result<()> {
     let meta = file.metadata()?;
     let valid = if directory {
@@ -33,6 +42,7 @@ fn check(file: &File, directory: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn child(dir: &File, name: &str, flags: OFlags) -> Result<File> {
     let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let fd = fs::openat(dir, name, flags, Mode::from_raw_mode(0o600)).map_err(|e| match e {
@@ -57,6 +67,7 @@ fn child(dir: &File, name: &str, flags: OFlags) -> Result<File> {
 // mode-checked; when creating, missing ancestors are made level by
 // level. The leaf itself keeps the full contract: NOFOLLOW, 0700,
 // owned by the effective uid.
+#[cfg(unix)]
 fn directory(base: &Path, path: &Path, create: bool) -> Result<File> {
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(Error::UnsafePath);
@@ -123,6 +134,7 @@ fn directory(base: &Path, path: &Path, create: bool) -> Result<File> {
 }
 
 impl Store {
+    #[cfg(unix)]
     pub(super) fn open(
         base: &Path,
         path: &Path,
@@ -154,16 +166,28 @@ impl Store {
         Ok(Self { dir, lock, crypto })
     }
 
+    #[cfg(unix)]
+    fn read_file(&self, name: &str) -> Result<File> {
+        child(&self.dir, name, OFlags::RDONLY)
+    }
+
+    #[cfg(unix)]
+    fn discard(&self) -> Result<()> {
+        fs::unlinkat(&self.dir, NEXT, AtFlags::empty())
+            .map_err(|e| Error::io_errno(e.raw_os_error()))?;
+        self.dir.sync_all()?;
+        Ok(())
+    }
+
     fn read(&self, name: &str, discard_partial: bool) -> Result<format::Snapshot> {
-        let file = child(&self.dir, name, OFlags::RDONLY)?;
+        let file = self.read_file(name)?;
         let mut buf = Zeroizing::new(Vec::with_capacity(format::LIMIT + 1));
         (&file)
             .take(format::LIMIT as u64 + 1)
             .read_to_end(&mut buf)?;
         if discard_partial && buf.len() <= format::LIMIT && format::partial(&buf) {
-            fs::unlinkat(&self.dir, NEXT, AtFlags::empty())
-                .map_err(|e| Error::io_errno(e.raw_os_error()))?;
-            self.dir.sync_all()?;
+            drop(file);
+            self.discard()?;
             return Err(Error::Missing);
         }
         let snapshot = format::decode(&buf, self.crypto.as_deref())?;
@@ -207,16 +231,22 @@ impl Store {
 
     pub(super) fn stage(&self, record: &Record) -> Result<()> {
         let bytes = format::encode(record, self.crypto.as_deref())?;
-        let mut file = child(
-            &self.dir,
-            NEXT,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-        )?;
+        let mut file = self.new_stage()?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn new_stage(&self) -> Result<File> {
+        child(
+            &self.dir,
+            NEXT,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        )
+    }
+
+    #[cfg(unix)]
     fn publish(&self) -> Result<()> {
         fs::renameat(&self.dir, NEXT, &self.dir, STATE)
             .map_err(|e| Error::io_errno(e.raw_os_error()))?;

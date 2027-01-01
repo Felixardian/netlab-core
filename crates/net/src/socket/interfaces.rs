@@ -60,12 +60,21 @@ pub(super) async fn observe_bind<F: std::future::Future>(
 ) -> F::Output {
     BIND_DENIED.scope(denied, f).await
 }
+fn bind_denied(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 pub(super) fn bind_for_dialer(fd: i32, name: &str) -> io::Result<()> {
     let result = bind(fd, name);
-    if result
-        .as_ref()
-        .is_err_and(|e| e.raw_os_error() == Some(libc::EPERM))
-    {
+    if result.as_ref().is_err_and(bind_denied) {
         let _ = BIND_DENIED.try_with(|flag| flag.store(true, Ordering::Release));
     }
     result
@@ -197,7 +206,7 @@ pub(super) fn bind_serial(fd: i32, opts: &DialerOptions) -> io::Result<()> {
         match bind(fd, &name) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                denied |= e.raw_os_error() == Some(libc::EPERM);
+                denied |= bind_denied(&e);
                 errors.push(io::Error::new(
                     e.kind(),
                     format!("bind {name} ({}): {e}", interface_index(&name)),

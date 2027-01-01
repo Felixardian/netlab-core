@@ -407,6 +407,7 @@ impl ServiceInner {
                 match code {
                     0 => {
                         if out_len > buf.len() {
+                            buf.fill(0);
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 "host tailscale storage crypto returned oversized length",
@@ -415,11 +416,15 @@ impl ServiceInner {
                         buf.truncate(out_len);
                         return Ok(buf);
                     }
-                    2 if out_len > cap && out_len <= 64 * 1024 => cap = out_len,
+                    2 if out_len > cap && out_len <= 64 * 1024 => {
+                        buf.fill(0);
+                        cap = out_len;
+                    }
                     _ => {
+                        buf.fill(0);
                         return Err(std::io::Error::other(format!(
                             "host tailscale storage crypto failed (code {code})"
-                        )))
+                        )));
                     }
                 }
             }

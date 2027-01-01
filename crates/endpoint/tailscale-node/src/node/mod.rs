@@ -8,7 +8,7 @@ pub use tailscale::netstack::{TcpListener as OverlayListener, TcpStream as Overl
 mod portmap_io;
 pub use crate::identity::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 pub use ipnet::IpNet;
-pub use map::{FlowLease, Peer, Snapshot};
+pub use map::{FlowLease, MagicAnswer, Peer, Snapshot, reverse_name};
 pub use netlab_acl::{AclAction, AclRule};
 pub use slice_underlay::{ControlDial, ControlStream};
 pub use slice_underlay::{NetworkEvent, ProtectHook, Resolver, SocketHandle, SocketKind, Underlay};
@@ -75,9 +75,9 @@ pub enum StartError {
     /// Identity storage failure with its category preserved
     /// (missing/busy/unsafe path/crypto/I/O kind+errno).
     /// Never carries a path or key material.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Storage(crate::identity::Error),
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     Storage,
     Shutdown,
 }
@@ -105,9 +105,9 @@ impl std::fmt::Display for StartError {
             StartError::SelfMap => {
                 f.write_str("Tailscale self node map was not received or did not match")
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             StartError::Storage(error) => write!(f, "identity storage: {error}"),
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             StartError::Storage => f.write_str("identity storage failed"),
             StartError::Shutdown => f.write_str("Tailscale device shutdown failed"),
         }
@@ -244,10 +244,10 @@ pub fn validate_with_crypto(
 
 /// Cloneable handle so one provider can serve the resume
 /// attempt and, only on `Missing`, the create attempt.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SharedCrypto(Arc<dyn StorageCrypto>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl StorageCrypto for SharedCrypto {
     fn seal(&self, aad: &[u8], clear: &[u8]) -> CryptoResult<Vec<u8>> {
         self.0.seal(aad, clear)
@@ -273,7 +273,7 @@ impl StorageCrypto for SharedCrypto {
 /// to enroll over the top. Ephemeral identities are always
 /// fresh and always enroll (the caller rejects ephemeral
 /// without a credential before this point).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_identity(
     options: &crate::identity::StorageOptions,
     base: &std::path::Path,
@@ -301,7 +301,7 @@ pub struct Node {
     device: Device,
     network: Underlay,
     transitions: std::sync::Mutex<()>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: std::sync::Mutex<crate::identity::Identity>,
     policy: Arc<Policy>,
     auth: std::sync::Mutex<AuthMachine>,
@@ -374,7 +374,7 @@ impl Node {
         if cfg.ephemeral && !present {
             return Err(StartError::MissingEnrollment);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let (identity, use_enrollment) = {
             use crate::identity::StorageOptions;
             let options = StorageOptions {
@@ -407,7 +407,7 @@ impl Node {
                 );
             (id, use_enrollment)
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let use_enrollment = {
             let _ = (state, crypto);
             present
@@ -441,7 +441,7 @@ impl Node {
         let node = Self {
             network,
             transitions: Default::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             identity: std::sync::Mutex::new(identity),
             device,
             policy,
@@ -533,7 +533,7 @@ impl Node {
             Ok(Ok(AuthState::Authorized)) => {}
         }
         if self.auth.lock().unwrap().observe_authorized() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let Err(error) = self.identity.lock().unwrap().authorized() {
                 return Advance::Terminal(StartError::Storage(error));
             }
@@ -546,7 +546,7 @@ impl Node {
         {
             return Advance::Terminal(StartError::SelfMap);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Err(error) = self.identity.lock().unwrap().self_map(&local) {
             return Advance::Terminal(StartError::Storage(error));
         }
@@ -598,13 +598,13 @@ impl Node {
             }
             let valid = match timeout(Duration::from_secs(5), self.device.self_node()).await {
                 Ok(Ok(local)) if !self.network.state().closed && self.policy.authorized() => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         self.identity.lock().is_ok_and(|mut id| {
                             id.self_map(&local).and_then(|_| id.access()).is_ok()
                         })
                     }
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     {
                         local
                             .node_key_expiry
@@ -779,6 +779,11 @@ impl Node {
         self.policy.resolve(name)
     }
 
+    /// Local-only data, gated by the same identity and DNS policy as address lookup.
+    pub fn magic(&self, name: &str) -> Option<MagicAnswer> {
+        self.ready().then(|| self.policy.magic(name)).flatten()
+    }
+
     /// Stable ID for the exact forwarding decision used by the overlay.
     pub fn route(&self, address: IpAddr) -> Option<String> {
         if !self.ready() {
@@ -796,6 +801,11 @@ impl Node {
             return None;
         }
         self.policy.peer_state(stable_id)
+    }
+
+    /// True only for an authenticated, unrouted public encrypted DNS server.
+    pub fn use_resolver_underlay(&self, ip: IpAddr) -> bool {
+        self.ready() && self.policy.public_resolver(ip)
     }
 
     pub async fn tcp_connect(&self, remote: SocketAddr) -> crate::Result<TcpStream> {

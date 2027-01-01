@@ -158,7 +158,12 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeHubSetPlatformH
         let Some((vm, object)) = global_ref(&mut env, &callbacks, "platform callbacks") else {
             return;
         };
-        let state = Box::into_raw(Box::new(JniCallbacks { vm, object }));
+        let storage = keystore::select(&mut env, &callbacks);
+        let state = Box::into_raw(Box::new(JniCallbacks {
+            vm,
+            object,
+            storage,
+        }));
         crate::hub::set_platform_host(Some(SbPlatformCallbacks {
             user_data: state as *mut c_void,
             protect_socket: Some(jni_protect),
@@ -175,8 +180,8 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeHubSetPlatformH
             local_dns_raw: Some(jni_local_dns_raw),
             local_dns_exchange: Some(jni_local_dns_exchange),
             local_dns_lookup: Some(jni_local_dns_lookup),
-            tailscale_seal: Some(jni_tailscale_seal),
-            tailscale_open: Some(jni_tailscale_open),
+            tailscale_seal: storage.map(|_| jni_tailscale_seal as crate::abi::TailscaleStorageFn),
+            tailscale_open: storage.map(|_| jni_tailscale_open as crate::abi::TailscaleStorageFn),
         }));
     })
 }

@@ -80,6 +80,31 @@ impl Peer {
     }
 }
 
+/// One local owner. Opaque control data is encoded only by the DNS wire adapter.
+#[derive(Default, Debug)]
+pub struct MagicAnswer {
+    pub ips: Vec<IpAddr>,
+    pub records: Vec<(String, String)>,
+}
+
+pub fn reverse_name(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(addr) => {
+            let [a, b, c, d] = addr.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(addr) => {
+            use std::fmt::Write;
+            let mut name = String::with_capacity(72);
+            for byte in addr.octets().into_iter().rev() {
+                write!(name, "{:x}.{:x}.", byte & 15, byte >> 4).unwrap();
+            }
+            name.push_str("ip6.arpa");
+            name
+        }
+    }
+}
+
 pub struct Snapshot {
     pub cert_domains: Vec<String>,
     pub ssh_policy: Option<std::sync::Arc<serde_json::Value>>,
@@ -108,6 +133,7 @@ struct Tables {
     samples: BTreeMap<String, ([u8; 32], u32, Instant)>,
     local: Option<Local>,
     names: MagicDnsTable,
+    reverse: BTreeMap<String, String>,
     routes: RouteTable,
     blocks: Vec<IpNet>,
     exit: Option<ExitDecision>,
@@ -231,7 +257,7 @@ impl Policy {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn set_key(&mut self, key: tailscale::keys::NodePublicKey) {
         self.expected = key;
     }
@@ -319,6 +345,10 @@ impl Policy {
     }
 
     pub(super) fn resolve(&self, name: &str) -> Option<Vec<IpAddr>> {
+        self.magic(name).map(|a| a.ips).filter(|v| !v.is_empty())
+    }
+
+    pub(super) fn magic(&self, name: &str) -> Option<MagicAnswer> {
         let t = self.tables.read().ok()?;
         let local = t.local.as_ref()?;
         if local
@@ -330,27 +360,80 @@ impl Policy {
             return None;
         }
         let dns = self.dns.read().ok()?;
-        let q = name.trim().trim_end_matches('.');
+        let q = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        let matches = |domain: &str| q.eq_ignore_ascii_case(domain.trim_end_matches('.'));
+        let mut answer = MagicAnswer::default();
         if let Some(config) = dns.as_ref() {
-            let extra: Vec<_> = config
-                .extra
-                .iter()
-                .filter_map(|(domain, ip)| {
-                    q.eq_ignore_ascii_case(domain.trim_end_matches('.'))
-                        .then_some(*ip)
-                })
-                .collect();
-            if !extra.is_empty() {
-                return Some(extra);
+            for (domain, ip) in &config.extra {
+                if matches(domain) {
+                    answer.ips.push(*ip);
+                }
             }
-            if !config.magic {
-                return None;
+            for (domain, ty, data) in &config.records {
+                if matches(domain) {
+                    answer.records.push((ty.clone(), data.clone()));
+                }
             }
         }
-        if q.eq_ignore_ascii_case(&local.me.name) {
-            return Some(local.ips.to_vec());
+        if dns.as_ref().is_none_or(|c| c.magic) {
+            if answer.ips.is_empty() {
+                answer.ips = if matches(&local.me.name) {
+                    local.ips.to_vec()
+                } else {
+                    dns::lookup(&t.names, name).unwrap_or_default()
+                };
+            }
+            if let Some(target) = t.reverse.get(&q) {
+                if !target.is_empty()
+                    && !answer
+                        .records
+                        .iter()
+                        .any(|(ty, _)| ty.eq_ignore_ascii_case("PTR"))
+                {
+                    answer.records.push(("PTR".into(), target.clone()));
+                }
+                return Some(answer);
+            }
         }
-        dns::lookup(&t.names, name)
+        (!answer.ips.is_empty() || !answer.records.is_empty()).then_some(answer)
+    }
+
+    /// Match the reference resolver's underlay choice only for ordinary
+    /// unrouted public destinations. A blocked or withdrawn exit is not a
+    /// reason to bypass the overlay, even if route() currently returns None.
+    pub(super) fn public_resolver(&self, ip: IpAddr) -> bool {
+        if !self.accept_dns
+            || !matches!(self.exit.mode, exit::ExitMode::Off)
+            || !self.authorized()
+            || tail_ranges().iter().any(|p| p.contains(ip))
+        {
+            return false;
+        }
+        let public = match ip {
+            IpAddr::V4(a) => {
+                !a.is_private()
+                    && !a.is_loopback()
+                    && !a.is_link_local()
+                    && (1..224).contains(&a.octets()[0])
+            }
+            IpAddr::V6(a) => a.segments()[0] & 0xe000 == 0x2000,
+        };
+        public
+            && self.tables.read().is_ok_and(|t| {
+                t.exit.is_some()
+                    && t.peers
+                        .iter()
+                        .chain(t.local.iter().map(|l| &l.me))
+                        .all(|peer| {
+                            !peer.ips.contains(&ip)
+                                && !peer
+                                    .routes
+                                    .iter()
+                                    .any(|p| p.prefix_len() > 0 && p.contains(&ip))
+                        })
+                    && !t.blocks.iter().any(|prefix| prefix.contains(ip))
+                    && subnet::lookup_route(&t.routes, ip).is_none()
+            })
     }
 
     pub(super) fn specific(&self, ip: IpAddr) -> bool {
@@ -615,6 +698,18 @@ impl Policy {
             }
         }
         let selected = exit::decide(&candidates, &config, current);
+        for peer in std::iter::once(&local.me).chain(&next.peers) {
+            for ip in peer.ips {
+                let name = next
+                    .reverse
+                    .entry(reverse_name(ip))
+                    .or_insert_with(|| peer.name.clone());
+                if !name.eq_ignore_ascii_case(&peer.name) {
+                    // Ambiguous ownership is local NODATA, never an arbitrary peer.
+                    name.clear();
+                }
+            }
+        }
         next.names = dns::build_table(
             &records,
             &MagicDnsConfig {
