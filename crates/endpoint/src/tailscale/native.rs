@@ -177,7 +177,7 @@ impl Native {
         let session = node.clone();
         runtime::spawn_scoped(async move {
             tokio::select! {
-                _ = rx => session.close().await,
+                _ = rx => { session.close().await; }
                 _ = session.supervise() => {}
             }
         });

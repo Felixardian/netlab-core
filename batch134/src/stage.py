@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = 'aadbf406a64b3a836892b3a7baed8f6cf9369b4623d36c8df5ffc04a51ec40d1'
+BASE = 'd35840053e9f11414aa54b4a67436c4444c70400c7e726b6e92d5fffdc01820d'
 CONFIGS = {'a': '9dc3fd1944ac2c6ff01b6c5a619873271d1f3f30e2f07016c8ca0b91213ce689',
            'b': '7a9028fd1241ead38b97ab00fce76d0664dc8939ea12a1ba3e9808a6c5814d62'}
 
@@ -117,10 +117,11 @@ impl TailscaleEndpoint {
     edit(node / 'src/node/mod.rs', {
         'let mut pending = Pending(Some(network.clone()));':
             before('        crate::lab134::arm(&cfg);'),
-        'let result = self.device.shutdown(Some(SHUTDOWN)).await;':
-            lambda line: '        let outcome = self.device.shutdown(Some(SHUTDOWN)).await;\n'
-                         '        crate::lab134::closed(self.policy.listen, matches!(outcome, ShutdownStatus::Success));\n'
-                         '        let result = outcome;\n'
+        # Production close path is Node::close() -> force_shutdown (the
+        # session task in native.rs); Node::shutdown(self) is never called
+        # through Arc<Node>, so anchoring there left close_ack unset.
+        'let outcome = self.device.force_shutdown(Some(SHUTDOWN)).await;':
+            after('        crate::lab134::closed(self.policy.listen, matches!(outcome, ShutdownStatus::Success));')
     })
     # Port mapping is out of scope: lab134::allows is always false, so the
     # worker returns before sending any mapping request to the gateway.

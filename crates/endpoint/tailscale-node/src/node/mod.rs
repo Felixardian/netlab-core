@@ -276,10 +276,11 @@ impl Node {
         self.udp_bind((ip, rand::random_range(49152..=u16::MAX)).into())
             .await
     }
-    pub async fn close(&self) {
+    pub async fn close(&self) -> ShutdownStatus {
         self.policy.invalidate();
-        self.device.force_shutdown(Some(SHUTDOWN)).await;
+        let outcome = self.device.force_shutdown(Some(SHUTDOWN)).await;
         self.network.close();
+        outcome
     }
     pub async fn shutdown(self) -> crate::Result {
         let result = self.device.shutdown(Some(SHUTDOWN)).await;
