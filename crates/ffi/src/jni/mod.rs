@@ -32,6 +32,7 @@ use ::jni::{JNIEnv, JavaVM};
 mod callbacks;
 mod helpers;
 mod hub_jni;
+mod keystore;
 
 #[allow(unused_imports)]
 pub use callbacks::*;

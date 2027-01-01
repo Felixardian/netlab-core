@@ -1363,3 +1363,70 @@ async fn native_suspend_invalidate_rebind_and_wake() {
     net.close();
     assert!(!transition(&net, false));
 }
+
+#[tokio::test]
+async fn magic_reverse_and_extra_records_follow_committed_deltas() {
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    let mut initial = full(vec![node(2, &[])]);
+    initial["DNSConfig"] = json!({"Proxied":true, "ExtraRecords":[
+        {"Name":"_chat._tcp.test.","Type":"SRV","Value":"5 10 5222 n2.lab.test."},
+        {"Name":"_CHAT._tcp.test","Type":"TXT","Value":"a\"b"}],
+        "Routes":{"test.":[{"Addr":"tls://dns.test","BootstrapResolution":["192.0.2.8"]}]}});
+    lab.apply(initial).await;
+    let view = lab.policy.snapshot().unwrap();
+    assert_eq!(
+        view.dns.bootstrap[&(Some("test".into()), 0)],
+        [ip("192.0.2.8")]
+    );
+    let owner = "_Chat._tcp.Test.";
+    let records = lab.policy.magic(owner).unwrap().records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].1, "a\"b");
+    assert_eq!(lab.policy.resolve(owner), None);
+    let ptr = reverse_name(ip("fd7a:115c:a1e0::2"));
+    assert_eq!(
+        ptr,
+        "2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"
+    );
+    for (q, target) in [
+        ("1.0.64.100.in-addr.arpa.", "n1.lab.test"),
+        (&*ptr, "n2.lab.test"),
+    ] {
+        assert_eq!(
+            lab.policy.magic(q).unwrap().records,
+            [("PTR".into(), target.into())]
+        );
+    }
+    lab.apply(json!({"PeersRemoved":[2]})).await;
+    assert!(lab.policy.magic(&ptr).is_none());
+    assert!(lab.policy.magic(owner).is_some());
+    lab.apply(json!({"DNSConfig":{}})).await;
+    assert!(lab.policy.magic(owner).is_none());
+    assert!(lab.policy.magic("1.0.64.100.in-addr.arpa").is_none());
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn resolver_underlay_never_overrides_a_peer_or_configured_exit() {
+    for (config, expected) in [(BASE, true), (IMPORT, false)] {
+        let mut lab = Lab::new(config, LocalPolicy::default()).await;
+        assert!(!lab.policy.public_resolver(ip("192.0.2.3")));
+        lab.apply(full(vec![node(2, &["203.0.113.0/24"])])).await;
+        assert_eq!(lab.policy.public_resolver(ip("192.0.2.3")), expected);
+        for address in [
+            "100.64.0.2",
+            "100.64.0.3",
+            "203.0.113.22",
+            "192.168.1.1",
+            "127.0.0.1",
+            "fd7a:115c:a1e0::3",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!lab.policy.public_resolver(ip(address)), "{address}");
+        }
+        lab.policy.invalidate();
+        assert!(!lab.policy.public_resolver(ip("192.0.2.3")));
+        lab.stop().await;
+    }
+}

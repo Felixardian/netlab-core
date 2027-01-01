@@ -31,6 +31,7 @@ hashlink = "0.12"
 libc = "0.2"
 
 [dev-dependencies]
+tokio-rustls = { workspace = true }
 option = { path = "../option", package = "sing-box-option" }
 # Integration tests drive a full engine (detour/group/route
 # interplay); dev-only cycle, the shipped crate never

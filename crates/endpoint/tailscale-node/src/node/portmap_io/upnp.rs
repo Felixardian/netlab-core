@@ -43,6 +43,10 @@ impl Worker {
         {
             return Err(invalid());
         }
+        self.check_route().await?;
+        if self.gateway.ip() != peer.ip() {
+            return Err(invalid());
+        }
         let mut tcp = self.network.connect_addr(peer).await?;
         if self.network.state().epoch != self.epoch {
             return Err(invalid());

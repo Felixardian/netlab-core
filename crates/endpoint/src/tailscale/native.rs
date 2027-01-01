@@ -76,6 +76,17 @@ impl sdk::Resolver for Host {
     }
 }
 
+// Windows has no Android-style protect(fd) contract. Only allow ordinary
+// unmanaged desktop sockets. Never truncate a SOCKET to an i32 callback.
+fn unmanaged_windows() -> bool {
+    cfg!(windows)
+        && platform::vpn_lifecycle().lifecycle == platform::VpnLifecycle::Unmanaged
+        && platform::socket_protector().is_none()
+        && !platform::auto_detect_interface()
+        && platform::bind_interface().is_none()
+        && platform::default_mark() == 0
+}
+
 impl sdk::ProtectHook for Host {
     fn protect(&self, socket: sdk::SocketHandle<'_>, _: sdk::SocketKind, _: u64) -> bool {
         #[cfg(unix)]
@@ -90,7 +101,7 @@ impl sdk::ProtectHook for Host {
         #[cfg(not(unix))]
         {
             let _ = socket;
-            false
+            unmanaged_windows()
         }
     }
 }
@@ -177,7 +188,10 @@ fn preflight(
         errors.push("taildrop_directory requires Unix directory handles".into());
     }
     for (set, name) in [
-        (!cfg!(unix), "host socket protection on this platform"),
+        (
+            !cfg!(unix) && !unmanaged_windows(),
+            "host socket protection on this platform",
+        ),
         (
             options
                 .detour
@@ -282,6 +296,8 @@ impl Native {
                 "native Tailscale storage crypto provider: {}",
                 if crypto.is_some() {
                     "registered"
+                } else if cfg!(windows) {
+                    "Windows DPAPI"
                 } else {
                     "not registered"
                 }
@@ -505,14 +521,20 @@ impl Native {
                 ..Default::default()
             };
         };
-        let mut routes = view.dns.routes;
-        for (name, _) in view.dns.extra {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            if !routes.iter().any(|(s, _)| s == &name) {
-                routes.push((name, vec![]));
-            }
+        let mut owners = std::collections::BTreeSet::new();
+        for peer in std::iter::once(&view.me).chain(&view.peers) {
+            owners.insert(peer.name.trim_end_matches('.').to_ascii_lowercase());
+            owners.extend(peer.ips.map(sdk::reverse_name));
         }
-        routes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        for name in view
+            .dns
+            .extra
+            .iter()
+            .map(|r| &r.0)
+            .chain(view.dns.records.iter().map(|r| &r.0))
+        {
+            owners.insert(name.trim_end_matches('.').to_ascii_lowercase());
+        }
         TailscaleStatus {
             state: self.state().into(),
             ips: view.me.ips.to_vec(),
@@ -521,7 +543,9 @@ impl Native {
             magic_dns_suffix: view.suffix.trim_end_matches('.').to_ascii_lowercase(),
             dns_resolvers: view.dns.resolvers,
             search_domains: view.dns.search,
-            dns_routes: routes,
+            dns_routes: view.dns.routes,
+            dns_hosts: owners,
+            dns_bootstrap: view.dns.bootstrap,
             exit_node_applied: view.exit.is_some(),
             ..Default::default()
         }
@@ -613,6 +637,24 @@ impl Native {
             result=timeout(Duration::from_secs(180),self.certificates.get(&self.node,domain))=>result.map_err(|_|msg("Tailscale certificate timeout"))?,
         }
     }
+    pub async fn dial_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        let lease = self.lease().await?;
+        if !self.node.use_resolver_underlay(dst.ip()) {
+            // Never retry a failed peer/exit connection on the physical network.
+            return self.dial(dst, None).await;
+        }
+        let stream = timeout(self.dial_timeout, self.node.underlay().connect_addr(dst))
+            .await
+            .map_err(|_| msg("Tailscale resolver connect timeout"))??;
+        if !self.node.use_resolver_underlay(dst.ip()) {
+            return Err(msg("Tailscale resolver route changed"));
+        }
+        Ok(Box::pin(crate::on_demand::LeaseStream {
+            inner: Box::pin(stream),
+            _lease: lease,
+        }))
+    }
+
     pub async fn dial(&self, dst: SocketAddr, exit: Option<&str>) -> Result<BoxStream, CoreError> {
         let lease = self.lease().await?;
         let (stream, route) = timeout(self.dial_timeout, async {
@@ -674,32 +716,12 @@ impl Native {
         }
     }
     pub fn magic(&self, raw: &[u8]) -> Result<Vec<u8>, CoreError> {
-        magic_response(raw, |name| self.node.resolve(name))
+        magic_response(raw, |name| self.node.magic(name))
     }
 }
 
-fn magic_response(
-    raw: &[u8],
-    lookup: impl FnOnce(&str) -> Option<Vec<IpAddr>>,
-) -> Result<Vec<u8>, CoreError> {
-    let query = Message::decode(raw)?;
-    if query.questions.len() != 1 || query.flags & 0xf800 != 0 || query.questions[0].qclass != 1 {
-        return Err(msg("invalid native MagicDNS question"));
-    }
-    let q = &query.questions[0];
-    let Some(ips) = lookup(&q.name) else {
-        return Ok(query.response_to(3).encode());
-    };
-    let mut reply = query.response_to(0);
-    for ip in ips {
-        match (ip, q.qtype) {
-            (IpAddr::V4(ip), TYPE_A) => reply.answers.push(Record::a(&q.name, 30, ip)),
-            (IpAddr::V6(ip), TYPE_AAAA) => reply.answers.push(Record::aaaa(&q.name, 30, ip)),
-            _ => {}
-        }
-    }
-    Ok(reply.encode())
-}
+mod magic;
+use magic::magic_response;
 
 // A cancelled SDK receive can discard an already completed response.
 // Keep exactly one reader per family and race only the bounded queue.
@@ -1128,10 +1150,10 @@ mod tests {
         for kind in [TYPE_A, TYPE_AAAA, 16] {
             let q = Message::query(17, "HoSt.lab.test", kind);
             let reply = magic_response(&q.encode(), |_| {
-                Some(vec![
-                    "100.64.0.2".parse().unwrap(),
-                    "fd00::a".parse().unwrap(),
-                ])
+                Some(sdk::MagicAnswer {
+                    ips: vec!["100.64.0.2".parse().unwrap(), "fd00::a".parse().unwrap()],
+                    ..Default::default()
+                })
             })
             .unwrap();
             let r = Message::decode(&reply).unwrap();

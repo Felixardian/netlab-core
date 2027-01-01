@@ -23,56 +23,29 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn gateway() -> Option<Ipv4Addr> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let routes = std::fs::read_to_string("/proc/net/route").ok()?;
-        routes
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let f: Vec<_> = line.split_whitespace().collect();
-                if f.len() < 8
-                    || f[1] != "00000000"
-                    || f[7] != "00000000"
-                    || u32::from_str_radix(f[3], 16).ok()? & 3 != 3
-                {
-                    return None;
-                }
-                let addr = Ipv4Addr::from(u32::from_str_radix(f[2], 16).ok()?.to_le_bytes());
-                Some((f[6].parse::<u32>().ok()?, addr))
-            })
-            .min()
-            .map(|(_, addr)| addr)
+mod gateway;
+
+async fn physical(network: Underlay, epoch: u64, port: u16) -> Result<Worker> {
+    let route = tokio::task::spawn_blocking(gateway::discover)
+        .await
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    let mut worker = Worker::new(network, epoch, port, (route.gateway, 5351).into(), 1900)?;
+    if worker.internal != route.source {
+        return Err(invalid());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let route = std::process::Command::new("/sbin/route")
-            .args(["-n", "get", "default"])
-            .output()
-            .ok()?;
-        std::str::from_utf8(&route.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("gateway:")?.trim().parse().ok())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    {
-        None
-    }
+    worker.physical = Some(route);
+    Ok(worker)
 }
 
 pub(super) fn start(network: Underlay, port: u16) -> watch::Receiver<Option<SocketAddr>> {
     let (tx, rx) = watch::channel(None);
     let epoch = network.state().epoch;
     tokio::spawn(async move {
-        let Ok(Some(ip)) = tokio::task::spawn_blocking(gateway).await else {
-            return;
-        };
-        if !ip.is_private() || network.state().epoch != epoch || tx.is_closed() {
+        if tx.is_closed() {
             return;
         }
-        if let Ok(mut worker) = Worker::new(network, epoch, port, (ip, 5351).into(), 1900) {
+        if let Ok(mut worker) = physical(network, epoch, port).await {
             worker.run(tx).await;
         }
     });
@@ -86,6 +59,7 @@ struct Worker {
     gateway: SocketAddr,
     ssdp: u16,
     internal: Ipv4Addr,
+    physical: Option<gateway::Route>,
     nonce: [u8; 12],
     external_ip: Option<Ipv4Addr>,
     service: Option<upnp::Service>,
@@ -113,6 +87,7 @@ impl Worker {
             gateway,
             ssdp,
             internal,
+            physical: None,
             nonce: rand::random(),
             external_ip: None,
             service: None,
@@ -120,7 +95,29 @@ impl Worker {
         })
     }
 
+    async fn check_route(&self) -> Result<()> {
+        if self.network.state().epoch != self.epoch || self.network.state().closed {
+            return Err(invalid());
+        }
+        if let Some(expected) = &self.physical {
+            let current = tokio::task::spawn_blocking(gateway::discover)
+                .await
+                .map_err(|_| invalid())?;
+            if current.as_ref() != Some(expected)
+                || self.network.source_for(self.gateway)? != self.internal
+                || self.network.state().epoch != self.epoch
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     async fn request(&self, peer: SocketAddr, data: &[u8]) -> Result<Vec<u8>> {
+        self.check_route().await?;
+        if self.gateway.ip() != peer.ip() {
+            return Err(invalid());
+        }
         let socket = self.network.bind_udp((self.internal, 0).into())?;
         if socket.epoch() != self.epoch {
             return Err(invalid());
@@ -215,6 +212,9 @@ impl Worker {
             }
             Protocol::Upnp => (self.soap_mapping(ttl).await?, self.port, ttl),
         };
+        if ttl == 0 && granted != 0 {
+            return Err(invalid());
+        }
         if ttl != 0
             && (granted == 0
                 || port == 0
@@ -229,13 +229,14 @@ impl Worker {
         Ok(((ip, port).into(), granted))
     }
 
-    async fn release(&mut self) {
+    async fn release(&mut self) -> Result<()> {
         if let Some((protocol, _)) = self.lease {
-            if self.network.state().epoch == self.epoch {
-                let _ = timeout(WAIT, self.map(protocol, 0)).await;
-            }
+            // Build the deletion with the actual external port, including on renewal.
+            let result = timeout(WAIT, self.map(protocol, 0)).await;
             self.lease = None;
+            result.map_err(|_| io::ErrorKind::TimedOut)??;
         }
+        Ok(())
     }
 
     async fn run(&mut self, tx: watch::Sender<Option<SocketAddr>>) {
@@ -261,6 +262,9 @@ impl Worker {
                         Ok(Ok((addr, ttl))) if self.network.state().epoch == self.epoch => {
                             self.lease = Some((protocol, addr));
                             expiry = Some(Instant::now() + Duration::from_secs(ttl.into()));
+                            if tx.is_closed() || self.network.state().closed {
+                                break;
+                            }
                             tx.send_replace(Some(addr));
                             Event::LeaseGranted {
                                 protocol,
@@ -271,13 +275,13 @@ impl Worker {
                         _ => {
                             tx.send_replace(None);
                             expiry = None;
-                            self.release().await;
+                            let _ = self.release().await;
                             Event::RenewFailed { protocol }
                         }
                     }
                 }
                 Action::Release => {
-                    self.release().await;
+                    let _ = self.release().await;
                     continue;
                 }
                 Action::ScheduleRetry(delay) => {
@@ -307,6 +311,6 @@ impl Worker {
             actions.reverse();
         }
         tx.send_replace(None);
-        self.release().await;
+        let _ = self.release().await;
     }
 }

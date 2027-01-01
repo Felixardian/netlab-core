@@ -16,6 +16,10 @@ pub struct TailscaleStatus {
     pub magic_dns_suffix: String,
     pub cert_domains: Vec<String>,
     pub dns_resolvers: Vec<String>,
+    /// Exact local owners (including reverse names), never wildcard routes.
+    pub dns_hosts: std::collections::BTreeSet<String>,
+    /// Control-specified bootstrap addresses, scoped to one resolver position.
+    pub dns_bootstrap: std::collections::BTreeMap<(Option<String>, usize), Vec<IpAddr>>,
     pub search_domains: Vec<String>,
     /// Split-DNS routes: suffix -> resolver addresses (empty
     /// resolver list = handled by MagicDNS itself).
@@ -95,6 +99,8 @@ impl TailscaleStatus {
             dns_resolvers: strings("dns_resolvers"),
             search_domains: strings("search_domains"),
             dns_routes,
+            dns_hosts: Default::default(),
+            dns_bootstrap: Default::default(),
             exit_node_applied: value
                 .get("exit_node_applied")
                 .and_then(Value::as_bool)

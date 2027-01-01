@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 etherparse = "0.19"
-slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "a38ebddd68921f656a8c01e684e317cbc3b223fa" }
+slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "e3e216c3ce21056ef7c02e1b7c4ba80238dc47b7" }
 netlab-acl = { path = "../../../experiments/acl" }
 netlab-endpoint-config = { path = "../../../experiments/endpoint-config" }
 netlab-exit-node = { path = "../../../experiments/exit-node" }
@@ -43,7 +43,12 @@ ts_runtime = { version = "=0.8.1", features = ["offline-node"] }
 
 # Persistent identity is opt-in. The live probe never opens this store.
 [target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["net"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 crc = "3"
 serde = { version = "1", features = ["derive"] }
 rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+crc = "3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }

@@ -48,6 +48,10 @@ pub struct TailscaleDnsStatus {
     pub dns_name: String,
     pub magic_dns_suffix: String,
     pub dns_resolvers: Vec<String>,
+    /// Exact local owners (including reverse names), never wildcard routes.
+    pub dns_hosts: std::collections::BTreeSet<String>,
+    /// Control-specified bootstrap addresses, scoped to one resolver position.
+    pub dns_bootstrap: std::collections::BTreeMap<(Option<String>, usize), Vec<IpAddr>>,
     pub search_domains: Vec<String>,
     /// Split-DNS routes: suffix -> resolver addresses (empty
     /// resolver list = handled by MagicDNS itself).
@@ -58,6 +62,8 @@ pub struct TailscaleDnsStatus {
 /// fresh/cached netmap DNS status, MagicDNS raw exchange,
 /// and a packet connection for plain UDP resolvers.
 pub trait TailscaleDnsNode: Send + Sync {
+    /// Endpoint-bound stream for a numeric upstream. TLS verification stays in DNS.
+    fn dial_tcp(&self, dst: std::net::SocketAddr) -> BoxFuture<'_, Result<BoxStream, CoreError>>;
     fn status<'a>(&'a self) -> BoxFuture<'a, Result<TailscaleDnsStatus, CoreError>>;
     fn cached_status(&self) -> TailscaleDnsStatus;
     fn dns_exchange<'a>(

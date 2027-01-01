@@ -70,11 +70,9 @@ impl Prepared {
         if o.kind != "tailscale" {
             errors.push(problem("type", "expected tailscale"));
         }
-        // Desktop Unix may store plaintext or use a provider;
-        // Android persistent identities require a host storage
-        // crypto provider. Non-Unix has no identity store at
-        // all, so a provider cannot make it persistent there.
-        let storage_ok = cfg!(all(unix, not(target_os = "android"))) || (cfg!(unix) && has_crypto);
+        // Windows has a built-in user-scoped DPAPI provider.
+        let storage_ok =
+            cfg!(windows) || (cfg!(unix) && (!cfg!(target_os = "android") || has_crypto));
         if !storage_ok && !raw.ephemeral.unwrap_or(false) {
             errors.push(problem(
                 "ephemeral",
