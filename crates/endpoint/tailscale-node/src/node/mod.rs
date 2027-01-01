@@ -43,11 +43,164 @@ pub struct LocalPolicy {
 pub enum StartError {
     Configuration(Vec<ConfigError>),
     MissingEnrollment,
+    /// No stored identity, no auth key, and interactive
+    /// (browser) login is unavailable on this platform.
+    MissingIdentity,
     Device,
     Authorization,
     SelfMap,
+    /// Identity storage failure with its category preserved
+    /// (missing/busy/unsafe path/crypto/I/O kind+errno).
+    /// Never carries a path or key material.
+    #[cfg(unix)]
+    Storage(crate::identity::Error),
+    #[cfg(not(unix))]
     Storage,
     Shutdown,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartError::Configuration(errors) => {
+                let list: Vec<String> = errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e.field, e.message))
+                    .collect();
+                write!(f, "invalid configuration: {}", list.join(", "))
+            }
+            StartError::MissingEnrollment => f.write_str("ephemeral node requires an auth_key"),
+            StartError::MissingIdentity => f.write_str(
+                "no stored Tailscale identity and no auth_key, and interactive \
+                 browser login is unavailable on this platform; provide an \
+                 auth_key or a persistent state_directory",
+            ),
+            StartError::Device => f.write_str("Tailscale device failed to start"),
+            StartError::Authorization => {
+                f.write_str("Tailscale authorization failed (auth key rejected?)")
+            }
+            StartError::SelfMap => {
+                f.write_str("Tailscale self node map was not received or did not match")
+            }
+            #[cfg(unix)]
+            StartError::Storage(error) => write!(f, "identity storage: {error}"),
+            #[cfg(not(unix))]
+            StartError::Storage => f.write_str("identity storage failed"),
+            StartError::Shutdown => f.write_str("Tailscale device shutdown failed"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Authorization progress of a started node, mirroring the
+/// Go backend's status semantics: while interactive login is
+/// pending the node stays up and reports the login URL
+/// instead of failing start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStatus {
+    /// Control server not contacted yet (or map pending).
+    Starting,
+    /// Waiting for the user to authorize in a browser.
+    /// The URL is a login link, safe to surface in status.
+    NeedsLogin { auth_url: String },
+    /// Authorized and self map accepted; traffic may flow.
+    Ready,
+    /// Stopped or terminally failed.
+    Stopped,
+}
+
+impl AuthStatus {
+    pub fn auth_url(&self) -> &str {
+        match self {
+            AuthStatus::NeedsLogin { auth_url } => auth_url,
+            _ => "",
+        }
+    }
+    /// ipn state name, aligned with the Go backend.
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            AuthStatus::Starting => "Starting",
+            AuthStatus::NeedsLogin { .. } => "NeedsLogin",
+            AuthStatus::Ready => "Running",
+            AuthStatus::Stopped => "Stopped",
+        }
+    }
+}
+
+/// Pure authorization phase machine. The Device poll feeds
+/// it `NotAuthorized(url)` / `Authorized` observations; the
+/// identity `authorized()` + `self_map()` step runs exactly
+/// once, on the `NeedsLogin|Starting -> Authorizing` edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    NeedsLogin(String),
+    Authorizing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct AuthMachine {
+    phase: Phase,
+}
+
+impl AuthMachine {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Starting,
+        }
+    }
+    fn status(&self) -> AuthStatus {
+        match &self.phase {
+            Phase::Starting | Phase::Authorizing => AuthStatus::Starting,
+            Phase::NeedsLogin(url) => AuthStatus::NeedsLogin {
+                auth_url: url.clone(),
+            },
+            Phase::Ready => AuthStatus::Ready,
+            Phase::Failed => AuthStatus::Stopped,
+        }
+    }
+    fn is_ready(&self) -> bool {
+        self.phase == Phase::Ready
+    }
+    fn is_pending(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Starting | Phase::NeedsLogin(_) | Phase::Authorizing
+        )
+    }
+    /// Record a `NotAuthorized(url)` observation. Returns
+    /// true when the reported URL changed.
+    fn observe_login_url(&mut self, url: String) -> bool {
+        if matches!(
+            self.phase,
+            Phase::Ready | Phase::Failed | Phase::Authorizing
+        ) {
+            return false;
+        }
+        let changed = self.phase != Phase::NeedsLogin(url.clone());
+        self.phase = Phase::NeedsLogin(url);
+        changed
+    }
+    /// Record an `Authorized` observation. Returns true only
+    /// on the first transition, when the caller must run the
+    /// identity `authorized()` step; the login URL clears here.
+    fn observe_authorized(&mut self) -> bool {
+        if matches!(self.phase, Phase::Starting | Phase::NeedsLogin(_)) {
+            self.phase = Phase::Authorizing;
+            true
+        } else {
+            false
+        }
+    }
+    fn mark_ready(&mut self) {
+        self.phase = Phase::Ready;
+    }
+    fn mark_failed(&mut self) {
+        self.phase = Phase::Failed;
+    }
 }
 
 /// Validates the same JSON and capability subset used by start, without I/O.
@@ -89,16 +242,21 @@ impl StorageCrypto for SharedCrypto {
 /// server. Resume wins: a config that keeps its `auth_key`
 /// across restarts must reuse the enrolled identity instead
 /// of failing with `Exists` or re-registering. Only a
-/// genuinely missing identity falls through to creation
-/// (with enrollment); busy/unsafe/crypto failures are
-/// terminal, never a reason to enroll over the top.
-/// Ephemeral identities are always fresh and always enroll.
+/// genuinely missing identity falls through to creation:
+/// with enrollment when a credential is configured, or as a
+/// fresh persistent identity for interactive browser login
+/// (`interactive`, enrollment `None`) when it is not.
+/// Busy/unsafe/crypto failures are terminal, never a reason
+/// to enroll over the top. Ephemeral identities are always
+/// fresh and always enroll (the caller rejects ephemeral
+/// without a credential before this point).
 #[cfg(unix)]
 fn open_identity(
     options: &crate::identity::StorageOptions,
     base: &std::path::Path,
     crypto: Option<Arc<dyn StorageCrypto>>,
     enrolled: bool,
+    interactive: bool,
 ) -> crate::identity::Result<(crate::identity::Identity, bool)> {
     use crate::identity::Error;
     let boxed = |crypto: Option<Arc<dyn StorageCrypto>>| {
@@ -109,7 +267,9 @@ fn open_identity(
     }
     match options.resume(base, boxed(crypto.clone())) {
         Ok(identity) => Ok((identity, false)),
-        Err(Error::Missing) if enrolled => Ok((options.create(base, boxed(crypto))?, true)),
+        Err(Error::Missing) if enrolled || interactive => {
+            Ok((options.create(base, boxed(crypto))?, enrolled))
+        }
         Err(error) => Err(error),
     }
 }
@@ -120,6 +280,16 @@ pub struct Node {
     #[cfg(unix)]
     identity: std::sync::Mutex<crate::identity::Identity>,
     policy: Arc<Policy>,
+    auth: std::sync::Mutex<AuthMachine>,
+    /// Node public key from the identity record, checked
+    /// against the self map before traffic is admitted.
+    expected_key: tailscale::keys::NodePublicKey,
+}
+
+enum Advance {
+    Ready,
+    Pending,
+    Terminal(StartError),
 }
 
 const STARTUP: Duration = Duration::from_secs(45);
@@ -158,7 +328,7 @@ impl Node {
             return Err(StartError::MissingEnrollment);
         }
         #[cfg(unix)]
-        let (mut identity, use_enrollment) = {
+        let (identity, use_enrollment) = {
             use crate::identity::StorageOptions;
             let options = StorageOptions {
                 state_dir: state.into(),
@@ -169,10 +339,18 @@ impl Node {
             // (see open_identity): restart must not fail or
             // re-register, and a failed resume never creates
             // over another profile or retries a revoked node.
+            // A missing persistent identity without a credential
+            // is created for interactive browser login; the
+            // sealed record is on disk before the Device starts,
+            // so the login survives a restart mid-flow.
+            let interactive = !cfg.ephemeral;
             let (mut id, use_enrollment) =
-                open_identity(&options, base, crypto.map(Arc::from), present)
-                    .map_err(|_| StartError::Storage)?;
-            cfg.key_state = id.begin().map_err(|_| StartError::Storage)?.key_state;
+                open_identity(&options, base, crypto.map(Arc::from), present, interactive)
+                    .map_err(|error| match error {
+                        crate::identity::Error::Missing if !present => StartError::MissingIdentity,
+                        error => StartError::Storage(error),
+                    })?;
+            cfg.key_state = id.begin().map_err(StartError::Storage)?.key_state;
             Arc::get_mut(&mut policy)
                 .ok_or(StartError::Device)?
                 .set_key(
@@ -187,6 +365,9 @@ impl Node {
             let _ = (state, crypto);
             present
         };
+        let expected_key = tailscale::keys::NodeState::from(&cfg.key_state)
+            .node_keys
+            .public;
         // Retire all protected socket leases even if the future is dropped
         // before authorization or while waiting for the initial map.
         struct Pending(Option<Underlay>);
@@ -210,60 +391,159 @@ impl Node {
         .await
         .map_err(|_| StartError::Device)?
         .map_err(|_| StartError::Device)?;
-        let ready = timeout(STARTUP, async {
-            if !matches!(device.is_authorized().await, Ok(AuthState::Authorized)) {
-                return Err(StartError::Authorization);
-            }
-            let local = device.self_node().await.map_err(|_| StartError::SelfMap)?;
-            let keys = tailscale::keys::NodeState::from(&cfg.key_state);
-            if local.node_key != keys.node_keys.public
-                || local.tailnet_address.ipv4.addr().is_unspecified()
-            {
-                return Err(StartError::SelfMap);
-            }
-            #[cfg(unix)]
-            {
-                identity
-                    .authorized()
-                    .map_err(|_| StartError::Authorization)?;
-                identity.self_map(&local).map_err(|_| StartError::SelfMap)?;
-            }
-            policy.ready().await;
-            policy.snapshot().ok_or(StartError::SelfMap)?;
-            Ok(())
-        })
-        .await
-        .unwrap_or(Err(StartError::SelfMap));
-        if let Err(err) = ready {
-            if !matches!(
-                device.shutdown(Some(SHUTDOWN)).await,
-                ShutdownStatus::Success
-            ) {
-                return Err(StartError::Shutdown);
-            }
-            return Err(err);
-        }
-        pending.0 = None;
-        Ok(Self {
+        let node = Self {
             network,
             #[cfg(unix)]
             identity: std::sync::Mutex::new(identity),
             device,
             policy,
-        })
+            auth: std::sync::Mutex::new(AuthMachine::new()),
+            expected_key,
+        };
+        // Settle briefly: an already-authorized node returns
+        // Ready as before, and a login URL returns at once in
+        // NeedsLogin (the Device keeps registering in the
+        // background; supervise polls it to Ready). Only a
+        // node still waiting for first control contact at the
+        // deadline splits: with an enrollment credential that
+        // is a start failure as before; without one (browser
+        // login or resumed identity) it stays up in Starting
+        // and the URL surfaces through status when it arrives.
+        let deadline = tokio::time::Instant::now() + STARTUP;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match node
+                .try_advance(remaining.min(Duration::from_secs(5)))
+                .await
+            {
+                Advance::Ready => break,
+                Advance::Terminal(error) => {
+                    node.auth.lock().unwrap().mark_failed();
+                    if !matches!(
+                        node.device.shutdown(Some(SHUTDOWN)).await,
+                        ShutdownStatus::Success
+                    ) {
+                        return Err(StartError::Shutdown);
+                    }
+                    return Err(error);
+                }
+                Advance::Pending => {
+                    if matches!(node.auth_status(), AuthStatus::NeedsLogin { .. }) {
+                        break;
+                    }
+                    if remaining.is_zero() {
+                        if use_enrollment {
+                            node.auth.lock().unwrap().mark_failed();
+                            if !matches!(
+                                node.device.shutdown(Some(SHUTDOWN)).await,
+                                ShutdownStatus::Success
+                            ) {
+                                return Err(StartError::Shutdown);
+                            }
+                            return Err(StartError::Authorization);
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        pending.0 = None;
+        Ok(node)
+    }
+
+    /// Current authorization progress for status reporting.
+    pub fn auth_status(&self) -> AuthStatus {
+        if self.network.state().closed {
+            return AuthStatus::Stopped;
+        }
+        self.auth.lock().unwrap().status()
+    }
+
+    /// One authorization poll: feed the Device observation
+    /// into the phase machine and, on the authorized edge,
+    /// run identity `authorized()` then `self_map()` before
+    /// admitting traffic. Pending is not an error: login may
+    /// take as long as the user needs.
+    async fn try_advance(&self, wait: Duration) -> Advance {
+        {
+            let auth = self.auth.lock().unwrap();
+            if auth.is_ready() {
+                return Advance::Ready;
+            }
+            if !auth.is_pending() {
+                return Advance::Terminal(StartError::Authorization);
+            }
+        }
+        match timeout(wait, self.device.is_authorized()).await {
+            Err(_) => return Advance::Pending,
+            Ok(Err(_)) => return Advance::Terminal(StartError::Authorization),
+            Ok(Ok(AuthState::NotAuthorized(url))) => {
+                self.auth.lock().unwrap().observe_login_url(url.to_string());
+                return Advance::Pending;
+            }
+            Ok(Ok(AuthState::Authorized)) => {}
+        }
+        if self.auth.lock().unwrap().observe_authorized() {
+            #[cfg(unix)]
+            if let Err(error) = self.identity.lock().unwrap().authorized() {
+                return Advance::Terminal(StartError::Storage(error));
+            }
+        }
+        let local = match timeout(wait, self.device.self_node()).await {
+            Ok(Ok(local)) => local,
+            _ => return Advance::Pending,
+        };
+        if local.node_key != self.expected_key || local.tailnet_address.ipv4.addr().is_unspecified()
+        {
+            return Advance::Terminal(StartError::SelfMap);
+        }
+        #[cfg(unix)]
+        if let Err(error) = self.identity.lock().unwrap().self_map(&local) {
+            return Advance::Terminal(StartError::Storage(error));
+        }
+        if self.policy.snapshot().is_none() {
+            return Advance::Pending;
+        }
+        self.auth.lock().unwrap().mark_ready();
+        Advance::Ready
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {
-        if self.network.state().closed {
+        if self.network.state().closed || !self.auth.lock().unwrap().is_ready() {
             return None;
         }
         self.policy.snapshot()
     }
 
-    /// A stale authorization must stop established flows, including idle flows.
+    fn ready(&self) -> bool {
+        !self.network.state().closed && self.auth.lock().unwrap().is_ready()
+    }
+
+    /// Drive a pending interactive login to Ready, then
+    /// guard it: a stale authorization must stop established
+    /// flows, including idle flows. While login is pending
+    /// this polls the Device (the fork keeps re-registering
+    /// with the login followup until the user authorizes);
+    /// only a terminal failure shuts the node down.
     pub async fn supervise(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.network.state().closed {
+                return;
+            }
+            if !self.auth.lock().unwrap().is_ready() {
+                match self.try_advance(Duration::from_secs(5)).await {
+                    Advance::Ready | Advance::Pending => continue,
+                    Advance::Terminal(_) => {
+                        self.auth.lock().unwrap().mark_failed();
+                        self.network.close();
+                        self.policy.invalidate();
+                        self.device.force_shutdown(Some(SHUTDOWN)).await;
+                        return;
+                    }
+                }
+            }
             let valid = match timeout(Duration::from_secs(5), self.device.self_node()).await {
                 Ok(Ok(local)) if !self.network.state().closed && self.policy.authorized() => {
                     #[cfg(unix)]
@@ -282,6 +562,7 @@ impl Node {
                 _ => false,
             };
             if !valid {
+                self.auth.lock().unwrap().mark_failed();
                 self.network.close();
                 self.policy.invalidate();
                 self.device.force_shutdown(Some(SHUTDOWN)).await;
@@ -306,12 +587,15 @@ impl Node {
 
     /// Returns only local MagicDNS answers. No fallback resolver.
     pub fn resolve(&self, name: &str) -> Option<Vec<IpAddr>> {
+        if !self.ready() {
+            return None;
+        }
         self.policy.resolve(name)
     }
 
     /// Stable ID for the exact forwarding decision used by the overlay.
     pub fn route(&self, address: IpAddr) -> Option<String> {
-        if self.network.state().closed {
+        if !self.ready() {
             return None;
         }
         self.policy.route(address)
@@ -322,6 +606,9 @@ impl Node {
     }
 
     pub fn peer_state(&self, stable_id: &str) -> Option<PeerState> {
+        if !self.ready() {
+            return None;
+        }
         self.policy.peer_state(stable_id)
     }
 
@@ -341,10 +628,16 @@ impl Node {
 
     // Both protocols pass through the same overlay/source/packet filters.
     pub async fn tcp_listen(&self, bind: SocketAddr) -> crate::Result<TcpListener> {
+        if !self.ready() {
+            return Err("not authorized");
+        }
         self.device.tcp_listen(bind).await.map_err(|_| "listen")
     }
 
     pub async fn udp_bind(&self, bind: SocketAddr) -> crate::Result<UdpSocket> {
+        if !self.ready() {
+            return Err("not authorized");
+        }
         self.device.udp_bind(bind).await.map_err(|_| "bind")
     }
 
@@ -354,6 +647,7 @@ impl Node {
             .await
     }
     pub async fn close(&self) -> ShutdownStatus {
+        self.auth.lock().unwrap().mark_failed();
         self.policy.invalidate();
         let outcome = self.device.force_shutdown(Some(SHUTDOWN)).await;
         self.network.close();

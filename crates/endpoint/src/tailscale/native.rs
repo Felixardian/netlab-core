@@ -2,7 +2,7 @@
 //! resolver is consulted by this backend.
 use super::*;
 use common::dns_message::{Message, Record, TYPE_A, TYPE_AAAA};
-use native_ts::node::{self as sdk, LocalPolicy, Node, Peer, Underlay};
+use native_ts::node::{self as sdk, AuthStatus, LocalPolicy, Node, Peer, Underlay};
 use std::{io, sync::Weak, time::Instant};
 use tokio::{sync::oneshot, time::timeout};
 
@@ -193,6 +193,18 @@ impl Native {
         // agree; on Android a persistent identity without
         // one fails preflight explicitly.
         let crypto = host_crypto();
+        engine.log_tagged(
+            LogLevel::Info,
+            &common::instance_log_tag("endpoint", "tailscale", &tag),
+            format!(
+                "native Tailscale storage crypto provider: {}",
+                if crypto.is_some() {
+                    "registered"
+                } else {
+                    "not registered"
+                }
+            ),
+        );
         let config = preflight(&options, &dialer, crypto.is_some())?;
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
@@ -208,7 +220,7 @@ impl Native {
         let node = Arc::new(
             Node::start_with_crypto(&config, local_policy(), options.auth_key, network, crypto)
                 .await
-                .map_err(|e| msg(format!("native Tailscale start failed: {e:?}")))?,
+                .map_err(|e| msg(format!("native Tailscale start failed: {e}")))?,
         );
         let (stop, rx) = oneshot::channel();
         let session = node.clone();
@@ -218,6 +230,49 @@ impl Native {
                 _ = session.supervise() => {}
             }
         });
+        // Interactive login: surface the wait in the log when
+        // the URL first appears (it may arrive after start
+        // returns Starting), mirroring the Go backend. The
+        // URL itself is reported through status, not the log.
+        if !matches!(node.auth_status(), AuthStatus::Ready) {
+            let weak_node = Arc::downgrade(&node);
+            let weak_engine = Arc::downgrade(&engine);
+            let tag = tag.clone();
+            runtime::spawn_scoped(async move {
+                let mut announced = false;
+                loop {
+                    let (Some(node), Some(engine)) = (weak_node.upgrade(), weak_engine.upgrade())
+                    else {
+                        return;
+                    };
+                    match node.auth_status() {
+                        AuthStatus::NeedsLogin { .. } if !announced => {
+                            announced = true;
+                            engine.log_tagged(
+                                LogLevel::Info,
+                                &common::instance_log_tag("endpoint", "tailscale", &tag),
+                                "waiting for Tailscale authentication".to_string(),
+                            );
+                        }
+                        AuthStatus::Ready => {
+                            if announced {
+                                engine.log_tagged(
+                                    LogLevel::Info,
+                                    &common::instance_log_tag("endpoint", "tailscale", &tag),
+                                    "Tailscale authentication complete".to_string(),
+                                );
+                            }
+                            return;
+                        }
+                        AuthStatus::Stopped => return,
+                        _ => {}
+                    }
+                    drop(node);
+                    drop(engine);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
         Ok(Self {
             tag,
             node,
@@ -234,9 +289,14 @@ impl Native {
         self.node.rebind().map_err(msg)
     }
     pub fn status(&self) -> TailscaleStatus {
+        let auth = self.node.auth_status();
         let Some(view) = self.node.snapshot() else {
+            // Pending interactive login (or first map): report
+            // the login URL like the Go backend instead of a
+            // bare Stopped, so the client can open the browser.
             return TailscaleStatus {
-                state: "Stopped".into(),
+                state: auth.state_name().into(),
+                auth_url: auth.auth_url().into(),
                 ..Default::default()
             };
         };
@@ -261,10 +321,14 @@ impl Native {
         }
     }
     pub fn peers(&self) -> Result<TailscalePeers, CoreError> {
-        let view = self
-            .node
-            .snapshot()
-            .ok_or_else(|| msg("native Tailscale offline"))?;
+        let Some(view) = self.node.snapshot() else {
+            // Not authorized yet: an empty peer list with the
+            // login state, not an error blanking the page.
+            return Ok(TailscalePeers {
+                state: self.node.auth_status().state_name().into(),
+                ..Default::default()
+            });
+        };
         let convert = |p: Peer| TailscalePeer {
             exit_node: view.exit.as_ref() == Some(&p.id),
             exit_node_option: p.offers_exit,
@@ -284,10 +348,9 @@ impl Native {
         })
     }
     pub fn keys(&self) -> Result<Vec<[u8; 32]>, CoreError> {
-        let s = self
-            .node
-            .snapshot()
-            .ok_or_else(|| msg("native Tailscale offline"))?;
+        let Some(s) = self.node.snapshot() else {
+            return Ok(Vec::new());
+        };
         Ok(std::iter::once(s.me.key)
             .chain(s.peers.iter().map(|p| p.key))
             .collect())

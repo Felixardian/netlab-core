@@ -206,25 +206,37 @@ fn open_identity_resumes_before_creating() {
         ephemeral: false,
     };
     let provider = || Some(Arc::new(LocalCipher::new(&[0x5a; 32])) as Arc<dyn StorageCrypto>);
-    // Missing without enrollment: terminal, nothing created.
+    // Missing without enrollment and without interactive
+    // login: terminal Missing, nothing created.
     assert!(matches!(
-        open_identity(&options, &root, provider(), false),
+        open_identity(&options, &root, provider(), false, false),
         Err(IdentityError::Missing)
     ));
     assert!(!root.join("state").exists());
-    // Missing with enrollment: creates and enrolls.
-    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
-    assert!(use_enrollment);
+    // Missing without enrollment but with interactive login:
+    // creates and seals a persistent identity, presents no
+    // credential (browser login instead).
+    let (identity, use_enrollment) =
+        open_identity(&options, &root, provider(), false, true).unwrap();
+    assert!(!use_enrollment);
+    assert!(root.join("state").join("identity.sealed").exists());
     // While the lease is held, a second opener gets Busy and
     // must not fall back to creation.
     assert!(matches!(
-        open_identity(&options, &root, provider(), true),
+        open_identity(&options, &root, provider(), true, true),
         Err(IdentityError::Busy)
     ));
     drop(identity);
+    // Restart mid-login (still no credential): resumes the
+    // same identity instead of creating a second one.
+    let (identity, use_enrollment) =
+        open_identity(&options, &root, provider(), false, true).unwrap();
+    assert!(!use_enrollment);
+    drop(identity);
     // Restart with the credential still configured: resumes,
     // enrollment ignored.
-    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
+    let (identity, use_enrollment) =
+        open_identity(&options, &root, provider(), true, true).unwrap();
     assert!(!use_enrollment);
     drop(identity);
     // A failing provider is terminal too, and the stored
@@ -234,14 +246,112 @@ fn open_identity_resumes_before_creating() {
             &options,
             &root,
             Some(Arc::new(Failing) as Arc<dyn StorageCrypto>),
+            true,
             true
         ),
         Err(IdentityError::Crypto(CryptoError::Invalidated))
     ));
-    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
+    let (identity, use_enrollment) =
+        open_identity(&options, &root, provider(), true, true).unwrap();
     assert!(!use_enrollment);
     drop(identity);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Interactive login phase machine: a login URL is reported
+/// while pending, clears on the authorized edge, and the
+/// identity authorized()/self_map() step runs once.
+#[cfg(all(unix, not(target_os = "android")))]
+#[tokio::test]
+async fn interactive_login_phase_machine_and_identity_transition() {
+    use crate::identity::{LocalCipher, StorageOptions};
+    let mut auth = AuthMachine::new();
+    assert_eq!(auth.status(), AuthStatus::Starting);
+    assert_eq!(auth.status().auth_url(), "");
+    assert!(auth.observe_login_url("https://login.example/a".into()));
+    assert_eq!(auth.status().state_name(), "NeedsLogin");
+    assert_eq!(auth.status().auth_url(), "https://login.example/a");
+    // Same URL again: no change; a fresh URL replaces it.
+    assert!(!auth.observe_login_url("https://login.example/a".into()));
+    assert!(auth.observe_login_url("https://login.example/b".into()));
+    // Authorized edge fires once and clears the URL.
+    assert!(auth.observe_authorized());
+    assert_eq!(auth.status(), AuthStatus::Starting);
+    assert_eq!(auth.status().auth_url(), "");
+    assert!(!auth.observe_authorized());
+    // A late login URL must not regress an authorizing node.
+    assert!(!auth.observe_login_url("https://login.example/c".into()));
+    auth.mark_ready();
+    assert_eq!(auth.status(), AuthStatus::Ready);
+    assert_eq!(auth.status().state_name(), "Running");
+
+    // Identity side of the same transition, from a fresh
+    // interactive creation: begin -> authorized -> self map
+    // (synthetic node view) admits access, and the sealed
+    // record resumes afterwards.
+    let root = std::env::temp_dir().join(format!("ts-node-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&root).unwrap();
+    let options = StorageOptions {
+        state_dir: "state".into(),
+        ephemeral: false,
+    };
+    let provider = || Some(Arc::new(LocalCipher::new(&[0x5a; 32])) as Arc<dyn StorageCrypto>);
+    let (mut identity, use_enrollment) =
+        open_identity(&options, &root, provider(), false, true).unwrap();
+    assert!(!use_enrollment);
+    let cfg = identity.begin().unwrap();
+    assert!(!cfg.ephemeral);
+    identity.authorized().unwrap();
+    let keys = tailscale::keys::NodeState::from(&cfg.key_state);
+    // Synthetic self map through the official map decoder,
+    // carrying this identity's node key.
+    let mut map = full(vec![]);
+    map["Node"]["Key"] = json!(keys.node_keys.public);
+    let view = decode(map).await.node.expect("self node in map");
+    assert!(view.node_key == keys.node_keys.public);
+    identity.self_map(&view).unwrap();
+    assert!(identity.access().is_ok());
+    drop(identity);
+    let (identity, use_enrollment) =
+        open_identity(&options, &root, provider(), false, true).unwrap();
+    assert!(!use_enrollment);
+    drop(identity);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// StartError keeps the storage category and renders a
+/// readable, path-free message; Missing without enrollment
+/// or interactive login has its own explicit wording.
+#[test]
+fn start_error_categories_are_diagnosable() {
+    assert!(
+        StartError::MissingIdentity
+            .to_string()
+            .contains("interactive")
+    );
+    assert!(
+        StartError::MissingEnrollment
+            .to_string()
+            .contains("auth_key")
+    );
+    #[cfg(unix)]
+    {
+        use crate::identity::{Error as IdentityError, IoDetail};
+        for (error, needle) in [
+            (IdentityError::Missing, "no stored identity"),
+            (IdentityError::Busy, "busy"),
+            (IdentityError::UnsafePath, "unsafe"),
+            (
+                IdentityError::Crypto(CryptoError::Invalidated),
+                "Invalidated",
+            ),
+            (IdentityError::Io(IoDetail::from_errno(13)), "errno 13"),
+        ] {
+            let text = StartError::Storage(error).to_string();
+            assert!(text.contains(needle), "{text}");
+            assert!(!text.contains("identity.sealed"), "{text}");
+        }
+    }
 }
 
 #[tokio::test]

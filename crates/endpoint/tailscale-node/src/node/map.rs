@@ -13,7 +13,6 @@ use std::{
     sync::RwLock,
     time::Instant,
 };
-use tokio::sync::Notify;
 use ts_control::{Node, NodeStatus};
 use ts_packetfilter::PacketInfo;
 use ts_runtime::policy::{NodePolicy, Routes};
@@ -99,7 +98,6 @@ pub(super) struct Policy {
     accept_routes: bool,
     exit: ExitConfig,
     tables: RwLock<Tables>,
-    initialized: Notify,
 }
 
 impl fmt::Debug for Policy {
@@ -157,7 +155,6 @@ impl Policy {
                 allow_lan_access: config.exit_node_allow_lan_access,
             },
             tables: RwLock::default(),
-            initialized: Notify::new(),
         }
     }
 
@@ -215,10 +212,6 @@ impl Policy {
             exit: view.exit.as_ref()?.active.clone(),
             dns,
         })
-    }
-
-    pub(super) async fn ready(&self) {
-        self.initialized.notified().await;
     }
 
     pub(super) fn resolve(&self, name: &str) -> Option<Vec<IpAddr>> {
@@ -591,9 +584,6 @@ impl NodePolicy for Policy {
         };
         let (next, routes) = self.build(&view, local, peers);
         *view = next;
-        if view.exit.is_some() {
-            self.initialized.notify_one();
-        }
         routes
     }
 
