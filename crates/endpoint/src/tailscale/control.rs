@@ -122,6 +122,20 @@ pub struct TailscalePeer {
     pub dns_name: String,
     pub os: String,
     pub user_id: i64,
+    pub login_name: String,
+    pub display_name: String,
+    pub profile_pic_url: String,
+    pub sharee_node: bool,
+    pub expired: bool,
+    pub last_seen: i64,
+    pub key_expiry: i64,
+    pub active: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub tags: Vec<String>,
+    pub allowed_ips: Vec<String>,
+    pub derp_region: String,
+
     pub ips: Vec<IpAddr>,
     pub online: bool,
     pub exit_node: bool,
@@ -156,6 +170,32 @@ impl TailscalePeer {
         let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
         TailscalePeer {
             stable_id: text("stable_id"),
+            login_name: text("login_name"),
+            display_name: text("display_name"),
+            profile_pic_url: text("profile_pic_url"),
+            sharee_node: flag("sharee_node"),
+            expired: flag("expired"),
+            last_seen: value
+                .get("last_seen")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+            key_expiry: value
+                .get("key_expiry")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+            active: flag("active"),
+            rx_bytes: value
+                .get("rx_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            tx_bytes: value
+                .get("tx_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            tags: strings("tags"),
+            allowed_ips: strings("allowed_ips"),
+            derp_region: text("derp_region"),
+
             node_key: text("node_key"),
             hostname: text("hostname"),
             dns_name: text("dns_name"),

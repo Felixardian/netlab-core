@@ -107,16 +107,18 @@ impl Start {
 }
 
 impl Native {
-    pub(in crate::tailscale) fn ssh_session(
+    pub(in crate::tailscale) async fn ssh_session(
         &self,
         req: Value,
     ) -> Result<SidecarSession, CoreError> {
         let (start, keys) = Start::parse(req)?;
         let node = self.node.clone();
+        let lease = self.lease().await?;
         Ok(services::session(
             self.services.stop.child_token(),
             move |input, out| {
                 Box::pin(async move {
+                    let _lease = lease;
                     let addr = start.address(&node)?;
                     let stream = timeout(Duration::from_secs(30), node.tcp_connect(addr))
                         .await

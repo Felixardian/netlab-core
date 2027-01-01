@@ -44,12 +44,21 @@ fn addresses(address: &str, own: [IpAddr; 2]) -> Result<Vec<SocketAddr>, CoreErr
 }
 
 impl State {
+    #[cfg(test)]
     fn reserve(&mut self, binds: &mut [SocketAddr]) -> Result<(), CoreError> {
+        self.reserve_checked(binds, |_| true)
+    }
+    fn reserve_checked(
+        &mut self,
+        binds: &mut [SocketAddr],
+        free: impl Fn(SocketAddr) -> bool,
+    ) -> Result<(), CoreError> {
         self.sockets.retain(|_, s| s.strong_count() != 0);
         let available = |port| {
-            binds
-                .iter()
-                .all(|a| !self.sockets.contains_key(&SocketAddr::new(a.ip(), port)))
+            binds.iter().all(|a| {
+                free(SocketAddr::new(a.ip(), port))
+                    && !self.sockets.contains_key(&SocketAddr::new(a.ip(), port))
+            })
         };
         if binds[0].port() == 0 {
             let mut seed = [0; 2];
@@ -72,7 +81,7 @@ impl State {
         node: &Node,
         mut binds: Vec<SocketAddr>,
     ) -> Result<Vec<Arc<sdk::Datagram>>, CoreError> {
-        self.reserve(&mut binds)?;
+        self.reserve_checked(&mut binds, |addr| node.udp_port_available(addr))?;
         let mut result = Vec::new();
         for addr in binds {
             let socket = Arc::new(node.udp_bind(addr).await.map_err(msg)?);
@@ -98,6 +107,7 @@ impl Listeners {
             .remove(0))
     }
     pub async fn listen(&self, native: &Native, address: &str) -> Result<i64, CoreError> {
+        let lease = native.lease().await?;
         let own = native
             .node
             .snapshot()
@@ -113,6 +123,7 @@ impl Listeners {
             native.tag.clone(),
             native.idle.unwrap_or(super::UDP_IDLE),
             native.stop.clone(),
+            Some(lease),
         )?;
         Ok(id)
     }
@@ -136,6 +147,7 @@ impl State {
         tag: String,
         idle: Duration,
         stop: CancellationToken,
+        lease: Option<crate::on_demand::OnDemandLease>,
     ) -> Result<i64, CoreError> {
         self.tasks.retain(|_, task| !task.is_finished());
         let id = self
@@ -144,6 +156,7 @@ impl State {
             .ok_or_else(|| msg("listener ids exhausted"))?;
         self.next = id;
         let task = runtime::spawn_scoped(async move {
+            let _lease = lease;
             let one = sockets.remove(0);
             tokio::select! {
                 _ = stop.cancelled() => {},
@@ -269,6 +282,7 @@ mod tests {
                         "ts-in".into(),
                         UDP_IDLE,
                         CancellationToken::new(),
+                        None,
                     )
                     .unwrap()
             };

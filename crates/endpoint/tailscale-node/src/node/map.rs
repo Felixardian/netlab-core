@@ -9,6 +9,7 @@ use netlab_exit_node::{self as exit, ExitCandidate, ExitConfig, ExitDecision};
 use netlab_magicdns::{self as dns, MagicDnsConfig, MagicDnsTable, PeerInfo};
 use netlab_peer_state::{self as state, PeerEvent, PeerState, Phase};
 use netlab_subnet_router::{self as subnet, IpNet, PeerRoutes, RouteTable, SubnetConfig};
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -20,6 +21,9 @@ use ts_control::{Node, NodeStatus};
 use ts_packetfilter::PacketInfo;
 use ts_runtime::policy::{NodePolicy, Routes};
 use ts_transport::PeerId;
+mod flow;
+pub use flow::FlowLease;
+use flow::{Activity, Flows};
 
 #[derive(Clone)]
 pub struct Peer {
@@ -35,12 +39,32 @@ pub struct Peer {
     pub ips: [IpAddr; 2],
     pub online: bool,
     pub offers_exit: bool,
+    pub active: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub key_expiry: i64,
+    pub expired: bool,
+    pub routes: Vec<ipnet::IpNet>,
+    pub tags: Vec<String>,
+    pub derp_region: Option<String>,
+    slot: Option<PeerId>,
+    activity: Arc<Activity>,
 }
 
 impl Peer {
     fn from_node(n: &Node) -> Self {
         Self {
             number: n.id,
+            active: false,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            key_expiry: n.node_key_expiry.map_or(0, |t| t.as_second()),
+            expired: false,
+            tags: n.tags.clone(),
+            routes: n.accepted_routes.clone(),
+            derp_region: n.derp_region.map(|d| d.to_string()),
+            slot: None,
+            activity: Default::default(),
             disco: n.disco_key.map(|k| k.to_x25519_dalek().to_bytes()),
             expiry: n.node_key_expiry,
             caps: n.node_capabilities.clone(),
@@ -57,6 +81,7 @@ impl Peer {
 }
 
 pub struct Snapshot {
+    pub cert_domains: Vec<String>,
     pub ssh_policy: Option<std::sync::Arc<serde_json::Value>>,
     pub me: Peer,
     pub suffix: String,
@@ -78,6 +103,7 @@ struct Local {
 
 #[derive(Default)]
 struct Tables {
+    by_slot: BTreeMap<PeerId, usize>,
     peers: Vec<Peer>,
     samples: BTreeMap<String, ([u8; 32], u32, Instant)>,
     local: Option<Local>,
@@ -106,16 +132,21 @@ impl Tables {
 pub(super) struct Policy {
     start: Instant,
     listen: u16,
-    services: RwLock<ServiceMap>,
+    services: Arc<RwLock<ServiceMap>>,
+    pub(super) flows: Arc<Flows>,
+    // A resumed node must get a fresh self map before a new flow may
+    // use a cached authorization, or send a challenge on a stale writer.
+    pub(super) resuming: tokio::sync::watch::Sender<bool>,
+    pub(super) writer: RwLock<Option<ts_control::client::DnsWriter>>,
     dns: RwLock<Option<ts_control::DnsView>>,
     expected: tailscale::keys::NodePublicKey,
     local: LocalPolicy,
-    lan: RwLock<Vec<ipnet::IpNet>>,
+    lan: Arc<RwLock<Vec<ipnet::IpNet>>>,
     accept_dns: bool,
     accept_routes: bool,
     advertised: Vec<ipnet::IpNet>,
     exit: ExitConfig,
-    tables: RwLock<Tables>,
+    tables: Arc<RwLock<Tables>>,
 }
 
 impl fmt::Debug for Policy {
@@ -160,13 +191,25 @@ impl Policy {
             ExitMode::Specific(id) => exit::ExitMode::Specific(id),
             ExitMode::Auto => exit::ExitMode::Auto,
         };
+        let tables = Arc::new(RwLock::new(Tables::default()));
+        let services = Arc::new(RwLock::new(ServiceMap::default()));
+        let lan = Arc::new(RwLock::new(local.lan.clone()));
+        let flows = Arc::new(Flows::new(
+            tables.clone(),
+            services.clone(),
+            lan.clone(),
+            config.exit_node_allow_lan_access,
+        ));
         Self {
             start: Instant::now(),
-            services: RwLock::default(),
+            services,
+            flows,
+            resuming: tokio::sync::watch::channel(false).0,
+            writer: Default::default(),
             dns: RwLock::default(),
             listen: config.listen_port,
             expected,
-            lan: RwLock::new(local.lan.clone()),
+            lan,
             local,
             accept_routes: config.accept_routes,
             advertised: config
@@ -184,7 +227,7 @@ impl Policy {
                 mode,
                 allow_lan_access: config.exit_node_allow_lan_access,
             },
-            tables: RwLock::default(),
+            tables,
         }
     }
 
@@ -201,6 +244,7 @@ impl Policy {
         *self.lan.write().map_err(|_| "LAN state unavailable")? = lan;
         Ok(())
     }
+
     pub(super) fn clear_rtt(&self) {
         if let Ok(mut t) = self.tables.write() {
             t.samples.clear();
@@ -246,15 +290,25 @@ impl Policy {
         let services = self.services.read().ok()?;
         let mut me = local.me.clone();
         services.attach(&mut me, None);
+        me.online = me.services.valid;
         let mut peers = view.peers.clone();
         for peer in &mut peers {
             services.attach(peer, Some(&me));
+            peer.expired =
+                peer.services.expired || peer.expiry.is_some_and(|t| t <= jiff::Timestamp::now());
+            peer.online &= !peer.expired;
+            (peer.active, peer.rx_bytes, peer.tx_bytes) = peer.activity.snapshot();
             peer.services
                 .api
                 .retain(|a| view.route(a.ip()) == Some(&peer.id));
             peer.services.send_to &= !peer.services.api.is_empty();
         }
         Some(Snapshot {
+            cert_domains: if me.services.valid {
+                services.domains.clone()
+            } else {
+                Vec::new()
+            },
             ssh_policy: services.ssh_policy.clone(),
             me,
             suffix: local.suffix.clone(),
@@ -299,6 +353,11 @@ impl Policy {
         dns::lookup(&t.names, name)
     }
 
+    pub(super) fn specific(&self, ip: IpAddr) -> bool {
+        self.tables.read().is_ok_and(|v| {
+            subnet::lookup_route(&v.routes, ip).is_some_and(|r| r.prefix.prefix_len > 0)
+        })
+    }
     pub(super) fn route(&self, ip: IpAddr) -> Option<String> {
         let view = self.tables.read().ok()?;
         if view
@@ -384,7 +443,11 @@ impl Policy {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn inbound(&self, src: IpAddr, dst: IpAddr, port: u16) -> AclDecision {
+        self.check_source(src, dst, port, None)
+    }
+    fn check_source(&self, src: IpAddr, dst: IpAddr, port: u16, flow: Option<&str>) -> AclDecision {
         let Ok(view) = self.tables.read() else {
             return AclDecision::default();
         };
@@ -399,7 +462,7 @@ impl Policy {
         {
             return AclDecision::default();
         }
-        let Some(owner) = view.route(src) else {
+        let Some(owner) = flow.or_else(|| view.route(src)) else {
             return AclDecision::default();
         };
         // Never give an arbitrary routed source the router's identity.
@@ -488,6 +551,13 @@ impl Policy {
             let offers_exit = allowed.iter().any(|net| net.prefix_len == 0);
             let mut peer = Peer::from_node(p);
             peer.online = online;
+            peer.slot = Some(slot);
+            if let Ok(i) = previous.peers.binary_search_by(|p| p.id.cmp(id))
+                && previous.peers[i].key == peer.key
+            {
+                peer.activity = previous.peers[i].activity.clone();
+            }
+            next.by_slot.insert(slot, next.peers.len());
             if online
                 && offers_exit
                 && let Some(sample) = previous.samples.get(id)
@@ -625,6 +695,14 @@ impl Policy {
 }
 
 impl NodePolicy for Policy {
+    fn dns_writer(&self, writer: ts_control::client::DnsWriter) {
+        if let Ok(mut current) = self.writer.write() {
+            *current = Some(writer);
+        }
+    }
+    fn flow_policy(&self) -> Option<Arc<dyn ts_runtime::policy::FlowPolicy>> {
+        Some(self.flows.clone())
+    }
     fn host_info<'a>(&'a self, host: &mut ts_control_serde::HostInfo<'a>) {
         self.local.advertisement.apply(host);
         host.routable_ips = (!self.advertised.is_empty()).then(|| self.advertised.clone());
@@ -756,6 +834,9 @@ impl NodePolicy for Policy {
         };
         let (next, routes) = self.build(&view, local, peers);
         *view = next;
+        if update.is_some() && view.exit.is_some() && self.writer.read().unwrap().is_some() {
+            self.resuming.send_replace(false);
+        }
         drop(view);
         if let Some(relay) = &self.local.relay {
             relay.retain(&self.relayers());
@@ -764,7 +845,12 @@ impl NodePolicy for Policy {
     }
 
     fn allow(&self, packet: &PacketInfo) -> bool {
-        if !self.inbound(packet.src, packet.dst, packet.port).allowed {
+        // The data plane has already authenticated the exact reverse tuple.
+        let flow = self.flows.return_owner(packet);
+        if !self
+            .check_source(packet.src, packet.dst, packet.port, flow.as_deref())
+            .allowed
+        {
             return false;
         }
         // The dataplane calls this only after authenticated decryption,
@@ -775,7 +861,7 @@ impl NodePolicy for Policy {
             let Ok(view) = self.tables.read() else {
                 return false;
             };
-            let Some(id) = view.route(packet.src) else {
+            let Some(id) = flow.as_deref().or_else(|| view.route(packet.src)) else {
                 return false;
             };
             if view

@@ -157,6 +157,7 @@ impl Engine {
                     "ips": [],
                     "dns_name": "",
                     "magic_dns_suffix": "",
+                    "cert_domains": [],
                     "exit_node_applied": false,
                     "health": [],
                     "self_peer": null,
@@ -189,6 +190,22 @@ impl Engine {
                     "exit_node": peer.exit_node,
                     "exit_node_option": peer.exit_node_option,
                     "can_receive_files": peer.can_receive_files,
+                    "login_name": peer.login_name,
+                    "display_name": peer.display_name,
+                    "profile_pic_url": peer.profile_pic_url,
+                    "sharee_node": peer.sharee_node,
+                    "expired": peer.expired,
+                    "last_seen": peer.last_seen,
+                    "key_expiry": peer.key_expiry,
+                    "active": peer.active,
+                    "rx_bytes": peer.rx_bytes,
+                    "tx_bytes": peer.tx_bytes,
+                    "tags": peer.tags,
+                    "allowed_ips": peer.allowed_ips,
+                    "derp_region": peer.derp_region,
+                    "ssh_host_keys": peer.ssh_host_keys,
+                    "peer_api_urls": peer.peer_api_urls,
+
                 })
             };
             endpoints.push(serde_json::json!({
@@ -199,6 +216,7 @@ impl Engine {
                 "ips": status.ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "dns_name": status.dns_name,
                 "magic_dns_suffix": status.magic_dns_suffix,
+                "cert_domains": status.cert_domains,
                 "exit_node_applied": status.exit_node_applied,
                 "prefs_error": status.prefs_error,
                 "health": status.health,
@@ -895,13 +913,8 @@ impl tunnel::TunnelHost for Engine {
                         })
                 }
                 option::EndpointKind::Tailscale(_) => {
-                    // protocol/tailscale/endpoint.go: the Go
-                    // tsnet stack runs in the on-demand sidecar
-                    // library (endpoint/tsnet-go); start does
-                    // not block on authentication. A derived
-                    // exit-node endpoint shares the base node
-                    // and carries the selection into its dials
-                    // (sidecar validates it explicitly).
+                    // protocol/tailscale/exit.go: derived outbounds share a
+                    // device and carry their requested exit to the selected backend.
                     let base = match &endpoint.derived {
                         Some(common::DerivedEndpoint::TailscaleExitNode { base, exit_node }) => {
                             let base_tag = endpoint

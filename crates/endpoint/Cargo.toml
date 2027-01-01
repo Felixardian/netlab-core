@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 with_wireguard = ["adapter/with_wireguard"]
-with_tailscale = ["adapter/with_tailscale", "dep:native-ts", "dep:futures-util", "dep:russh", "dep:serde", "dep:base64", "dep:percent-encoding", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-util", "dep:jiff", "dep:rustix", "dep:nix"]
+with_tailscale = ["dep:instant-acme", "dep:webpki-roots", "dep:x509-parser", "adapter/with_tailscale", "dep:native-ts", "dep:futures-util", "dep:russh", "dep:serde", "dep:base64", "dep:percent-encoding", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-util", "dep:jiff", "dep:rustix", "dep:nix"]
 with_ikev2 = ["adapter/with_ikev2"]
 with_sstp = ["adapter/with_sstp"]
 with_openconnect = ["adapter/with_openconnect"]
@@ -22,6 +22,9 @@ name = "endpoint"
 path = "src/lib.rs"
 
 [dependencies]
+instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs"], optional = true }
+webpki-roots = { version = "1", optional = true }
+x509-parser = { version = "0.16", optional = true }
 native-ts = { package = "sing-box-tailscale-node", path = "tailscale-node", optional = true }
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }

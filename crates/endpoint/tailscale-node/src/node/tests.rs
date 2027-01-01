@@ -1069,3 +1069,297 @@ async fn peer_relay_needs_current_disco_owner_and_explicit_grant() {
     }
     lab.stop().await;
 }
+
+// Exercise both views of a real control frame just as the registered runner
+// would: the borrowed service metadata and the SDK's owned peer projection.
+async fn observed(lab: &mut Lab, mut frame: Value, first: bool) -> Arc<DataPlane> {
+    use ts_runtime::policy::NodePolicy;
+    if let Some(me) = frame.get_mut("Node") {
+        me["Key"] = lab.public.clone();
+    }
+    let data = serde_json::to_vec(&frame).unwrap();
+    let mut wire = (data.len() as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&data);
+    let policy = lab.policy.clone();
+    let stream = ts_control::client::map_stream_with(wire.as_slice(), |frame, _| {
+        policy.observe_map(frame, first)
+    });
+    futures_util::pin_mut!(stream);
+    lab.runtime
+        .apply(stream.next().await.unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn native_profiles_cert_grants_and_replacement() {
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    let mut peer = node(2, &[]);
+    peer["Tags"] = json!([]);
+    peer["User"] = json!(22);
+    peer["Hostinfo"] = json!({"OS":"linux","ShareeNode":true});
+    peer["KeyExpiry"] = json!("2099-01-01T00:00:00Z");
+    peer["LastSeen"] = json!("2025-01-01T00:00:00Z");
+    peer["Online"] = json!(false);
+    let mut frame = full(vec![peer]);
+    frame["DNSConfig"] = json!({"CertDomains":["Box.Lab.invalid."]});
+    frame["UserProfiles"] = json!([{"ID":22,"LoginName":"test@example.invalid","DisplayName":"Demo","ProfilePicURL":"https://example.invalid/avatar"}]);
+    observed(&mut lab, frame, true).await;
+    let snap = lab.policy.snapshot().unwrap();
+    assert_eq!(snap.cert_domains, ["box.lab.invalid"]);
+    let p = &snap.peers[0];
+    assert!(p.services.sharee_node && !p.expired);
+    assert_eq!(p.services.display_name, "Demo");
+    assert!(p.key_expiry > p.services.last_seen && p.services.last_seen > 0);
+    assert_eq!(p.services.profile_pic_url, "https://example.invalid/avatar");
+    observed(&mut lab, json!({"OnlineChange":{"2":true}}), false).await;
+    assert_eq!(
+        lab.policy.snapshot().unwrap().cert_domains,
+        ["box.lab.invalid"]
+    );
+    observed(&mut lab, json!({"DNSConfig":{"CertDomains":[]}}), false).await;
+    assert!(lab.policy.snapshot().unwrap().cert_domains.is_empty());
+    observed(&mut lab, full(vec![]), true).await;
+    let empty = lab.policy.snapshot().unwrap();
+    assert!(empty.cert_domains.is_empty() && empty.peers.is_empty());
+    lab.stop().await;
+}
+
+fn flow_packet(local_port: u16, inbound: bool, tcp: bool) -> PacketMut {
+    let outside = [192, 0, 2, 33];
+    let mut pkt = udp(443, outside);
+    if inbound {
+        pkt[12..16].copy_from_slice(&outside);
+        pkt[16..20].copy_from_slice(&[100, 64, 0, 2]);
+        pkt[20..22].copy_from_slice(&443u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&local_port.to_be_bytes());
+    } else {
+        pkt[20..22].copy_from_slice(&local_port.to_be_bytes());
+    }
+    if tcp {
+        pkt.grow_back(8);
+        pkt[9] = 6;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[24..].fill(0);
+        pkt[32] = 0x50;
+        pkt[33] = 2;
+    }
+    pkt
+}
+
+#[tokio::test]
+async fn native_tcp_per_flow_syn_without_global_exit_and_revocation() {
+    use ts_runtime::policy::FlowRoute;
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    let mut frame = full(vec![
+        node(1, &["0.0.0.0/0"]),
+        node(3, &["0.0.0.0/0", "::/0"]),
+    ]);
+    frame["Node"] = node(2, &[]);
+    let plane = observed(&mut lab, frame, true).await;
+    let addr = |port| SocketAddr::new(ip("100.64.0.2"), port);
+    let bind = |exit, port| lab.policy.flows.bind(exit, IpProto::TCP, addr(port));
+    assert!(bind("unknown", 20001).is_err());
+    let a = bind("p1", 20001).unwrap();
+    let b = bind("100.64.0.3", 20002).unwrap();
+    let v6 = lab
+        .policy
+        .flows
+        .bind(
+            "p1",
+            IpProto::UDP,
+            "[fd7a:115c:a1e0::2]:21000".parse().unwrap(),
+        )
+        .unwrap();
+    assert!(v6.permit("[2001:db8::5]:53".parse().unwrap()).is_err());
+    assert!(bind("p3", 20001).is_err());
+    let remote = "192.0.2.33:443".parse().unwrap();
+    a.permit(remote).unwrap();
+    b.permit(remote).unwrap();
+    assert!(a.permit("100.65.0.55:443".parse().unwrap()).is_err());
+    {
+        let dp = plane.inner().await;
+        let hooks = dp.flows.as_ref().unwrap();
+        for (port, host) in [(20001, "100.64.0.1"), (20002, "100.64.0.3")] {
+            let route = FlowRoute::Via(routed(&dp, host).unwrap());
+            for inbound in [false, true] {
+                assert_eq!(
+                    hooks.route(&flow_packet(port, inbound, true), inbound),
+                    route
+                );
+            }
+        }
+        assert!(routed(&dp, "192.0.2.33").is_none());
+        let mut spoof = flow_packet(20001, true, true);
+        spoof[20..22].copy_from_slice(&22u16.to_be_bytes());
+        assert_eq!(hooks.route(&spoof, true), FlowRoute::Drop);
+    }
+    observed(&mut lab, json!({"PeersRemoved":[1]}), false).await;
+    assert!(!a.accepts(remote) && b.accepts(remote));
+    let dp = plane.inner().await;
+    assert_eq!(
+        dp.flows
+            .as_ref()
+            .unwrap()
+            .route(&flow_packet(20001, false, true), false),
+        FlowRoute::Drop
+    );
+    drop(dp);
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn native_two_simultaneous_udp_exits_authenticated_return_and_accounting() {
+    let local = || LocalPolicy {
+        rules: vec![rule(AclAction::Accept, "*", "*:*")],
+        ..Default::default()
+    };
+    let config = r#"{"type":"tailscale","ephemeral":true,"advertise_exit_node":true}"#;
+    let mut first = Lab::new(config, local()).await;
+    let mut second = Lab::new(config, local()).await;
+    let mut client = Lab::new(
+        r#"{"type":"tailscale","ephemeral":true,"exit_node":"p1"}"#,
+        local(),
+    )
+    .await;
+    let mut one = node(1, &["0.0.0.0/0"]);
+    let mut three = node(3, &["0.0.0.0/0"]);
+    one["Key"] = first.public.clone();
+    three["Key"] = second.public.clone();
+    let mut two = node(2, &[]);
+    two["Key"] = client.public.clone();
+    let mut frame = full(vec![one.clone(), three.clone()]);
+    frame["Node"] = two.clone();
+    let left = observed(&mut client, frame, true).await;
+    let mut frame = full(vec![two]);
+    frame["Node"] = one;
+    let right1 = observed(&mut first, frame.clone(), true).await;
+    frame["Node"] = three;
+    let right3 = observed(&mut second, frame, true).await;
+    let dst = "192.0.2.33:443".parse().unwrap();
+    let mut leases = Vec::new();
+    for (id, port) in [("p1", 51001), ("p3", 51003)] {
+        let lease = client
+            .policy
+            .flows
+            .bind(id, IpProto::UDP, SocketAddr::new(ip("100.64.0.2"), port))
+            .unwrap();
+        lease.permit(dst).unwrap();
+        leases.push(lease);
+    }
+    let sink = UdpEndpoint("192.0.2.1:9900".parse().unwrap());
+    {
+        let mut tx = left.inner().await;
+        for (right, port, host) in [
+            (&right1, 51001, "100.64.0.1"),
+            (&right3, 51003, "100.64.0.3"),
+        ] {
+            let mut rx = right.inner().await;
+            let to_exit = routed(&tx, host).unwrap();
+            let to_client = routed(&rx, "100.64.0.2").unwrap();
+            tx.ur_out.table.insert(to_exit, (1.into(), sink.into()));
+            rx.ur_out.table.insert(to_client, (1.into(), sink.into()));
+            let initial = tx
+                .process_outbound(vec![flow_packet(port, false, false)])
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            let response = rx
+                .process_inbound(initial)
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            let data = tx
+                .process_inbound(response)
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rx.process_inbound(data)
+                    .to_local
+                    .into_values()
+                    .flatten()
+                    .count(),
+                1
+            );
+            let other = if port == 51001 { 51003 } else { 51001 };
+            let back = rx
+                .process_outbound(vec![
+                    flow_packet(port, true, false),
+                    flow_packet(other, true, false),
+                ])
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            let delivered = tx
+                .process_inbound(back)
+                .to_local
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(delivered.len(), 1);
+            assert!(delivered[0].as_ref() == flow_packet(port, true, false).as_ref());
+        }
+    }
+    let snap = client.policy.snapshot().unwrap();
+    assert_eq!(snap.exit.as_deref(), Some("p1"));
+    assert!(
+        snap.peers
+            .iter()
+            .all(|p| p.active && p.rx_bytes == 32 && p.tx_bytes == 32)
+    );
+    observed(&mut client, json!({"OnlineChange":{"3":false}}), false).await;
+    assert!(leases[0].accepts(dst));
+    assert!(leases[1].permit(dst).is_err());
+    assert_eq!(client.policy.exit().active.as_deref(), Some("p1"));
+    tokio::join!(client.stop(), first.stop(), second.stop());
+}
+
+#[tokio::test]
+async fn native_suspend_invalidate_rebind_and_wake() {
+    struct Host;
+    impl ProtectHook for Host {
+        fn protect(&self, _: SocketHandle<'_>, _: SocketKind, _: u64) -> bool {
+            false
+        }
+    }
+    impl Resolver for Host {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>>
+        {
+            panic!("unexpected DNS")
+        }
+        fn dial_control<'a>(&'a self, _: &'a str, _: u16) -> Option<ControlDial<'a>> {
+            Some(Box::pin(async move {
+                Ok(Box::new(tokio::io::duplex(8).0) as Box<dyn ControlStream>)
+            }))
+        }
+    }
+    let net = Underlay::new(Arc::new(Host), Arc::new(Host));
+    net.publish(1, NetworkEvent::Up).unwrap();
+    let mut old = net.connect_control("control.invalid", 443).await.unwrap();
+    assert!(transition(&net, true));
+    assert!(!net.state().online);
+    assert!(net.connect_control("control.invalid", 443).await.is_err());
+    assert!(transition(&net, true));
+    assert_eq!(net.state().epoch, 2);
+    net.publish(3, NetworkEvent::DefaultChanged).unwrap();
+    assert!(!net.state().online);
+    assert!(transition(&net, false));
+    assert_eq!(net.state().epoch, 4);
+    assert!(net.connect_control("control.invalid", 443).await.is_ok());
+    use tokio::io::AsyncWriteExt;
+    assert_eq!(
+        old.write(b"x").await.unwrap_err().kind(),
+        std::io::ErrorKind::NetworkDown
+    );
+    net.close();
+    assert!(!transition(&net, false));
+}

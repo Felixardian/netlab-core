@@ -8,10 +8,12 @@ pub use tailscale::netstack::{TcpListener as OverlayListener, TcpStream as Overl
 mod portmap_io;
 pub use crate::identity::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 pub use ipnet::IpNet;
-pub use map::{Peer, Snapshot};
+pub use map::{FlowLease, Peer, Snapshot};
 pub use netlab_acl::{AclAction, AclRule};
+pub use slice_underlay::{ControlDial, ControlStream};
 pub use slice_underlay::{NetworkEvent, ProtectHook, Resolver, SocketHandle, SocketKind, Underlay};
 pub use tailscale::netstack::UdpSocket as Datagram;
+pub use zeroize::Zeroize;
 #[cfg(test)]
 mod tests;
 
@@ -298,6 +300,7 @@ fn open_identity(
 pub struct Node {
     device: Device,
     network: Underlay,
+    transitions: std::sync::Mutex<()>,
     #[cfg(unix)]
     identity: std::sync::Mutex<crate::identity::Identity>,
     policy: Arc<Policy>,
@@ -315,6 +318,29 @@ enum Advance {
 
 const STARTUP: Duration = Duration::from_secs(45);
 const SHUTDOWN: Duration = Duration::from_secs(5);
+
+fn transition(network: &Underlay, suspended: bool) -> bool {
+    let state = network.state();
+    if state.closed || !network.managed() {
+        return false;
+    }
+    if state.online != suspended {
+        return true;
+    }
+    let Some(epoch) = state.epoch.checked_add(1) else {
+        return false;
+    };
+    network
+        .publish(
+            epoch,
+            if suspended {
+                NetworkEvent::Down
+            } else {
+                NetworkEvent::Up
+            },
+        )
+        .is_ok()
+}
 
 impl Node {
     /// Use a per-instance network. Storage is opened after all configuration checks.
@@ -414,6 +440,7 @@ impl Node {
         .map_err(|_| StartError::Device)?;
         let node = Self {
             network,
+            transitions: Default::default(),
             #[cfg(unix)]
             identity: std::sync::Mutex::new(identity),
             device,
@@ -553,6 +580,10 @@ impl Node {
             if self.network.state().closed {
                 return;
             }
+            let before = self.network.state();
+            if (!before.online || *self.policy.resuming.borrow()) && self.policy.authorized() {
+                continue;
+            }
             if !self.auth.lock().unwrap().is_ready() {
                 match self.try_advance(Duration::from_secs(5)).await {
                     Advance::Ready | Advance::Pending => continue,
@@ -582,6 +613,9 @@ impl Node {
                 }
                 _ => false,
             };
+            if !valid && self.network.state().epoch != before.epoch && self.policy.authorized() {
+                continue;
+            }
             if !valid {
                 self.auth.lock().unwrap().mark_failed();
                 self.network.close();
@@ -598,6 +632,7 @@ impl Node {
     }
 
     pub fn rebind(&self) -> crate::Result {
+        let _guard = self.transitions.lock().unwrap();
         let generation = self
             .network
             .state()
@@ -609,6 +644,131 @@ impl Node {
             .map_err(|_| "network rebind")?;
         self.policy.clear_rtt();
         Ok(())
+    }
+
+    /// Suspend or resume the per-device underlay. This is deliberately a
+    /// synchronous state transition so the endpoint on-demand controller can
+    /// make the decision while holding no async locks. Existing sockets are
+    /// invalidated by the underlay generation and new traffic resumes only
+    /// after a newer Up event.
+    pub fn set_suspended(&self, suspended: bool) -> bool {
+        let _guard = self.transitions.lock().unwrap();
+        if !self.network.managed() || self.network.state().closed || (suspended && !self.ready()) {
+            return false;
+        }
+        let changed = transition(&self.network, suspended);
+        if changed && suspended {
+            *self.policy.writer.write().unwrap() = None;
+            self.policy.resuming.send_replace(true);
+            self.policy.clear_rtt();
+        }
+        changed
+    }
+
+    /// Wait for a current authenticated self map after an idle suspension.
+    pub async fn wait_resumed(&self) -> crate::Result {
+        let mut gate = self.policy.resuming.subscribe();
+        let mut network = self.network.subscribe();
+        loop {
+            let state = *network.borrow_and_update();
+            if state.closed || !state.online {
+                return Err("native underlay unavailable");
+            }
+            if !*gate.borrow_and_update() && self.ready() && self.policy.authorized() {
+                return Ok(());
+            }
+            tokio::select! {
+                _=network.changed()=>{},
+                _=gate.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(100)),if !self.ready()=>{},
+            }
+        }
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.network.managed() && !self.network.state().online
+    }
+
+    /// Use the same guarded transport as control, with no direct fallback.
+    pub fn underlay(&self) -> Underlay {
+        self.network.clone()
+    }
+
+    /// The node only accepts ACME DNS-01 values for a current control grant.
+    pub async fn set_challenge(&self, domain: &str, value: &str) -> crate::Result {
+        if value.len() != 43
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid DNS challenge");
+        }
+        let writer = self
+            .policy
+            .writer
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or("control not connected")?;
+        if !self
+            .snapshot()
+            .is_some_and(|s| s.cert_domains.iter().any(|d| d == domain))
+        {
+            return Err("certificate grant unavailable");
+        }
+        writer
+            .set_txt(
+                &format!("_acme-challenge.{}", domain.trim_start_matches("*.")),
+                value,
+            )
+            .await
+    }
+
+    /// Bind before asking the stack to emit its first SYN.
+    pub async fn tcp_via(
+        &self,
+        remote: SocketAddr,
+        wanted: &str,
+    ) -> crate::Result<(TcpStream, Option<FlowLease>)> {
+        if self.policy.specific(remote.ip()) {
+            return self.tcp_connect(remote).await.map(|s| (s, None));
+        }
+        let ip = self.snapshot().ok_or("not authorized")?.me.ips[usize::from(remote.is_ipv6())];
+        let first = rand::random_range(0..20000u16);
+        for n in 0..20000 {
+            let local = SocketAddr::new(ip, 20000 + (first + n) % 20000);
+            let lease = match self
+                .policy
+                .flows
+                .bind(wanted, ts_packetfilter::IpProto::TCP, local)
+            {
+                Err("flow port busy") => continue,
+                result => result?,
+            };
+            lease.permit(remote)?;
+            let stream = self
+                .device
+                .tcp_connect_from(local, remote)
+                .await
+                .map_err(|_| "exit TCP connect")?;
+            if !lease.accepts(remote) {
+                return Err("exit revoked");
+            }
+            return Ok((stream, Some(lease)));
+        }
+        Err("exit TCP ports exhausted")
+    }
+
+    pub fn bind_exit_udp(&self, local: SocketAddr, wanted: &str) -> crate::Result<FlowLease> {
+        if !self.ready() {
+            return Err("not authorized");
+        }
+        self.policy
+            .flows
+            .bind(wanted, ts_packetfilter::IpProto::UDP, local)
+    }
+    pub fn udp_port_available(&self, local: SocketAddr) -> bool {
+        self.policy.flows.udp_available(local)
     }
 
     /// Returns only local MagicDNS answers. No fallback resolver.

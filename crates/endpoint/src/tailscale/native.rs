@@ -17,6 +17,7 @@ mod ssh_server;
 #[cfg(unix)]
 mod taildrop;
 
+mod cert;
 mod ingress;
 mod relay;
 mod udp;
@@ -28,9 +29,38 @@ struct Host {
     engine: Weak<dyn DialContext>,
     tag: String,
     resolver: Option<common::DomainResolver>,
+    detour: Option<String>,
+    dial_timeout: Duration,
 }
 
 impl sdk::Resolver for Host {
+    fn dial_control<'a>(&'a self, host: &'a str, port: u16) -> Option<sdk::ControlDial<'a>> {
+        let detour = self.detour.as_deref()?;
+        Some(Box::pin(async move {
+            let engine = self.engine.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+            let target = Target {
+                host: host.into(),
+                port,
+                network: "tcp".into(),
+                inbound: self.tag.clone(),
+                meta: Default::default(),
+            };
+            let stream = timeout(
+                self.dial_timeout,
+                node::dial_control(
+                    &*engine,
+                    "tcp",
+                    Some(detour),
+                    self.resolver.as_ref(),
+                    &target,
+                ),
+            )
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+            .map_err(|_| io::Error::other("Tailscale control detour failed"))?;
+            Ok(Box::new(stream) as Box<dyn sdk::ControlStream>)
+        }))
+    }
     fn resolve<'a>(
         &'a self,
         host: &'a str,
@@ -122,11 +152,6 @@ fn host_crypto_error(error: &io::Error, seal: bool) -> sdk::CryptoError {
     }
 }
 
-fn host_crypto() -> Option<Box<dyn sdk::StorageCrypto>> {
-    platform::host_storage_crypto()
-        .map(|crypto| Box::new(HostCrypto(crypto)) as Box<dyn sdk::StorageCrypto>)
-}
-
 fn preflight(
     options: &TailscaleOptions,
     dialer: &common::DialerOptions,
@@ -153,8 +178,13 @@ fn preflight(
     }
     for (set, name) in [
         (!cfg!(unix), "host socket protection on this platform"),
-        (options.detour.is_some(), "detour"),
-        (options.on_demand, "on_demand"),
+        (
+            options
+                .detour
+                .as_deref()
+                .is_some_and(|v| v.trim().is_empty()),
+            "empty detour",
+        ),
         (
             options.ephemeral && options.auth_key.trim().is_empty(),
             "ephemeral requires auth_key",
@@ -217,8 +247,10 @@ fn preflight(
 pub(super) struct Native {
     pub tag: String,
     node: Arc<Node>,
+    certificates: cert::Manager,
     engine: Weak<dyn DialContext>,
     listeners: udp::Listeners,
+    pub(super) on_demand: Arc<OnDemandController>,
     stop: CancellationToken,
     refresh_lan: bool,
     dial_timeout: Duration,
@@ -239,7 +271,10 @@ impl Native {
         // Capture the provider once so preflight and start
         // agree; on Android a persistent identity without
         // one fails preflight explicitly.
-        let crypto = host_crypto();
+        let provider = platform::host_storage_crypto();
+        let crypto = provider
+            .clone()
+            .map(|c| Box::new(HostCrypto(c)) as Box<dyn sdk::StorageCrypto>);
         engine.log_tagged(
             LogLevel::Info,
             &common::instance_log_tag("endpoint", "tailscale", &tag),
@@ -252,7 +287,13 @@ impl Native {
                 }
             ),
         );
+        if options.detour.as_deref() == Some(&tag) {
+            return Err(msg("Tailscale control detour references itself"));
+        }
         let (config, lan) = preflight(&options, &dialer, crypto.is_some())?;
+        if let Some(ref hop) = options.detour {
+            engine.check_detour(hop)?;
+        }
         #[cfg(unix)]
         let prepared = services::Prepared::new(&options)?;
         let policy = local_policy(lan);
@@ -265,11 +306,14 @@ impl Native {
             engine: Arc::downgrade(&engine),
             tag: tag.clone(),
             resolver: options.domain_resolver.clone(),
+            detour: options.detour.clone(),
+            dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
         });
         #[cfg(target_os = "android")]
         if platform::host::socket_protector().is_none() {
             return Err(msg("native Tailscale requires Android socket protection"));
         }
+        let certificates = cert::Manager::new(&options, provider);
         let network = Underlay::new(host.clone(), host);
         network.publish(1, sdk::NetworkEvent::Up)?;
         let relay = relay::Prepared::new(&options, network.clone())?;
@@ -291,6 +335,15 @@ impl Native {
             Node::start_with_crypto(&config, policy, options.auth_key, network, crypto)
                 .await
                 .map_err(|e| msg(format!("native Tailscale start failed: {e}")))?,
+        );
+        let suspend_node = node.clone();
+        let resume_node = node.clone();
+        let on_demand = OnDemandController::serialized(
+            options.on_demand,
+            move || suspend_node.set_suspended(true),
+            move || {
+                let _ = resume_node.set_suspended(false);
+            },
         );
         let idle = options
             .udp_timeout
@@ -338,6 +391,7 @@ impl Native {
         let shutdown = stop.clone();
         let log_engine = engine_ref.clone();
         let log_tag = tag.clone();
+        let controller = on_demand.clone();
         runtime::spawn_scoped(async move {
             let deferred = async {
                 if let Some(setup) = setup {
@@ -355,6 +409,7 @@ impl Native {
                         return;
                     }
                 }
+                controller.notify_suspendable();
                 std::future::pending().await
             };
             let close = tokio::select! {
@@ -363,6 +418,7 @@ impl Native {
                 _=deferred=>true,
                 _=session.supervise()=>false,
             };
+            controller.close();
             shutdown.cancel();
             ingress.stop();
             if close {
@@ -413,11 +469,13 @@ impl Native {
             });
         }
         Ok(Self {
+            certificates,
             tag,
             node,
             _stop: drop_tx,
             engine: engine_ref,
             listeners: Default::default(),
+            on_demand,
             stop,
             refresh_lan: options.exit_node_allow_lan_access || options.advertise_exit_node,
             #[cfg(unix)]
@@ -456,9 +514,10 @@ impl Native {
         }
         routes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         TailscaleStatus {
-            state: "Running".into(),
+            state: self.state().into(),
             ips: view.me.ips.to_vec(),
             dns_name: view.me.name,
+            cert_domains: view.cert_domains,
             magic_dns_suffix: view.suffix.trim_end_matches('.').to_ascii_lowercase(),
             dns_resolvers: view.dns.resolvers,
             search_domains: view.dns.search,
@@ -482,6 +541,19 @@ impl Native {
             stable_id: p.id,
             os: p.services.os,
             user_id: p.services.user,
+            login_name: p.services.login,
+            display_name: p.services.display_name,
+            profile_pic_url: p.services.profile_pic_url,
+            sharee_node: p.services.sharee_node,
+            last_seen: p.services.last_seen,
+            key_expiry: p.key_expiry,
+            expired: p.expired,
+            active: p.active,
+            rx_bytes: p.rx_bytes,
+            tx_bytes: p.tx_bytes,
+            tags: p.tags,
+            allowed_ips: p.routes.iter().map(ToString::to_string).collect(),
+            derp_region: p.derp_region.unwrap_or_default(),
             ssh_host_keys: p.services.keys,
             peer_api_urls: p
                 .services
@@ -494,10 +566,10 @@ impl Native {
             dns_name: p.name,
             ips: p.ips.to_vec(),
             node_key: p.key.iter().map(|b| format!("{b:02x}")).collect(),
-            online: p.online,
+            online: p.online && !self.node.suspended(),
         };
         Ok(TailscalePeers {
-            state: "Running".into(),
+            state: self.state().into(),
             can_share_files: view.me.services.file_sharing && view.me.services.valid,
             self_peer: Some(convert(view.me)),
             peers: view.peers.into_iter().map(convert).collect(),
@@ -511,13 +583,51 @@ impl Native {
             .chain(s.peers.iter().map(|p| p.key))
             .collect())
     }
+    fn state(&self) -> &'static str {
+        if self.node.suspended() {
+            "Suspended"
+        } else {
+            "Running"
+        }
+    }
+    async fn lease(&self) -> Result<OnDemandLease, CoreError> {
+        let lease = self
+            .on_demand
+            .acquire()
+            .ok_or_else(|| msg("native Tailscale endpoint is closed"))?;
+        if self.stop.is_cancelled() || self.node.suspended() {
+            return Err(msg("native Tailscale network unavailable"));
+        }
+        if self.on_demand.enabled() {
+            tokio::select! {
+                _=self.stop.cancelled()=>return Err(msg("native Tailscale endpoint closed")),
+                result=timeout(self.dial_timeout,self.node.wait_resumed())=>result.map_err(|_|msg("native Tailscale resume timeout"))?.map_err(msg)?,
+            }
+        }
+        Ok(lease)
+    }
+    pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
+        let _lease = self.lease().await?;
+        tokio::select! {
+            _=self.stop.cancelled()=>Err(msg("Tailscale endpoint closed")),
+            result=timeout(Duration::from_secs(180),self.certificates.get(&self.node,domain))=>result.map_err(|_|msg("Tailscale certificate timeout"))?,
+        }
+    }
     pub async fn dial(&self, dst: SocketAddr, exit: Option<&str>) -> Result<BoxStream, CoreError> {
-        check_exit(&self.node, exit)?;
-        let stream = timeout(self.dial_timeout, self.node.tcp_connect(dst))
-            .await
-            .map_err(|_| msg("native Tailscale TCP timeout"))?
-            .map_err(msg)?;
-        Ok(Box::pin(stream))
+        let lease = self.lease().await?;
+        let (stream, route) = timeout(self.dial_timeout, async {
+            match exit.filter(|e| !e.is_empty()) {
+                Some(id) => self.node.tcp_via(dst, id).await,
+                None => self.node.tcp_connect(dst).await.map(|s| (s, None)),
+            }
+        })
+        .await
+        .map_err(|_| msg("native Tailscale TCP timeout"))?
+        .map_err(msg)?;
+        Ok(Box::pin(crate::on_demand::LeaseStream {
+            inner: Box::pin(stream),
+            _lease: (lease, route),
+        }))
     }
     pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
         self.listeners.listen(self, address).await
@@ -526,7 +636,7 @@ impl Native {
         self.listeners.close(id).await
     }
     pub async fn packet(&self, exit: Option<&str>) -> Result<PacketConn, CoreError> {
-        check_exit(&self.node, exit)?;
+        let lease = self.lease().await?;
         let ips = self
             .node
             .snapshot()
@@ -535,28 +645,37 @@ impl Native {
             .ips;
         let v4 = self.listeners.ephemeral(&self.node, ips[0]).await?;
         let v6 = self.listeners.ephemeral(&self.node, ips[1]).await?;
-        Ok(Arc::new(Packet {
+        let routes = if let Some(exit) = exit.filter(|e| !e.is_empty()) {
+            Some([
+                self.node
+                    .bind_exit_udp(v4.local_addr(), exit)
+                    .map_err(msg)?,
+                self.node
+                    .bind_exit_udp(v6.local_addr(), exit)
+                    .map_err(msg)?,
+            ])
+        } else {
+            None
+        };
+        let packet: PacketConn = Arc::new(Packet {
             node: self.node.clone(),
-            exit: exit.map(str::to_owned),
+            routes,
             sockets: DualUdp::new(v4, v6),
             idle: self.idle,
             last: Mutex::new(Instant::now()),
-        }))
+        });
+        if self.on_demand.enabled() {
+            Ok(Arc::new(crate::on_demand::LeasePacketConn {
+                inner: packet,
+                _lease: lease,
+            }))
+        } else {
+            Ok(packet)
+        }
     }
     pub fn magic(&self, raw: &[u8]) -> Result<Vec<u8>, CoreError> {
         magic_response(raw, |name| self.node.resolve(name))
     }
-}
-
-fn check_exit(node: &Node, exit: Option<&str>) -> Result<(), CoreError> {
-    if let Some(wanted) = exit.filter(|s| !s.is_empty()) {
-        if node.exit().active.as_deref() != Some(wanted) {
-            return Err(msg(
-                "native Tailscale: per-flow exit differs from active exit",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn magic_response(
@@ -639,7 +758,7 @@ impl Drop for DualUdp {
 
 struct Packet {
     node: Arc<Node>,
-    exit: Option<String>,
+    routes: Option<[sdk::FlowLease; 2]>,
     sockets: DualUdp,
     idle: Option<Duration>,
     last: Mutex<Instant>,
@@ -652,13 +771,18 @@ impl adapter::PacketConnection for Packet {
         dst: &'a UdpAddr,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            check_exit(&self.node, self.exit.as_deref())?;
             let ip = dst
                 .ip()
                 .ok_or_else(|| msg("native Tailscale UDP expects resolved destination"))?;
-            self.node
-                .route(ip)
-                .ok_or_else(|| msg("native Tailscale UDP: no route"))?;
+            if let Some(routes) = &self.routes {
+                routes[usize::from(ip.is_ipv6())]
+                    .permit((ip, dst.port).into())
+                    .map_err(msg)?;
+            } else {
+                self.node
+                    .route(ip)
+                    .ok_or_else(|| msg("native Tailscale UDP: no route"))?;
+            }
             self.sockets.send((ip, dst.port).into(), data).await?;
             *self.last.lock().unwrap() = Instant::now();
             Ok(())
@@ -680,7 +804,11 @@ impl adapter::PacketConnection for Packet {
                     receive.await
                 };
                 let (from, data) = result?;
-                check_exit(&self.node, self.exit.as_deref())?;
+                if let Some(routes) = &self.routes {
+                    if !routes[usize::from(from.is_ipv6())].accepts(from) {
+                        return Err(msg("native Tailscale UDP exit revoked"));
+                    }
+                }
                 *self.last.lock().unwrap() = Instant::now();
                 return Ok((from.into(), data.to_vec()));
             }
@@ -858,6 +986,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_control_proxy_wakes_for_leases_and_sleeps_after_last_release() {
+        let engine: Arc<dyn DialContext> = Arc::new(super::super::tests::StubEngine {});
+        let host = Arc::new(Host {
+            engine: Arc::downgrade(&engine),
+            tag: "ts".into(),
+            resolver: None,
+            detour: Some("in-memory-hop".into()),
+            dial_timeout: Duration::from_secs(1),
+        });
+        let net = Underlay::new(host.clone(), host);
+        net.publish(1, sdk::NetworkEvent::Up).unwrap();
+        let down = net.clone();
+        let up = net.clone();
+        let controller = OnDemandController::serialized(
+            true,
+            move || {
+                down.publish(down.state().epoch + 1, sdk::NetworkEvent::Down)
+                    .is_ok()
+            },
+            move || {
+                up.publish(up.state().epoch + 1, sdk::NetworkEvent::Up)
+                    .unwrap();
+            },
+        );
+        controller.set_keep_idle_connections(false);
+        assert!(!net.state().online);
+        let first = controller.acquire().unwrap();
+        let second = controller.acquire().unwrap();
+        assert!(net.state().online);
+        let mut stream = net.connect_control("192.0.2.9", 443).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(first);
+        assert!(net.state().online);
+        drop(second);
+        assert!(!net.state().online);
+        assert_eq!(
+            stream.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::NetworkDown
+        );
+        controller.set_keep_idle_connections(true);
+        assert!(net.state().online);
+        controller.close();
+        assert!(controller.acquire().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_control_detour_and_demand_from_json() {
+        let mut opts = parse(
+            r#"{"outbounds":[{"type":"socks","tag":"synthetic-hop","server":"192.0.2.1","server_port":1080}],"endpoints":[{"type":"tailscale","ephemeral":true,"detour":"synthetic-hop","on_demand":true}]}"#,
+        );
+        opts.auth_key = "synthetic-only".into();
+        preflight(&opts, &Default::default(), false).unwrap();
+        assert!(opts.on_demand);
+        let engine: Arc<dyn DialContext> = Arc::new(super::super::tests::StubEngine {});
+        let host = Arc::new(Host {
+            engine: Arc::downgrade(&engine),
+            tag: "ts".into(),
+            resolver: None,
+            detour: opts.detour.clone(),
+            dial_timeout: Duration::from_secs(1),
+        });
+        let net = Underlay::new(host.clone(), host);
+        net.publish(1, sdk::NetworkEvent::Up).unwrap();
+        let err = net.connect_control("192.0.2.9", 443).await.unwrap_err();
+        assert_eq!(err.to_string(), "Tailscale control detour failed");
+        opts.detour = Some("ts".into());
+        assert!(Native::start(engine, "ts".into(), opts, Default::default())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("itself"));
+    }
+
+    #[tokio::test]
     async fn preflight_aggregates_before_any_io() {
         let opts = parse(
             r#"{"endpoints":[{"type":"tailscale","ephemeral":true,
@@ -877,7 +1083,6 @@ mod tests {
         for problem in [
             "auth_key",
             "exit node",
-            "on_demand",
             "system_interface",
             "derp_region",
             "disable_control_derp_servers",

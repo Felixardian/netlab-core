@@ -321,6 +321,21 @@ mod tests {
             detour: Option<&'a str>,
             target: &'a Target,
         ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+            #[cfg(feature = "with_tailscale")]
+            if detour == Some("in-memory-hop") {
+                return Box::pin(async move {
+                    assert_eq!(target.inbound, "ts");
+                    assert_eq!((target.host.as_str(), target.port), ("192.0.2.9", 443));
+                    let (client, mut proxy) = tokio::io::duplex(256);
+                    tokio::spawn(async move {
+                        let mut buf = [0; 4];
+                        proxy.read_exact(&mut buf).await.unwrap();
+                        assert_eq!(&buf, b"ping");
+                        proxy.write_all(b"pong").await.unwrap();
+                    });
+                    Ok(Box::pin(client) as BoxStream)
+                });
+            }
             if detour == Some("synthetic-hop") {
                 return Box::pin(
                     async move { Err(msg(format!("synthetic-hop: {}", target.host))) },
