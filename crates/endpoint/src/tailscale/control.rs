@@ -326,23 +326,26 @@ pub(super) fn expand_env(value: &str) -> String {
 /// NewEndpoint validation + explicit residuals).
 pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> Vec<String> {
     let mut problems = Vec::new();
-    if !options.tcp_congestion_control.is_empty() {
-        problems.push("tcp_congestion_control: neither tsnet nor the native stack exposes a per-endpoint congestion controller".to_string());
+    if !native && !options.tcp_congestion_control.is_empty() {
+        problems.push(
+            "tcp_congestion_control: tsnet does not expose a per-endpoint congestion controller"
+                .to_string(),
+        );
     }
-    if options.system_interface {
+    if !native && options.system_interface {
         problems.push(
             "system_interface is unimplemented (the tsnet sidecar runs userspace-only; \
              no system TUN interface is created)"
                 .to_string(),
         );
     }
-    if !options.system_interface_name.is_empty() {
+    if (!native || !options.system_interface) && !options.system_interface_name.is_empty() {
         problems.push("system_interface_name requires system_interface".into());
     }
-    if options.system_interface_mtu != 0 {
+    if (!native || !options.system_interface) && options.system_interface_mtu != 0 {
         problems.push("system_interface_mtu requires system_interface".into());
     }
-    if options.system_interface_gso == Some(true) {
+    if (!native || !options.system_interface) && options.system_interface_gso == Some(true) {
         problems.push("system_interface_gso requires system_interface".into());
     }
     if options.ssh_server_enabled && !native {
@@ -369,23 +372,7 @@ pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> V
             problems.push("taildrop_directory: empty or invalid expanded path".into());
         }
     }
-    // beta.5 DERP surface (official protocol/tailscale/
-    // endpoint.go NewEndpoint + tailcat_derp.go
-    // newDERPRegion, verified against v1.15.0-beta.6 and
-    // reF1nd 347b973): the official conflict rules run
-    // first with the official wording; every field that
-    // survives them is then rejected explicitly, because
-    // upstream tsnet (tailscale.com/tsnet Server) exposes
-    // no home-DERP selection, no custom DERP map, no
-    // control-DERP suppression and no DERP/WireGuard dialer
-    // hook -- SystemDial covers control-plane dials only
-    // and explicitly not DERP/WireGuard traffic. Nothing is
-    // silently ignored and no debug env knob is abused as
-    // a substitute (TS_DEBUG_USE_DERP_ADDR is a single
-    // process-global debug address, not DERP map
-    // semantics). An empty derp_dialer/wireguard_dialer
-    // object is a no-op upstream too (direct dialer with
-    // no socket options) and is accepted.
+    // Shared NewEndpoint conflicts apply before selecting either backend.
     if options.derp_region != 0 {
         if !options.derp_servers.is_empty() {
             problems.push("`derp_region` conflicts with `derp_servers`".into());
@@ -425,48 +412,50 @@ pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> V
             problems.push("missing `server` in `derp_servers`".into());
         }
     }
-    if options.derp_region != 0 {
-        problems.push(
-            "derp_region is unimplemented (the tsnet sidecar cannot select a home DERP \
+    if !native {
+        if options.derp_region != 0 {
+            problems.push(
+                "derp_region is unimplemented (the tsnet sidecar cannot select a home DERP \
              region; netcheck picks it)"
-                .into(),
-        );
-    }
-    if !options.derp_servers.is_empty() {
-        problems.push(
-            "derp_servers is unimplemented (the tsnet sidecar cannot install a custom \
+                    .into(),
+            );
+        }
+        if !options.derp_servers.is_empty() {
+            problems.push(
+                "derp_servers is unimplemented (the tsnet sidecar cannot install a custom \
              DERP region; the control server DERP map is used)"
-                .into(),
-        );
-    }
-    if options.disable_control_derp_servers {
-        problems.push(
-            "disable_control_derp_servers is unimplemented (the tsnet sidecar cannot \
+                    .into(),
+            );
+        }
+        if options.disable_control_derp_servers {
+            problems.push(
+                "disable_control_derp_servers is unimplemented (the tsnet sidecar cannot \
              suppress the control server DERP map)"
-                .into(),
-        );
-    }
-    if options
-        .derp_dialer
-        .as_ref()
-        .is_some_and(|dialer| !dialer.is_empty())
-    {
-        problems.push(
-            "derp_dialer is unimplemented (the tsnet sidecar dials DERP traffic \
+                    .into(),
+            );
+        }
+        if options
+            .derp_dialer
+            .as_ref()
+            .is_some_and(|dialer| !dialer.is_empty())
+        {
+            problems.push(
+                "derp_dialer is unimplemented (the tsnet sidecar dials DERP traffic \
              directly; SystemDial covers control-plane dials only)"
-                .into(),
-        );
-    }
-    if options
-        .wireguard_dialer
-        .as_ref()
-        .is_some_and(|dialer| !dialer.is_empty())
-    {
-        problems.push(
-            "wireguard_dialer is unimplemented (the tsnet sidecar dials WireGuard \
+                    .into(),
+            );
+        }
+        if options
+            .wireguard_dialer
+            .as_ref()
+            .is_some_and(|dialer| !dialer.is_empty())
+        {
+            problems.push(
+                "wireguard_dialer is unimplemented (the tsnet sidecar dials WireGuard \
              peer traffic directly; SystemDial covers control-plane dials only)"
-                .into(),
-        );
+                    .into(),
+            );
+        }
     }
     for route in &options.advertise_routes {
         if route == "0.0.0.0/0" || route == "::/0" {

@@ -79,5 +79,7 @@ rustix = { version = "1", features = ["fs", "process"], optional = true }
 nix = { version = "0.31", features = ["term", "user", "fs", "process"], optional = true }
 
 [dev-dependencies]
+ts_derp = "=0.8.1"
+ts_keys = "=0.8.1"
 ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
 option = { path = "../option", package = "sing-box-option" }

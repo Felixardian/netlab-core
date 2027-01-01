@@ -156,6 +156,9 @@ type UdpReply = ((IpAddr, u16), IpAddr, UdpAddr, Vec<u8>);
 enum Cmd {
     DialTcp {
         dst: SocketAddr,
+        // A host may reserve a source and its routing policy for the full
+        // wire lifetime, including queued FINs after the caller drops.
+        binding: Option<(u16, Box<dyn Send>)>,
         reply: oneshot::Sender<Result<BoxStream, CoreError>>,
     },
     RegisterUdp {
@@ -277,6 +280,7 @@ pub type PreferredChecker =
 
 /// Endpoint node handle: dial/listen_packet over the inner stack.
 pub struct StackHandle {
+    pub(crate) system_name: Option<String>,
     tag: String,
     cmd_tx: mpsc::Sender<Cmd>,
     addresses: Vec<IpAddr>,
@@ -364,9 +368,21 @@ impl StackHandle {
     }
 
     async fn dial_tcp_inner(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        self.dial_bound(dst, None).await
+    }
+
+    pub(crate) async fn dial_bound(
+        &self,
+        dst: SocketAddr,
+        binding: Option<(u16, Box<dyn Send>)>,
+    ) -> Result<BoxStream, CoreError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::DialTcp { dst, reply })
+            .send(Cmd::DialTcp {
+                dst,
+                binding,
+                reply,
+            })
             .await
             .map_err(|_| msg(format!("endpoint {} is not ready yet", self.tag)))?;
         rx.await
@@ -617,6 +633,7 @@ pub(crate) fn start_stack_inner(
         Some(on_demand.clone()),
     );
     let handle = Arc::new(StackHandle {
+        system_name: system_device.as_ref().map(|device| device.name.clone()),
         tag: tag.clone(),
         cmd_tx,
         addresses: addresses.iter().map(|(ip, _)| *ip).collect(),
@@ -884,7 +901,8 @@ async fn run_stack(
                     flow.to_bridge = to_bridge;
                     let stream = bridge_stream(id, from_stack, flow_tx.clone());
                     let _ = reply.send(Ok(stream));
-                } else if engine.state(id).is_none()
+                } else if flow.pending.as_ref().is_some_and(|tx| tx.is_closed())
+                    || engine.state(id).is_none()
                     || engine.is_reset(id)
                     || Instant::now() > flow.deadline
                 {
@@ -1005,20 +1023,21 @@ async fn run_stack(
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
-                    Cmd::DialTcp { dst, reply } => {
+                    Cmd::DialTcp { dst, binding, reply } => {
                         let Some(src_ip) = src_for(dst.ip()) else {
                             let _ = reply.send(Err(msg(format!(
                                 "endpoint {tag}: no local address for {dst}"
                             ))));
                             continue;
                         };
-                        let local = (src_ip, alloc_port());
+                        if reply.is_closed() { continue; }
+                        let local = (src_ip, binding.as_ref().map_or_else(&mut alloc_port, |b| b.0));
                         match engine.connect(local, (dst.ip(), dst.port()), now_ms) {
                             Some(id) => {
                                 let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
                                 flows.insert(id, TcpFlow {
                                     tuple: Some((local, (dst.ip(), dst.port()))),
-                                    on_close: None,
+                                    on_close: binding.map(|(_, guard)| Box::new(move || drop(guard)) as Box<dyn FnOnce() + Send>),
                                     to_bridge,
                                     inbound: VecDeque::new(),
                                     held: VecDeque::new(),

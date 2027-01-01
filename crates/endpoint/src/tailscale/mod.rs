@@ -6,6 +6,10 @@
 //! Set SING_BOX_TAILSCALE_BACKEND=rust to opt into the native node.
 //! There is no retry through a different backend after a failure.
 //!
+//! Rust backend: per-device DERP and peer transports, optional Linux
+//! system interface and explicit inner TCP congestion selection. Host
+//! kernel TCP and SDK-local services retain their own protocol stacks.
+//!
 //! Go backend:
 //!
 //! - Library search: `$SING_BOX_TSNET_LIB` (exact path) or
@@ -313,14 +317,66 @@ mod tests {
             assert_eq!(e.to_string(), expected);
         }
     }
+    #[cfg(feature = "with_tailscale")]
+    tokio::task_local! {
+        pub(super) static DERP_TEST: Mutex<Option<tokio::io::DuplexStream>>;
+    }
+    struct Echo(Mutex<Option<(UdpAddr, Vec<u8>)>>);
+    impl adapter::PacketConnection for Echo {
+        fn send_to<'a>(
+            &'a self,
+            data: &'a [u8],
+            dst: &'a UdpAddr,
+        ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                *self.0.lock().unwrap() = Some((dst.clone(), data.to_vec()));
+                Ok(())
+            })
+        }
+        fn recv_from(&self) -> adapter::BoxFuture<'_, Result<(UdpAddr, Vec<u8>), CoreError>> {
+            Box::pin(async {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| msg("no datagram"))
+            })
+        }
+    }
+
     pub(super) struct StubEngine {}
 
     impl DialContext for StubEngine {
+        fn listen_packet_detour<'a>(
+            &'a self,
+            tag: &'a str,
+            dst: &'a UdpAddr,
+            inbound: &'a str,
+        ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+            Box::pin(async move {
+                if tag != "peer-hop" {
+                    return Err(msg("unexpected UDP detour"));
+                }
+                assert_eq!(inbound, "ts");
+                assert_eq!(dst.port, 41641);
+                Ok(Arc::new(Echo(Mutex::new(None))) as PacketConn)
+            })
+        }
         fn dial_detour<'a>(
             &'a self,
             detour: Option<&'a str>,
             target: &'a Target,
         ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+            #[cfg(feature = "with_tailscale")]
+            if detour == Some("derp-hop") {
+                return Box::pin(async move {
+                    assert_eq!(target.host, "192.0.2.51");
+                    assert_eq!(target.port, 8443);
+                    assert_eq!(target.inbound, "ts");
+                    let stream = DERP_TEST.with(|x| x.lock().unwrap().take().unwrap());
+                    Ok(Box::pin(stream) as BoxStream)
+                });
+            }
             #[cfg(feature = "with_tailscale")]
             if detour == Some("in-memory-hop") {
                 return Box::pin(async move {
@@ -352,6 +408,9 @@ mod tests {
             _inbound: &'a str,
             _tcp: bool,
         ) -> adapter::BoxFuture<'a, Result<Vec<IpAddr>, CoreError>> {
+            if host == "relay.invalid" && _server == Some("derp-dns") {
+                return Box::pin(async { Ok(vec!["192.0.2.51".parse().unwrap()]) });
+            }
             let host = host.to_string();
             Box::pin(async move {
                 host.parse::<IpAddr>()

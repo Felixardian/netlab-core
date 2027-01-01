@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 etherparse = "0.19"
-slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "e3e216c3ce21056ef7c02e1b7c4ba80238dc47b7" }
+slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "20e6c661e7694d49a12e97ae3bbc1d136a2d8bef" }
 netlab-acl = { path = "../../../experiments/acl" }
 netlab-endpoint-config = { path = "../../../experiments/endpoint-config" }
 netlab-exit-node = { path = "../../../experiments/exit-node" }
@@ -34,6 +34,7 @@ rand = "0.10"
 zeroize = "1"
 serde_json = "1"
 ts_control = "=0.8.1"
+ts_derp = "=0.8.1"
 ts_control_serde = "=0.8.1"
 
 [dev-dependencies]

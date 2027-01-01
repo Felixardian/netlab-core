@@ -214,9 +214,41 @@ pub async fn bind_udp_exact(addr: SocketAddr) -> io::Result<tokio::net::UdpSocke
 /// as [`bind_udp`]. The socket is left non-blocking, as quinn
 /// requires.
 pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    let options = current_dialer_options();
-    let bind_addr = bind_address(&options, addr)?.unwrap_or(addr);
-    let make = || std::net::UdpSocket::bind(bind_addr);
+    bind_udp_options(addr, current_dialer_options(), false)
+}
+
+/// A dual-stack peer listener binds each family separately and retains the
+/// requested port even when the dialer selects a specific source address.
+pub fn bind_peer_udp(
+    addr: SocketAddr,
+    options: DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(bind_udp_options(addr, options, true)?)
+}
+
+fn bind_udp_options(
+    addr: SocketAddr,
+    options: DialerOptions,
+    peer: bool,
+) -> io::Result<std::net::UdpSocket> {
+    let mut bind_addr = bind_address(&options, addr)?.unwrap_or(addr);
+    if peer {
+        bind_addr.set_port(addr.port());
+    }
+    let make = || {
+        if peer && bind_addr.is_ipv6() {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            socket.set_only_v6(true)?;
+            socket.bind(&bind_addr.into())?;
+            Ok(socket.into())
+        } else {
+            std::net::UdpSocket::bind(bind_addr)
+        }
+    };
     let socket = with_netns(&options, make)?;
     socket.set_nonblocking(true)?;
     if interfaces::enabled(&options) {

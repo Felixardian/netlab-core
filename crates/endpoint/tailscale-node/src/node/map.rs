@@ -280,6 +280,9 @@ impl Policy {
     pub(super) fn invalidate(&self) {
         if let Ok(mut t) = self.tables.write() {
             *t = Tables::default();
+            if let Some(i) = &self.local.ingress {
+                i.routes(None, &[]);
+            }
         }
     }
 
@@ -790,6 +793,24 @@ impl Policy {
 }
 
 impl NodePolicy for Policy {
+    fn overlay_ready(&self, output: super::OverlayOutput) {
+        if let Some(i) = &self.local.ingress {
+            i.ready(output);
+        }
+    }
+    fn stack_output(&self, packet: &[u8]) {
+        if let Some(i) = &self.local.ingress {
+            i.stack_output(packet);
+        }
+    }
+    fn derp_map(&self, map: &mut Option<ts_control::DerpMap>, first: bool) {
+        self.local
+            .derp
+            .project(map, first, self.local.relay.as_deref());
+    }
+    fn home_derp(&self) -> Option<ts_derp::RegionId> {
+        self.local.derp.home()
+    }
     fn dns_writer(&self, writer: ts_control::client::DnsWriter) {
         if let Ok(mut current) = self.writer.write() {
             *current = Some(writer);
@@ -821,30 +842,6 @@ impl NodePolicy for Policy {
             services.update(frame, first);
         }
         if let Some(relay) = &self.local.relay {
-            if first || frame.derp_map.is_some() {
-                use ts_control_serde::DerpIpUsage::FixedAddr;
-                let mut servers = Vec::new();
-                for node in frame
-                    .derp_map
-                    .iter()
-                    .flat_map(|m| m.regions.values())
-                    .flat_map(|r| &r.nodes)
-                {
-                    let Some(port) = Option::<u16>::from(node.stun_port) else {
-                        continue;
-                    };
-                    if let FixedAddr(ip) = node.ipv4 {
-                        servers.push(std::net::SocketAddr::new(ip.into(), port));
-                    }
-                    if let FixedAddr(ip) = node.ipv6 {
-                        servers.push(std::net::SocketAddr::new(ip.into(), port));
-                    }
-                    if servers.len() >= 4 {
-                        break;
-                    }
-                }
-                relay.set_stun(servers);
-            }
             if first {
                 relay.retain(&[]);
             } else if frame.packet_filter.is_some()
@@ -908,6 +905,9 @@ impl NodePolicy for Policy {
                 || addresses(n).iter().any(IpAddr::is_unspecified))
         {
             *view = Tables::default();
+            if let Some(ingress) = &self.local.ingress {
+                ingress.routes(None, &[]);
+            }
             if let Some(relay) = &self.local.relay {
                 relay.retain(&[]);
             }
@@ -927,7 +927,12 @@ impl NodePolicy for Policy {
         let Some(local) = local else {
             return Routes::default();
         };
+        let ips = local.ips;
         let (next, routes) = self.build(&view, local, peers);
+        if let Some(ingress) = self.local.ingress.as_ref().filter(|i| i.wants_routes()) {
+            let prefixes: Vec<_> = routes.forward.iter().map(|(net, _)| *net).collect();
+            ingress.routes(Some(ips), &prefixes);
+        }
         *view = next;
         if update.is_some() && view.exit.is_some() && self.writer.read().unwrap().is_some() {
             self.resuming.send_replace(false);

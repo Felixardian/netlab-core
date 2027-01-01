@@ -131,9 +131,9 @@ impl Flows {
         }
         FlowRoute::Drop
     }
-    pub(in crate::node) fn udp_available(&self, local: SocketAddr) -> bool {
+    pub(in crate::node) fn available(&self, proto: IpProto, local: SocketAddr) -> bool {
         let mut bindings = self.bindings.lock().unwrap();
-        let key = (IpProto::UDP, local);
+        let key = (proto, local);
         if bindings
             .get(&key)
             .and_then(|b| b.retired)
