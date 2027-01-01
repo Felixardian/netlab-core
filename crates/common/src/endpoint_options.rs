@@ -1069,7 +1069,7 @@ impl NestedDialerOptions {
 }
 
 /// `option/tailscale.go` TailscaleEndpointOptions. The Rust endpoint provides
-/// per-instance DERP and peer transports. The Go sidecar rejects custom ones.
+/// per-instance DERP and peer transports.
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleOptions {
     pub inner_domain_resolver: Option<DomainResolver>,

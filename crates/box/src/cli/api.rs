@@ -992,8 +992,8 @@ fn format_go_duration(seconds: i64) -> String {
 }
 
 fn api_tailscale_cli(client: &ApiClient, args: &[String]) -> Result<String, String> {
-    // The tailscale api surface is not wired to the tsnet
-    // sidecar endpoint yet; these calls surface the server's
+    // The tailscale api surface is not wired to the Rust
+    // node endpoint yet; these calls surface the server's
     // NotFound/Unimplemented exactly.
     let sub = args.first().map(String::as_str).unwrap_or("");
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();

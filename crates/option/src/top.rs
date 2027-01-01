@@ -2275,8 +2275,7 @@ mod tests {
         // Tailscale DERP fields parse (official beta.6
         // option/tailscale.go): string and object derp_servers
         // entries, Tag Options detour object in derp_dialer.
-        // Runtime rejection is at endpoint start (tsnet has
-        // no DERP hooks), not parse.
+        // Runtime validation is at endpoint start, not parse.
         let options = parse(
             r#"{"outbounds":[{"type":"direct","tag":"proxy"}],
                 "dns":{"servers":[{"type":"udp","tag":"dns","server":"1.1.1.1"}]},

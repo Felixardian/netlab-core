@@ -48,7 +48,7 @@
 //! urlHash guard, path file MD5 validation, initial_path seed),
 //! provider endpoints are dynamic (Clash wireguard/masque and
 //! sing-box endpoints entries; tailscale proxies skipped with a
-//! counted log note since tsnet is not ported; unknown Clash types
+//! counted log note, no Clash-provider mapping; unknown Clash types
 //! likewise, SBR skips silently), endpoints arriving on later
 //! updates start lazily on first dial instead of during UpdateNodes
 //! with rollback, health-check results are exposed per

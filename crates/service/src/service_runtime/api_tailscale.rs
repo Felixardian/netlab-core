@@ -8,9 +8,9 @@ use super::*;
 // started_service_tailscale_ssh.go +
 // started_service_taildrop.go) ----
 //
-// Both are bidi streams whose data plane runs in the tsnet
-// sidecar (crates/endpoint/tsnet-go/api.go): this layer translates
-// proto messages to sidecar frames and back, keeping the
+// Both are bidi streams whose data plane runs in the Rust
+// Tailscale node: this layer translates
+// proto messages to session frames and back, keeping the
 // official error surface (SSH setup failures are in-band
 // TailscaleSSHError messages with OK status; taildrop
 // failures are gRPC status errors).

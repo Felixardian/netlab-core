@@ -202,7 +202,7 @@ fn endpoint_config_validation_collects_problems() {
     .to_string();
     assert!(err.contains("eap_tls"), "{err}");
 
-    // tailscale parses (runtime is the tsnet sidecar, see
+    // tailscale parses (runtime is the Rust node, see
     // crates/box/tests/tailscale.rs); relay fields are modeled, not
     // silently dropped.
     let options = option::parse(
@@ -370,34 +370,21 @@ fn endpoint_device_fields_validation() {
 
 #[tokio::test]
 async fn tailscale_start_errors_explicitly() {
-    // system_interface is still unsupported and errors before
-    // the sidecar library is even looked for. ssh_server and
-    // taildrop are served by the Go sidecar (batch 135), so
-    // they no longer appear in the unsupported list.
+    // The Rust node is the only backend; invalid option
+    // combinations error at start listing every conflict.
     let engine = Engine::new(
         option::parse(
             r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
-                 "system_interface": true, "ssh_server": true,
-                 "taildrop_directory": "/tmp/drop"}]}"#,
+                 "derp_region": 5,
+                 "derp_servers": [{"server": "derp.example.com"}],
+                 "disable_control_derp_servers": true,
+                 "ephemeral": true}]}"#,
         )
         .unwrap(),
     );
     let err = engine.start_endpoints().await.unwrap_err().to_string();
-    assert!(err.contains("system_interface"), "{err}");
-    assert!(!err.contains("ssh_server"), "{err}");
-    // Without the sidecar library the start error names the
-    // env override and the paths tried (skipped when a real
-    // or mock library is configured for this test run).
-    if std::env::var_os("SING_BOX_TSNET_LIB").is_none() {
-        let engine = Engine::new(
-            option::parse(r#"{"endpoints": [{"type": "tailscale", "tag": "ts"}]}"#).unwrap(),
-        );
-        if let Err(err) = engine.start_endpoints().await {
-            let err = err.to_string();
-            assert!(err.contains("SING_BOX_TSNET_LIB"), "{err}");
-            assert!(err.contains("libsbtsnet"), "{err}");
-        }
-    }
+    assert!(err.contains("derp_region"), "{err}");
+    assert!(err.contains("ephemeral"), "{err}");
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@
 //!   network-quality tests, ProvideUSBDevices bidi (h2 and
 //!   websocket; gRPC-Web carries a single message).
 //!   Tailscale SSH session and taildrop send bidi streams
-//!   run through the tsnet sidecar (api_tailscale.rs);
+//!   run through the Rust Tailscale node (api_tailscale.rs);
 //!   remaining tailscale/taildrop unary/subscribe methods
 //!   resolve the endpoint with the official errors, then
 //!   return Unimplemented. Deviations: SubscribeServiceStatus only reports
@@ -35,7 +35,7 @@
 //!   STUN binding responder, mesh dial-out (`mesh_with`:
 //!   WatchConns + packet forwarders, reconnect loop).
 //!   verify_client_endpoint admits self + netmap peer node
-//!   keys from the tsnet sidecar (official Admission
+//!   keys from the Rust Tailscale node (official Admission
 //!   Sources); verify_client_inbound validates with the
 //!   official errors and a real tailcat peer still fails
 //!   startup explicitly (tailcat runtime not ported).

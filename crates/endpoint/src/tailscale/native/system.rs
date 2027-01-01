@@ -217,7 +217,6 @@ mod tests {
             preflight(&o, &Default::default(), true).is_ok(),
             cfg!(target_os = "linux")
         );
-        assert!(sidecar_config(&o, None).is_err());
         let defaults = Config::new(&TailscaleOptions {
             system_interface: true,
             ..Default::default()

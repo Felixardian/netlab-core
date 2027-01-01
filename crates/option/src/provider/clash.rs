@@ -1154,7 +1154,7 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
         // Endpoint proxies (clash.go BuildEndpoint): wireguard and
         // masque become provider endpoints; clash tailscale
         // proxy conversion is unimplemented (the endpoint
-        // runtime itself runs via the tsnet sidecar), skipped
+        // runtime itself runs on the Rust node), skipped
         // with a counted note.
         if ty == "wireguard" || ty == "masque" {
             let converted = if ty == "wireguard" {

@@ -139,8 +139,8 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
     };
     // beta.5 DERP surface (option/tailscale.go): parsed and
     // type/unknown-checked here; the official conflict rules
-    // and the explicit tsnet-capability rejection run at
-    // endpoint start (sidecar_config), listing every problem.
+    // and capability validation run at endpoint start,
+    // listing every problem.
     match get_i64_opt(obj, "derp_region", what) {
         Ok(region) => out.derp_region = region.unwrap_or(0),
         Err(e) => problems.push(e.to_string()),

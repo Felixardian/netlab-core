@@ -37,7 +37,7 @@
 //! merged answers) servers, and query-only ECH config fetch
 //! (`common/tls/ech.go`: HTTPS record `ech` SvcParam through the
 //! DNS router). The tailscale endpoint-bound server exchanges
-//! through the tsnet sidecar endpoint
+//! through the Rust Tailscale endpoint
 //! (`protocol/tailscale/dns_transport.go`: MagicDNS, split-DNS
 //! routes, accept_default_resolvers / accept_search_domain);
 //! ikev2/openconnect/openvpn/sstp servers exchange through

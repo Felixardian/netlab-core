@@ -323,7 +323,7 @@ pub(crate) async fn api_stream_produce(
                     GRPC_UNIMPLEMENTED,
                     format!(
                         "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs via the tsnet sidecar, but this api surface is not wired to it"
+                         the tailscale endpoint runs on the Rust node, but this api surface is not wired to it"
                     ),
                 );
             }
@@ -355,7 +355,7 @@ pub(crate) async fn api_stream_produce(
                     GRPC_UNIMPLEMENTED,
                     format!(
                         "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs via the tsnet sidecar, but this api surface is not wired to it"
+                         the tailscale endpoint runs on the Rust node, but this api surface is not wired to it"
                     ),
                 ),
             }

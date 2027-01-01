@@ -1,23 +1,32 @@
-//! Choose once at startup. Keep JSON portable across backends and retain
-//! the concrete endpoint type expected by the engine and service registry.
+//! The Rust node is the only Tailscale backend. The former Go tsnet
+//! sidecar was removed; selecting it is an explicit start error,
+//! never a silent fallback.
 use super::*;
 
 pub const BACKEND_ENV: &str = "SING_BOX_TAILSCALE_BACKEND";
 
-enum Backend {
-    Go(Arc<node::GoEndpoint>),
+pub struct TailscaleEndpoint {
+    tag: String,
     #[cfg(feature = "with_tailscale")]
-    Rust(Box<native::Native>),
+    native: Box<native::Native>,
 }
 
-pub struct TailscaleEndpoint(Backend);
-
-fn select_native(value: Option<&std::ffi::OsStr>) -> Result<bool, CoreError> {
+fn check_backend(value: Option<&std::ffi::OsStr>) -> Result<(), CoreError> {
     match value.map(|s| s.to_str()) {
-        None | Some(Some("go")) => Ok(false),
-        Some(Some("rust")) if cfg!(feature = "with_tailscale") => Ok(true),
-        Some(Some("rust")) => Err(msg("native Tailscale requires with_tailscale")),
-        _ => Err(msg(format!("{BACKEND_ENV} must be go or rust"))),
+        None | Some(Some("rust")) => {
+            if cfg!(feature = "with_tailscale") {
+                Ok(())
+            } else {
+                Err(msg(
+                    "tailscale endpoint requires the with_tailscale feature",
+                ))
+            }
+        }
+        Some(Some("go")) => Err(msg(format!(
+            "{BACKEND_ENV}=go is unsupported: the Go tsnet sidecar was removed; \
+             unset it or set it to rust"
+        ))),
+        _ => Err(msg(format!("{BACKEND_ENV} must be rust"))),
     }
 }
 
@@ -27,56 +36,61 @@ pub async fn start_endpoint(
     options: TailscaleOptions,
     dialer: common::DialerOptions,
 ) -> Result<Arc<TailscaleEndpoint>, CoreError> {
-    let native = select_native(std::env::var_os(BACKEND_ENV).as_deref())?;
-    if native {
-        #[cfg(feature = "with_tailscale")]
-        return native::Native::start(engine, tag, options, dialer)
-            .await
-            .map(|n| Arc::new(TailscaleEndpoint(Backend::Rust(Box::new(n)))));
+    check_backend(std::env::var_os(BACKEND_ENV).as_deref())?;
+    #[cfg(feature = "with_tailscale")]
+    {
+        let native = native::Native::start(engine, tag.clone(), options, dialer).await?;
+        Ok(Arc::new(TailscaleEndpoint {
+            tag,
+            native: Box::new(native),
+        }))
     }
-    node::start_go(engine, tag, options, dialer)
-        .await
-        .map(|go| Arc::new(TailscaleEndpoint(Backend::Go(go))))
+    #[cfg(not(feature = "with_tailscale"))]
+    {
+        let _ = (engine, tag, options, dialer);
+        unreachable!("check_backend rejects builds without with_tailscale")
+    }
+}
+
+#[cfg(not(feature = "with_tailscale"))]
+fn unavailable<T>() -> Result<T, CoreError> {
+    Err(msg(
+        "tailscale endpoint requires the with_tailscale feature",
+    ))
 }
 
 impl TailscaleEndpoint {
     pub fn tag(&self) -> &str {
-        match &self.0 {
-            Backend::Go(go) => go.tag(),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => &n.tag,
-        }
+        &self.tag
     }
     pub fn interface_updated(&self) -> Result<(), CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.interface_updated(),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.rebind(),
-        }
+        #[cfg(feature = "with_tailscale")]
+        return self.native.rebind();
+        #[cfg(not(feature = "with_tailscale"))]
+        unavailable()
     }
     pub fn cached_status(&self) -> TailscaleStatus {
-        match &self.0 {
-            Backend::Go(go) => go.cached_status(),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.status(),
-        }
+        #[cfg(feature = "with_tailscale")]
+        return self.native.status();
+        #[cfg(not(feature = "with_tailscale"))]
+        TailscaleStatus::default()
     }
     pub async fn status(&self) -> Result<TailscaleStatus, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.status().await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => Ok(n.status()),
-        }
+        #[cfg(feature = "with_tailscale")]
+        return Ok(self.native.status());
+        #[cfg(not(feature = "with_tailscale"))]
+        unavailable()
     }
     /// Only used by the encrypted netmap DNS transport.
     pub async fn dial_dns_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.dial_tcp_exit(dst, None).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.dial_resolver(dst).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.dial_resolver(dst).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = dst;
+            unavailable()
         }
     }
-
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
         self.dial_tcp_exit(dst, None).await
     }
@@ -85,34 +99,42 @@ impl TailscaleEndpoint {
         dst: SocketAddr,
         exit: Option<&str>,
     ) -> Result<BoxStream, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.dial_tcp_exit(dst, exit).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.dial(dst, exit).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.dial(dst, exit).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = (dst, exit);
+            unavailable()
         }
     }
     pub async fn listen_packet(&self) -> Result<PacketConn, CoreError> {
         self.listen_packet_exit(None).await
     }
     pub async fn listen_packet_exit(&self, exit: Option<&str>) -> Result<PacketConn, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.listen_packet_exit(exit).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.packet(exit).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.packet(exit).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = exit;
+            unavailable()
         }
     }
     pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.listen_udp(address).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.listen_udp(address).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.listen_udp(address).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = address;
+            unavailable()
         }
     }
     pub async fn close_listener(&self, id: i64) -> Result<(), CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.close_listener(id).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.close_listener(id).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.close_listener(id).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = id;
+            unavailable()
         }
     }
     pub async fn dns_exchange(
@@ -120,56 +142,70 @@ impl TailscaleEndpoint {
         query: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.dns_exchange(query, timeout).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.magic(query),
+        #[cfg(feature = "with_tailscale")]
+        {
+            let _ = timeout;
+            self.native.magic(query)
+        }
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = (query, timeout);
+            unavailable()
         }
     }
     pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.cert_pair(domain).await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.cert_pair(domain).await,
+        #[cfg(feature = "with_tailscale")]
+        return self.native.cert_pair(domain).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = domain;
+            unavailable()
         }
     }
     pub fn set_keep_idle_connections(&self, keep: bool) {
-        match &self.0 {
-            Backend::Go(go) => go.set_keep_idle_connections(keep),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.on_demand.set_keep_idle_connections(keep),
-        }
+        #[cfg(feature = "with_tailscale")]
+        self.native.on_demand.set_keep_idle_connections(keep);
+        #[cfg(not(feature = "with_tailscale"))]
+        let _ = keep;
     }
     pub async fn peers(&self) -> Result<TailscalePeers, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.peers().await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.peers(),
-        }
+        #[cfg(feature = "with_tailscale")]
+        return self.native.peers();
+        #[cfg(not(feature = "with_tailscale"))]
+        unavailable()
     }
     pub async fn node_keys(&self) -> Result<Vec<[u8; 32]>, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.node_keys().await,
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(n) => n.keys(),
-        }
+        #[cfg(feature = "with_tailscale")]
+        return self.native.keys();
+        #[cfg(not(feature = "with_tailscale"))]
+        unavailable()
     }
     pub async fn ssh_session(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.ssh_session(request).await,
-            #[cfg(all(feature = "with_tailscale", unix))]
-            Backend::Rust(n) => n.ssh_session(request).await,
-            #[cfg(all(feature = "with_tailscale", not(unix)))]
-            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        #[cfg(all(feature = "with_tailscale", unix))]
+        return self.native.ssh_session(request).await;
+        #[cfg(all(feature = "with_tailscale", not(unix)))]
+        {
+            let _ = request;
+            Err(msg("native Tailscale needs Unix socket protection"))
+        }
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = request;
+            unavailable()
         }
     }
     pub async fn taildrop_send(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => go.taildrop_send(request).await,
-            #[cfg(all(feature = "with_tailscale", unix))]
-            Backend::Rust(n) => n.taildrop_send(request).await,
-            #[cfg(all(feature = "with_tailscale", not(unix)))]
-            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        #[cfg(all(feature = "with_tailscale", unix))]
+        return self.native.taildrop_send(request).await;
+        #[cfg(all(feature = "with_tailscale", not(unix)))]
+        {
+            let _ = request;
+            Err(msg("native Tailscale needs Unix socket protection"))
+        }
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = request;
+            unavailable()
         }
     }
 }
@@ -179,11 +215,20 @@ mod tests {
     use super::*;
     #[test]
     fn backend_choice_is_explicit_and_fail_closed() {
-        assert!(!select_native(None).unwrap());
-        assert!(!select_native(Some("go".as_ref())).unwrap());
-        assert!(select_native(Some("auto".as_ref())).is_err());
-        assert!(select_native(Some("".as_ref())).is_err());
-        #[cfg(feature = "with_tailscale")]
-        assert!(select_native(Some("rust".as_ref())).unwrap());
+        assert_eq!(
+            check_backend(None).is_ok(),
+            cfg!(feature = "with_tailscale")
+        );
+        assert_eq!(
+            check_backend(Some("rust".as_ref())).is_ok(),
+            cfg!(feature = "with_tailscale")
+        );
+        let err = check_backend(Some("go".as_ref())).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported") && err.contains("removed"),
+            "{err}"
+        );
+        assert!(check_backend(Some("auto".as_ref())).is_err());
+        assert!(check_backend(Some("".as_ref())).is_err());
     }
 }

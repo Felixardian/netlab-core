@@ -8,8 +8,7 @@
 //! WireGuard peers carry tags and `allowed_ips` is
 //! optional (reF1nd retains it, mixed with tags).
 //! Real peer-selection traffic is
-//! covered in wireguard.rs; exit-node dial selection in
-//! tailscale.rs (mock sidecar).
+//! covered in wireguard.rs.
 
 use singbox::Engine;
 

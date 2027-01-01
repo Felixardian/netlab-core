@@ -684,49 +684,6 @@ async fn batch109_pending_restart_required_writes_candidate_without_hot_swap() {
     stop(&next).await;
 }
 
-// The real sidecar must never be used here. The fixture runner builds
-// endpoint/tsnet-go/mock and installs its exact path in both variables.
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires the local batch109 mock sidecar"]
-async fn batch109_tailscale_rebind_reaches_started_sidecar() {
-    let mock = std::env::var("BATCH109_MOCK").unwrap();
-    assert_eq!(std::env::var("SING_BOX_TSNET_LIB").unwrap(), mock);
-    assert!(std::path::Path::new(&mock).is_file());
-    let config = serde_json::json!({
-        "endpoints":[{"type":"tailscale","tag":"ts","hostname":"fixture","state_directory":path("ts").with_extension("state")}],
-        "outbounds":[{"type":"direct","tag":"local"}],"route":{"final":"local"}
-    });
-    let engine = Engine::new(option::parse(&config.to_string()).unwrap());
-    engine.reset_network();
-    engine.start_inbounds().await.unwrap();
-    let status = engine.tailscale_status_snapshot().await;
-    assert_eq!(status["endpoints"][0]["dns_name"], "mock.ts.net");
-    for i in 1..=2 {
-        engine.reset_network();
-        let expected = format!("rebound-{i}.invalid");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let status = engine.tailscale_status_snapshot().await;
-                if status["endpoints"][0]["dns_name"] == expected {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("started tsnet handle did not rebind");
-        eprintln!("mock rebind count={i}");
-    }
-    engine.close_endpoints().await;
-    engine.reset_network();
-    assert_eq!(
-        engine.tailscale_status_snapshot().await["endpoints"][0]["started"],
-        false
-    );
-    stop(&engine).await;
-}
-
 #[tokio::test]
 async fn batch109_pending_refresh_200_then_304_stays_staged() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
