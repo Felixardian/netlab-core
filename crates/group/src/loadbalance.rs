@@ -6,7 +6,7 @@ use crate::manager::GroupManager;
 #[allow(unused_imports)]
 use crate::probe::*;
 #[allow(unused_imports)]
-use crate::urltest::{CheckingGuard, LoopGuard, UrlTestState};
+use crate::urltest::{CheckingGuard, ProbeClock, UrlTestState};
 #[allow(unused_imports)]
 use common::{msg, CoreError, Target};
 #[allow(unused_imports)]
@@ -44,21 +44,13 @@ impl GroupManager {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        if state.loop_started.swap(true, Ordering::SeqCst) {
+        let Some(mut timer) = state.clock.touch() else {
             return;
-        }
+        };
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
-            let _loop_guard = LoopGuard(&state.loop_started);
-            // Touch ticker every interval, first check one
-            // interval after Touch (no startup/first-dial
-            // probe; see urltest_post_start deviation note);
-            // stop when idle beyond idle_timeout. Weak like
-            // urltest: no manager<->loop strong cycle.
-            // Deadline-anchored cadence (detail batch 6,
-            // same as urltest): probe duration does not
-            // drift the period, missed beats skip.
-            let mut deadline = tokio::time::Instant::now() + state.interval;
+            // Preserve the deadline-anchored cadence while active.
+            let mut deadline = timer.first_deadline(state.interval);
             loop {
                 tokio::time::sleep_until(deadline).await;
                 deadline = tokio::time::Instant::from_std(common::next_deadline(
@@ -66,7 +58,7 @@ impl GroupManager {
                     state.interval,
                     std::time::Instant::now(),
                 ));
-                if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
+                if !timer.due(Instant::now(), state.idle_timeout) {
                     return;
                 }
                 let Some(manager) = weak.upgrade() else {
@@ -364,9 +356,8 @@ pub struct LoadBalanceState {
     pub(crate) strategy: String,
     pub(crate) sticky: Mutex<HashMap<u64, (String, Instant)>>,
     pub(crate) latencies: Mutex<HashMap<String, u16>>,
-    pub(crate) last_active: Mutex<Instant>,
+    pub(crate) clock: Arc<ProbeClock>,
     pub(crate) checking: AtomicBool,
-    pub(crate) loop_started: AtomicBool,
     pub(crate) checking_done: tokio::sync::Notify,
     pub(crate) rr_index: Mutex<usize>,
     pub(crate) fallback_index: AtomicU32,
@@ -407,9 +398,8 @@ impl LoadBalanceState {
                 .unwrap_or_else(|| "round-robin".into()),
             sticky: Mutex::new(HashMap::new()),
             latencies: Mutex::new(HashMap::new()),
-            last_active: Mutex::new(Instant::now()),
+            clock: ProbeClock::new(interval.is_none() && idle_timeout.is_none()),
             checking: AtomicBool::new(false),
-            loop_started: AtomicBool::new(false),
             checking_done: tokio::sync::Notify::new(),
             rr_index: Mutex::new(0),
             fallback_index: AtomicU32::new(0),

@@ -255,6 +255,7 @@ pub(crate) unsafe fn impl_status(
         err_out,
         |inner| {
             let engine = inner.ensure_engine()?;
+            let (connections, connection_revision) = engine.connection_summary();
             let (traffic_up, traffic_down) = engine.traffic_totals();
             let ntp = engine.ntp_status();
             let listen: HashMap<String, String> = inner
@@ -270,7 +271,8 @@ pub(crate) unsafe fn impl_status(
                     "clash_mode_list": engine.clash_mode_list(),
                     "traffic_up": traffic_up,
                     "traffic_down": traffic_down,
-                    "connections": engine.connection_count(),
+                    "connections": connections,
+                    "connection_revision": connection_revision,
                     "udp_sessions": engine.udp_session_count(),
                     "inbounds": engine.inbounds_info().iter()
                         .map(|i| json!({"tag": i.tag, "type": i.outbound_type}))

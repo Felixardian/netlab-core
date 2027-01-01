@@ -1754,11 +1754,19 @@ async fn run_stack(
         // this scan, either the slot is visible or Notify has a permit.
         wake.arm();
         let mut pending = service_deferred || !judged_pending.is_empty();
+        let mut transitory = false;
         for flow in own_flows.values() {
+            transitory |= !flow.established;
             let Some(conn) = flow.conn else { continue };
             let Some(tcp) = tcp_engines[flow.queue].as_ref() else {
                 continue;
             };
+            // poll_with_ingress may have expired a flow after the service
+            // phase. Reap it before parking on a distant dispatch deadline.
+            pending |= tcp.state(conn).is_none()
+                || tcp.is_reset(conn)
+                || (flow.notified_eof
+                    && tcp.state(conn) == Some(netstack::tcp_engine::TcpState::Closed));
             pending |= flow.inbound_len > 0 && tcp.write_space(conn) > 0;
             // The 256 KiB cap may have delayed an EOF/Abort whose
             // notification was already consumed before this drain.
@@ -1777,19 +1785,10 @@ async fn run_stack(
                 .as_ref()
                 .is_some_and(|engine_tcp| engine_tcp.output_len() > 0)
         });
-        // Sleep until the next real deadline, not on a fixed
-        // 100ms cadence: the earliest engine timer (RTO /
-        // delayed ACK / pacing / keepalive / ...), or the
-        // 1s sweep gate while sweepable state exists (flows,
-        // fragments, dispatcher entries, system NAT, memory
-        // pressure source, untrimmed idle buffers). With no
-        // deadline at all the loop sleeps until ingress,
-        // judged outputs, a bridge wake, or egress capacity
-        // — an idle TUN costs no periodic wakeups. Shutdown
-        // aborts the task, so no stop poll is needed.
-        let sweepable = !own_flows.is_empty()
+        // Established TCP flows have their own deadlines. Only state
+        // requiring short maintenance keeps the 1 s sweep alive.
+        let short_sweep = transitory
             || !fragments.sets.is_empty()
-            || dispatcher.has_sweepable_state()
             || pressure_source.is_some()
             || slab.pooled() > slab.low_water()
             || batch_buffers.capacity() > 0
@@ -1813,8 +1812,12 @@ async fn run_stack(
             } else {
                 None
             };
-            let sweep_delay = sweepable
-                .then(|| std::time::Duration::from_secs(1).saturating_sub(last_sweep.elapsed()));
+            let gate = std::time::Duration::from_secs(1).saturating_sub(last_sweep.elapsed());
+            let sweep_delay = if short_sweep {
+                Some(gate)
+            } else {
+                dispatcher.next_sweep_delay().map(|delay| delay.max(gate))
+            };
             match (engine_delay, sweep_delay) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),

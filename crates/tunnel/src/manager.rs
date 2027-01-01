@@ -37,6 +37,9 @@ pub struct TunnelManager {
     pub(crate) udp_sessions: Arc<UdpSessions>,
     pub(crate) connections: Mutex<HashMap<String, Arc<ConnectionInfo>>>,
     pub(crate) connection_seq: AtomicU64,
+    // Published at the table mutation, not at ID allocation. A leave
+    // followed by a join can keep the count and both byte totals equal.
+    connection_revision: AtomicU64,
     pub(crate) traffic_up: Arc<AtomicU64>,
     pub(crate) traffic_down: Arc<AtomicU64>,
     /// v2ray_api stats counters by v2ray counter name.
@@ -79,6 +82,7 @@ impl TunnelManager {
             udp_sessions: Arc::new(UdpSessions::new()),
             connections: Mutex::new(HashMap::new()),
             connection_seq: AtomicU64::new(0),
+            connection_revision: AtomicU64::new(0),
             traffic_up: Arc::new(AtomicU64::new(0)),
             traffic_down: Arc::new(AtomicU64::new(0)),
             stats_counters: Mutex::new(HashMap::new()),
@@ -190,10 +194,9 @@ impl TunnelManager {
 
     /// Register a tracked connection in the active table.
     pub fn insert_connection(&self, info: Arc<ConnectionInfo>) {
-        self.connections
-            .lock()
-            .unwrap()
-            .insert(info.id.clone(), info);
+        let mut active = self.connections.lock().unwrap();
+        active.insert(info.id.clone(), info);
+        self.connection_revision.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remove a tracked connection from the active table,
@@ -218,6 +221,7 @@ impl TunnelManager {
             return;
         }
         active.remove(&info.id);
+        self.connection_revision.fetch_add(1, Ordering::Relaxed);
         drop(active);
         info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
         let mut recent = self.recent_connections.lock().unwrap();
@@ -234,6 +238,15 @@ impl TunnelManager {
         while recent.len() > limit {
             recent.pop_front();
         }
+    }
+
+    /// Pair the revision with the count under the same table lock.
+    pub fn connection_summary(&self) -> (usize, u64) {
+        let active = self.connections.lock().unwrap();
+        (
+            active.len(),
+            self.connection_revision.load(Ordering::Relaxed),
+        )
     }
 
     pub fn connection_count(&self) -> usize {
