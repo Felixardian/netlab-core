@@ -235,8 +235,20 @@ fn unsafe_paths_and_failed_commit_block_access() {
     let outside = f.root.join("outside");
     let next = f.path().join(".identity.next");
     symlink(&outside, &next).unwrap();
-    assert_eq!(id.revoke(), Err(Error::Io));
-    assert_eq!(id.access(), Err(Error::Io));
+    // The staged-write failure keeps its errno (EEXIST from
+    // the planted symlink); the poisoned lease then reports
+    // a kind-only I/O error. Neither carries a path.
+    assert!(matches!(
+        id.revoke(),
+        Err(Error::Io(IoDetail {
+            errno: Some(17),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        id.access(),
+        Err(Error::Io(IoDetail { errno: None, .. }))
+    ));
     drop(id);
     assert_eq!(
         Identity::resume(&f.path(), &f.key).err(),

@@ -1068,17 +1068,8 @@ impl NestedDialerOptions {
     }
 }
 
-/// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
-/// the Go tsnet sidecar loaded on demand by the endpoint crate
-/// (`crates/endpoint/src/tailscale.rs`, `crates/endpoint/tsnet-go/`).
-/// The beta.5 DERP fields (`derp_region`, `derp_servers`,
-/// `disable_control_derp_servers`, `derp_dialer`,
-/// `wireguard_dialer`) are parsed and validated with the
-/// official conflict rules, then rejected explicitly at
-/// start: upstream tsnet exposes no home-DERP, custom DERP
-/// map, or DERP/WireGuard dialer hook (SystemDial covers
-/// control-plane dials only), so honoring them is
-/// impossible without forking the Tailscale stack.
+/// `option/tailscale.go` TailscaleEndpointOptions. The Rust endpoint provides
+/// per-instance DERP and peer transports. The Go sidecar rejects custom ones.
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleOptions {
     pub inner_domain_resolver: Option<DomainResolver>,

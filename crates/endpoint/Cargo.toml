@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 with_wireguard = ["adapter/with_wireguard"]
-with_tailscale = ["adapter/with_tailscale", "dep:native-ts"]
+with_tailscale = ["dep:instant-acme", "dep:webpki-roots", "dep:x509-parser", "adapter/with_tailscale", "dep:native-ts", "dep:futures-util", "dep:russh", "dep:serde", "dep:base64", "dep:percent-encoding", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-util", "dep:jiff", "dep:rustix", "dep:nix"]
 with_ikev2 = ["adapter/with_ikev2"]
 with_sstp = ["adapter/with_sstp"]
 with_openconnect = ["adapter/with_openconnect"]
@@ -22,6 +22,9 @@ name = "endpoint"
 path = "src/lib.rs"
 
 [dependencies]
+instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs"], optional = true }
+webpki-roots = { version = "1", optional = true }
+x509-parser = { version = "0.16", optional = true }
 native-ts = { package = "sing-box-tailscale-node", path = "tailscale-node", optional = true }
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
@@ -60,6 +63,23 @@ serde_json = { workspace = true }
 crypto_box = { workspace = true }
 libc = "0.2"
 
+futures-util = { version = "0.3", optional = true }
+russh = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
+percent-encoding = { version = "2", optional = true }
+hyper = { version = "1", features = ["client", "server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
+jiff = { version = "1", default-features = false, features = ["std", "serde"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+nix = { version = "0.31", features = ["term", "user", "fs", "process"], optional = true }
+
 [dev-dependencies]
+ts_derp = "=0.8.1"
+ts_keys = "=0.8.1"
 ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"] }
 option = { path = "../option", package = "sing-box-option" }

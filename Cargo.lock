@@ -280,6 +280,7 @@ dependencies = [
  "num-traits",
  "rusticata-macros",
  "thiserror 2.0.21",
+ "time",
 ]
 
 [[package]]
@@ -461,6 +462,15 @@ checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
 dependencies = [
  "serde",
  "unty",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -938,6 +948,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1324,6 +1344,7 @@ dependencies = [
  "cookie-factory",
  "displaydoc",
  "nom 7.1.3",
+ "num-bigint 0.4.8",
  "num-traits",
  "rusticata-macros",
 ]
@@ -2469,11 +2490,29 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
  "want",
+]
+
+[[package]]
+name = "hyper-rustls"
+version = "0.27.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
+dependencies = [
+ "http",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
 ]
 
 [[package]]
@@ -2483,11 +2522,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "bytes",
+ "futures-channel",
+ "futures-util",
  "http",
  "http-body",
+ "httparse",
  "hyper",
+ "libc",
  "pin-project-lite",
+ "socket2",
+ "sync_wrapper",
  "tokio",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -2703,6 +2750,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "instant-acme"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen 0.14.12",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2891,6 +2961,35 @@ dependencies = [
  "thiserror 1.0.69",
  "walkdir",
  "windows-sys 0.45.0",
+]
+
+[[package]]
+name = "jni"
+version = "0.22.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34"
+dependencies = [
+ "android_system_properties",
+ "cfg-if",
+ "jni-macros",
+ "jni-sys 0.4.1",
+ "log",
+ "simd_cesu8",
+ "thiserror 2.0.21",
+ "windows-link 0.100.0",
+]
+
+[[package]]
+name = "jni-macros"
+version = "0.22.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "simd_cesu8",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3515,6 +3614,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs 0.7.2",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3534,6 +3642,12 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "openssl-probe"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "option-ext"
@@ -3682,6 +3796,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
  "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
+name = "pem"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+dependencies = [
+ "base64 0.23.1",
  "serde_core",
 ]
 
@@ -4280,12 +4404,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
  "aws-lc-rs",
- "pem",
+ "pem 3.0.6",
  "ring",
  "rustls-pki-types",
  "time",
- "x509-parser",
- "yasna",
+ "x509-parser 0.16.0",
+ "yasna 0.5.2",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.14.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+dependencies = [
+ "aws-lc-rs",
+ "pem 4.0.1",
+ "rustls-pki-types",
+ "time",
+ "x509-parser 0.18.1",
+ "yasna 0.6.0",
 ]
 
 [[package]]
@@ -4624,6 +4762,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4632,6 +4782,33 @@ dependencies = [
  "web-time",
  "zeroize",
 ]
+
+[[package]]
+name = "rustls-platform-verifier"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
+dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
+ "jni 0.22.5",
+ "log",
+ "once_cell",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier-android",
+ "rustls-webpki",
+ "security-framework",
+ "security-framework-sys",
+ "webpki-root-certs",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustls-platform-verifier-android"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
@@ -4717,6 +4894,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "schannel"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+
+[[package]]
 name = "schemars"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4770,6 +4953,29 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -5047,6 +5253,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "simd_cesu8"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
+dependencies = [
+ "simdutf8",
+]
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
 name = "sing-box-adapter"
 version = "0.1.0"
 dependencies = [
@@ -5080,7 +5301,7 @@ dependencies = [
  "ml-kem",
  "p256",
  "quinn",
- "rcgen",
+ "rcgen 0.13.2",
  "ring",
  "russh",
  "rustls",
@@ -5140,7 +5361,7 @@ dependencies = [
  "http",
  "libc",
  "quinn",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "sing-box-adapter",
  "sing-box-common",
@@ -5154,6 +5375,7 @@ dependencies = [
  "sing-box-service",
  "sing-box-tls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -5162,24 +5384,36 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
+ "base64 0.22.1",
  "bytes",
  "chacha20poly1305 0.10.1",
  "crypto_box",
  "des",
  "ed25519-dalek",
+ "futures-util",
  "getrandom 0.3.4",
  "gotatun",
  "h2",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "jiff 1.1.1",
  "libc",
  "md-5",
  "ml-kem",
+ "nix",
  "num-bigint 0.4.8",
  "p256",
  "p384",
+ "percent-encoding",
  "quinn",
- "rcgen",
+ "rcgen 0.13.2",
+ "russh",
+ "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -5197,8 +5431,13 @@ dependencies = [
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
+ "ts_derp",
+ "ts_keys",
  "ts_netstack_smoltcp",
+ "webpki-roots",
  "x25519-dalek 3.0.0",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]
@@ -5232,7 +5471,7 @@ dependencies = [
 name = "sing-box-ffi"
 version = "0.1.0"
 dependencies = [
- "jni",
+ "jni 0.21.1",
  "mimalloc",
  "serde_json",
  "sing-box-adapter",
@@ -5294,6 +5533,7 @@ dependencies = [
  "libc",
  "sing-box-common",
  "sing-box-platform",
+ "socket2",
  "tokio",
 ]
 
@@ -5353,7 +5593,7 @@ dependencies = [
  "ml-kem",
  "p521",
  "quinn",
- "rcgen",
+ "rcgen 0.13.2",
  "regex",
  "ring",
  "russh",
@@ -5391,7 +5631,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "quinn-udp",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "sha2 0.10.9",
  "sing-box-common",
@@ -5439,7 +5679,7 @@ dependencies = [
  "http",
  "jiff 0.2.46",
  "libc",
- "rcgen",
+ "rcgen 0.13.2",
  "regex",
  "rustls",
  "serde_json",
@@ -5458,7 +5698,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x25519-dalek 3.0.0",
- "x509-parser",
+ "x509-parser 0.16.0",
  "zstd 0.13.6",
 ]
 
@@ -5469,6 +5709,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305 0.11.0",
  "crc",
+ "etherparse",
  "futures-util",
  "ipnet",
  "jiff 1.1.1",
@@ -5479,6 +5720,7 @@ dependencies = [
  "netlab-peer-state",
  "netlab-portmap",
  "netlab-subnet-router",
+ "nix",
  "rand 0.10.5",
  "rustix",
  "serde",
@@ -5489,10 +5731,13 @@ dependencies = [
  "ts_control",
  "ts_control_serde",
  "ts_dataplane",
+ "ts_derp",
  "ts_packet",
  "ts_packetfilter",
+ "ts_packetfilter_serde",
  "ts_runtime",
  "ts_transport",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -5510,7 +5755,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
- "rcgen",
+ "rcgen 0.13.2",
  "ring",
  "rustls",
  "rustls-webpki",
@@ -5580,8 +5825,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slice-underlay"
 version = "0.1.0"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
- "netlab-portmap",
  "socket2",
  "tokio",
  "tokio-stream",
@@ -5929,6 +6174,7 @@ dependencies = [
 [[package]]
 name = "tailscale"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "cfg-if",
  "rand 0.10.5",
@@ -7250,6 +7496,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tower-service"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
+
+[[package]]
 name = "tracing"
 version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7286,8 +7538,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "ts_array256"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3cee72bda181ef9a2aed65467e579da27bbd9fea4d53368a8d032a37d0edc1d"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "heapless",
  "smallvec",
@@ -7298,8 +7549,7 @@ dependencies = [
 [[package]]
 name = "ts_bart"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94c424beabef50110cbb18260fc7a054c3cf1a181ee3a96f1949eade5034cef2"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -7312,8 +7562,7 @@ dependencies = [
 [[package]]
 name = "ts_bart_packetfilter"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fa52798864fa48589ab5963d39ea87c6b125d947541eedbbabca5cbe0b57df1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "hashbrown 0.17.2",
  "smallvec",
@@ -7327,8 +7576,7 @@ dependencies = [
 [[package]]
 name = "ts_bitset"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a510ec23bf86cf6faa03ae9097f2f5fc488fcc59fa7fa5c4cd56b298343dc2ee"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -7337,8 +7585,7 @@ dependencies = [
 [[package]]
 name = "ts_capabilityversion"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d80dc6baab8487e01922eea9ff2e421e082d01abf2addbb756b65f3d7ac6c26d"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "serde",
 ]
@@ -7346,6 +7593,7 @@ dependencies = [
 [[package]]
 name = "ts_control"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "futures-util",
@@ -7380,8 +7628,7 @@ dependencies = [
 [[package]]
 name = "ts_control_noise"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e329e89c63ddb5befc69387eca2d388ff37fc0cb2e2d4138992d8ea67f4d5e1d"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7403,8 +7650,7 @@ dependencies = [
 [[package]]
 name = "ts_control_serde"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2039f46af3d2b123e052323a753d3c76575fe2a33febcfdf883b9f489ee6033"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "base64 0.23.1",
  "ipnet",
@@ -7423,6 +7669,7 @@ dependencies = [
 [[package]]
 name = "ts_dataplane"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bitrs",
  "bytes",
@@ -7442,6 +7689,7 @@ dependencies = [
 [[package]]
 name = "ts_derp"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -7468,8 +7716,7 @@ dependencies = [
 [[package]]
 name = "ts_disco_protocol"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a045f167017e03d2b746d3ef574f7b194341b18aafde7241bb56d0351653c31"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "aead 0.6.1",
  "crypto_box",
@@ -7484,8 +7731,7 @@ dependencies = [
 [[package]]
 name = "ts_dynbitset"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1861c98c8c3a91bdac92bdc81f68303a742c3b7c3824b1726484fd05d89a2615"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "smallvec",
  "ts_bitset",
@@ -7494,8 +7740,7 @@ dependencies = [
 [[package]]
 name = "ts_http_util"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "274837900706540f0931a8a6cc2dd6f57d557674d4019a6a3d04f73c868455d6"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "futures",
@@ -7515,8 +7760,7 @@ dependencies = [
 [[package]]
 name = "ts_keys"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68e2a4424f60cc6b0b1bd6effa66a4848cd4e9f5da1b3c9d904e34e89a469deb"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "crypto_box",
  "serde",
@@ -7529,8 +7773,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68121dd4ce042a769d0b552900809dd0e36df7b7af106c1b778bee0733a34ccb"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "smallvec",
  "thiserror 2.0.21",
@@ -7539,8 +7782,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_kameo"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2882c6f33429b1059098cd83a5fdf7c6414691a51fee70f9e390f70e9405d2ca"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "futures",
  "kameo",
@@ -7551,8 +7793,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_tokio"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e99c9fb549e3e421d06bbbd5b1fd5271ddd022d9e639577adf1e1accddb22d30"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -7563,6 +7804,7 @@ dependencies = [
 [[package]]
 name = "ts_netcheck"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "slice-underlay",
@@ -7579,8 +7821,7 @@ dependencies = [
 [[package]]
 name = "ts_netmon"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af7cdc990c1bc07cfbec12c409758d713ca6123f6b790854e76fc590267c6416"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -7607,8 +7848,7 @@ dependencies = [
 [[package]]
 name = "ts_netstack_smoltcp"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b60300e4923beea739d4314f3c9bd7ecdd81a7b9f2b0e45c9e876e7cfb38e24c"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "flume",
@@ -7623,8 +7863,7 @@ dependencies = [
 [[package]]
 name = "ts_nodecapability"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06698e70e73a332b0a7dddcb5d59a9939b82e623f1290acccec5fd0ba7982b8e"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "cfg-if",
  "serde",
@@ -7634,8 +7873,7 @@ dependencies = [
 [[package]]
 name = "ts_noise"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dd4827d3a4c2d9f5c1c82ed67114d727df5e264ada1eb8d9574fcf16f735606"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "aead 0.6.1",
  "blake2 0.11.0",
@@ -7651,8 +7889,7 @@ dependencies = [
 [[package]]
 name = "ts_packet"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbd35442b8dacb35f07cbeabf91592eb01defbfbd2cf825f7a36a5263b375efd"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "aead 0.6.1",
  "bytes",
@@ -7665,8 +7902,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cb577336770772b54102a4624814361d63b55420ad87dada54eaba01d8e27ac"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
@@ -7677,8 +7913,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_serde"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36b7f026e24cade9d747764cacc403e71a521b87102feb12aa6693d7be9f6d04"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "ipnet",
  "nom 8.0.0",
@@ -7691,8 +7926,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_state"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "257f25c49e95dabe7708026b8fdee32e4370ce6ba24f4c835d2dc7be81ba1c86"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
@@ -7701,8 +7935,7 @@ dependencies = [
 [[package]]
 name = "ts_peercapability"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae9039126d293daf783160f6d8500cd1c49caa83da3b4a0956fc247dc548f286"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "serde",
  "url",
@@ -7711,6 +7944,7 @@ dependencies = [
 [[package]]
 name = "ts_runtime"
 version = "0.8.1"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "bytes",
  "futures",
@@ -7754,14 +7988,12 @@ dependencies = [
 [[package]]
 name = "ts_time"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e8e726f8d7266776b5be6a6127d20168c4dac9772dbb0533367046edd77c1bc"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 
 [[package]]
 name = "ts_tls_util"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4465a06a0d2274b3e0cd17f55ffc30441af52a5b0f985fc4ea78302a368432cf"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -7773,8 +8005,7 @@ dependencies = [
 [[package]]
 name = "ts_transport"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d6221386ebee8b24c0e45a9313b6ffdb6030c3ba0eb04f85441f786b768a846"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "dyn-eq",
  "dyn-hash",
@@ -7788,8 +8019,7 @@ dependencies = [
 [[package]]
 name = "ts_tunnel"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79a6eb8014b0f844f8cbf701b1f6e2814830f3f13beb43204f2e01ac580705d9"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "aead 0.6.1",
  "aws-lc-rs",
@@ -7808,8 +8038,7 @@ dependencies = [
 [[package]]
 name = "ts_util"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2991a023019fd4dd106b630ab8f8030b5b00e2ff206e37711a8834ab0c7997b7"
+source = "git+https://github.com/Felixardian/tailscale-rs.git?rev=20e6c661e7694d49a12e97ae3bbc1d136a2d8bef#20e6c661e7694d49a12e97ae3bbc1d136a2d8bef"
 dependencies = [
  "futures-core",
  "heapless",
@@ -8133,6 +8362,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-root-certs"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8313,6 +8551,12 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "windows-link"
@@ -8653,10 +8897,28 @@ dependencies = [
  "der-parser 9.0.0",
  "lazy_static",
  "nom 7.1.3",
- "oid-registry",
+ "oid-registry 0.7.1",
  "ring",
  "rusticata-macros",
  "thiserror 1.0.69",
+ "time",
+]
+
+[[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs 0.7.2",
+ "aws-lc-rs",
+ "data-encoding",
+ "der-parser 10.0.0",
+ "lazy_static",
+ "nom 7.1.3",
+ "oid-registry 0.8.1",
+ "rusticata-macros",
+ "thiserror 2.0.21",
  "time",
 ]
 
@@ -8666,6 +8928,16 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
 dependencies = [
+ "time",
+]
+
+[[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec",
  "time",
 ]
 

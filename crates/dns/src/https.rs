@@ -94,6 +94,7 @@ impl DohRequest<'_> {
         send: h2::client::SendRequest<bytes::Bytes>,
         deadline: Deadline,
         headers_received: &AtomicBool,
+        strict_media: bool,
     ) -> Result<Message, H2Failure> {
         let Self {
             method,
@@ -144,6 +145,15 @@ impl DohRequest<'_> {
                     "dns: https status: {}",
                     response.status().as_u16()
                 ))));
+            }
+            if strict_media
+                && !response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(dns_media)
+            {
+                return Err(H2Failure::Stream(msg("dns: unexpected DoH media type")));
             }
             let mut body_stream = response.into_body();
             let mut raw = Vec::new();
@@ -478,7 +488,9 @@ impl DnsRouter {
         deadline: Deadline,
         received: &AtomicBool,
     ) -> Result<Message, H2Failure> {
-        let result = request.h2(session.0.send.clone(), deadline, received).await;
+        let result = request
+            .h2(session.0.send.clone(), deadline, received, false)
+            .await;
         // A local request, HTTP status, malformed DNS message or RST_STREAM
         // says nothing about other streams. Only evict the failed generation.
         if matches!(result, Err(H2Failure::Connection(_)))
@@ -785,7 +797,7 @@ impl DnsRouter {
             headers,
             body,
         }
-        .h2(send, deadline, &received)
+        .h2(send, deadline, &received, false)
         .await
         .map_err(H2Failure::into_core)
     }
@@ -799,6 +811,16 @@ impl DnsRouter {
         tls: &mut DohStream,
         request: &[u8],
         ctx: &QueryCtx<'_>,
+    ) -> Result<(Message, bool), CoreError> {
+        self.https_h1_exchange(tls, request, ctx, false).await
+    }
+
+    async fn https_h1_exchange(
+        self: &Arc<Self>,
+        tls: &mut DohStream,
+        request: &[u8],
+        ctx: &QueryCtx<'_>,
+        strict_media: bool,
     ) -> Result<(Message, bool), CoreError> {
         tls.write_all(request).await?;
         // Read the HTTP response by framing, not to EOF: DoH
@@ -850,6 +872,15 @@ impl DnsRouter {
                 head.lines().next().unwrap_or("")
             )));
         }
+        if strict_media
+            && !head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .any(|(key, value)| key.eq_ignore_ascii_case("content-type") && dns_media(value))
+        {
+            return Err(msg("dns: unexpected DoH media type"));
+        }
         let mut length = None;
         let mut chunked = false;
         let mut close = false;
@@ -891,6 +922,66 @@ impl DnsRouter {
             return Ok((Message::decode(&decode_chunked(body))?, reusable));
         }
         Ok((Message::decode(body)?, reusable))
+    }
+}
+
+fn dns_media(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/dns-message"))
+}
+
+impl DnsRouter {
+    /// One authenticated connection per query. Never put a netmap stream in a
+    /// global pool or retain it across endpoint and route changes.
+    pub(super) async fn tailscale_doh(
+        self: &Arc<Self>,
+        mut stream: DohStream,
+        alpn: Option<&str>,
+        host: &str,
+        path: &str,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let mut wire = query.clone();
+        wire.id = 0;
+        let body = wire.try_encode()?;
+        let reply = match alpn {
+            Some("h2") => {
+                let (send, connection) = h2::client::handshake(stream)
+                    .await
+                    .map_err(|_| msg("tailscale DNS: h2 handshake"))?;
+                let request = DohRequest {
+                    method: "POST",
+                    path,
+                    host,
+                    headers: &[],
+                    body: &body,
+                };
+                let deadline = ctx
+                    .deadline
+                    .unwrap_or_else(|| Deadline::now() + self.ctx_remaining(ctx));
+                let received = AtomicBool::new(false);
+                // Dropping the exchange cancels both the driver and the stream.
+                tokio::select! {
+                    biased;
+                    result=request.h2(send,deadline,&received,true)=>result.map_err(H2Failure::into_core)?,
+                    _=connection=>return Err(msg("tailscale DNS: h2 connection closed")),
+                }
+            }
+            Some("http/1.1") | None => {
+                let mut request=format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
+                request.extend_from_slice(&body);
+                self.https_h1_exchange(&mut stream, &request, ctx, true)
+                    .await?
+                    .0
+            }
+            _ => return Err(msg("tailscale DNS: unsupported DoH ALPN")),
+        };
+        let mut reply = check_doh_response(&wire, reply)?;
+        reply.id = query.id;
+        Ok(reply)
     }
 }
 

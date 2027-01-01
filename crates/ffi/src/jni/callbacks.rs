@@ -6,6 +6,7 @@ use super::*;
 
 pub(crate) struct JniCallbacks {
     pub(crate) vm: JavaVM,
+    pub(crate) storage: Option<keystore::Provider>,
     pub(crate) object: GlobalRef,
 }
 
@@ -458,38 +459,17 @@ unsafe fn jni_tailscale_crypto(
         return 1;
     }
     // SAFETY: caller buffer contract; empty inputs may be null.
-    let mut aad = if aad_len == 0 {
-        Vec::new()
+    let aad = if aad_len == 0 {
+        &[][..]
     } else {
-        unsafe { std::slice::from_raw_parts(aad, aad_len) }.to_vec()
+        unsafe { std::slice::from_raw_parts(aad, aad_len) }
     };
-    let mut input = if input_len == 0 {
-        Vec::new()
+    let input = if input_len == 0 {
+        &[][..]
     } else {
-        unsafe { std::slice::from_raw_parts(input, input_len) }.to_vec()
+        unsafe { std::slice::from_raw_parts(input, input_len) }
     };
-    let response = cb.with_env(|env, obj| {
-        let aad = env.byte_array_from_slice(&aad).ok()?;
-        let input = env.byte_array_from_slice(&input).ok()?;
-        let value = env
-            .call_method(
-                obj,
-                method,
-                "([B[B)[B",
-                &[JValue::Object(&aad), JValue::Object(&input)],
-            )
-            .ok()?;
-        let object = value.l().ok()?;
-        if object.is_null() {
-            return None;
-        }
-        env.convert_byte_array(&::jni::objects::JByteArray::from(object))
-            .ok()
-    });
-    // The copies may hold the plaintext record; scrub them
-    // whatever the host returned.
-    aad.fill(0);
-    input.fill(0);
+    let response = keystore::exchange(cb, method, aad, input);
     let Some(mut response) = response else {
         return 1;
     };

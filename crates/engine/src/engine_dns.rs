@@ -303,11 +303,19 @@ impl TailscaleDnsNodeAdapter {
             dns_resolvers: status.dns_resolvers,
             search_domains: status.search_domains,
             dns_routes: status.dns_routes,
+            dns_hosts: status.dns_hosts,
+            dns_bootstrap: status.dns_bootstrap,
         }
     }
 }
 
 impl adapter::TailscaleDnsNode for TailscaleDnsNodeAdapter {
+    fn dial_tcp(
+        &self,
+        dst: std::net::SocketAddr,
+    ) -> adapter::BoxFuture<'_, Result<BoxStream, CoreError>> {
+        Box::pin(self.0.dial_dns_resolver(dst))
+    }
     fn status<'a>(
         &'a self,
     ) -> adapter::BoxFuture<'a, Result<adapter::TailscaleDnsStatus, CoreError>> {

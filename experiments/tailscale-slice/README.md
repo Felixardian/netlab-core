@@ -7,8 +7,6 @@
 ```sh
 cargo test --offline --locked --test underlay
 cargo run --offline --locked --bin tailscale-slice -- --mock
-python3 -B upstream/check_forks.py
-python3 -B upstream/check_shutdown.py --verify-only
 ```
 
 
@@ -26,14 +24,10 @@ cargo test --offline --locked --bin tailscale-slice
 cargo test --offline --locked --test cli default_and_explicit_mock_use_the_in_memory_pair
 cargo build --offline --locked --release --bin tailscale-slice --example runtime
 target/release/tailscale-slice --mock
-python3 -B upstream/check_shutdown.py --repeat 50
-python3 -B upstream/check_forks.py
 ```
 
 - 默认模式与 `--mock` 通过内存栈校验 TCP 四元组、双向 4096 字节和两种 UDP 报文。5 秒超时，无 Device 或控制面连接。
-- `check_shutdown.py` 需要 Python 3.9+、Git 和四个经摘要校验的发布包。它只在临时副本中应用补丁、核对本地源文件和依赖树、注入测试。原版对照预期出现异常。位掩码 1、2、4 对应原版 Kameo 的 error.rs 第 186、308、305 行，8 为其他位置。
 - 候选版校验八种请求和关闭结果、转发时的原消息与回复通道、注册表复用和注销、总线与注册表和调度器的六种关闭顺序、32 轮并发请求与停止、32 次双线程运行时释放。累计计数跨越运行时析构，任何意外 panic 都使验证失败。
-- `check_forks.py` 在临时工作区选择三个 ts 包的库测试，锁文件保持只读。只移除未使用的开发依赖和未启用的监控特性依赖。该组含主动注入 panic 的反例，与零 panic 场景分开判定。
 
 ## 第 132 批 · 身份存储
 

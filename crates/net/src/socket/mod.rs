@@ -54,10 +54,11 @@ pub use listen::udp_df_enabled;
 #[allow(unused_imports)]
 use listen::*;
 pub use listen::{
-    apply_udp_socket_buffer, apply_udp_socket_buffer_to, bind_tcp_listener, bind_tcp_listener_str,
-    bind_tcp_listener_str_with_options, bind_udp, bind_udp_exact, bind_udp_exact_std,
-    bind_udp_listener, bind_udp_listener_host, bind_udp_listener_host_with_options, bind_udp_std,
-    protect_std_udp, udp_socket_buffers, UdpSocketBuffers, UDP_SOCKET_BUFFER_SIZE,
+    apply_udp_socket_buffer, apply_udp_socket_buffer_to, bind_peer_udp, bind_tcp_listener,
+    bind_tcp_listener_str, bind_tcp_listener_str_with_options, bind_udp, bind_udp_exact,
+    bind_udp_exact_std, bind_udp_listener, bind_udp_listener_host,
+    bind_udp_listener_host_with_options, bind_udp_std, protect_std_udp, udp_socket_buffers,
+    UdpSocketBuffers, UDP_SOCKET_BUFFER_SIZE,
 };
 mod tproxy;
 #[allow(unused_imports)]

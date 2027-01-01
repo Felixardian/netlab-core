@@ -177,7 +177,8 @@ pub fn packet_channel_from_fd_batched(
     let limit = netstack::tcp_engine::BufferProfile::platform_default()
         .params()
         .read_batch;
-    let reader = std::thread::spawn(move || {
+    let reader = std::thread::Builder::new().name("sb-tun-read".into());
+    let reader = reader.spawn(move || {
         // On Android the host may have only a single read batch in
         // flight. Publish up to half a batch before draining the rest
         // so the stack can process it concurrently with the fd reader.
@@ -269,6 +270,7 @@ pub fn packet_channel_from_fd_batched(
         // Dropping read_half closes the kernel's dup of the VPN
         // fd; the host closes its original separately.
     });
+    let reader = reader.map_err(|e| msg(format!("tun: spawn reader: {e}")))?;
     host.close_guard = Some(Box::new(WakeGuard {
         reader: reader.thread().clone(),
         write: wake_write,
@@ -279,7 +281,8 @@ pub fn packet_channel_from_fd_batched(
     // the guard wakes recv_many directly, even with live flow clones.
     // The closed flag is checked before processing any wake sentinel.
     let writer_closed = closed.clone();
-    std::thread::spawn(move || {
+    let writer = std::thread::Builder::new().name("sb-tun-write".into());
+    let writer = writer.spawn(move || {
         // Batch drain: one wakeup writes up to
         // one profile burst of queued packets, reordered
         // control-first (common::egress_schedule) so a pure ACK
@@ -336,6 +339,7 @@ pub fn packet_channel_from_fd_batched(
         // Dropping write_half closes the kernel's dup even
         // while sender clones live on in spawned tasks.
     });
+    writer.map_err(|e| msg(format!("tun: spawn writer: {e}")))?;
     Ok(host)
 }
 

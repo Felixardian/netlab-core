@@ -2535,6 +2535,15 @@ impl TcpEngine {
             .filter(|c| c.state != TcpState::Closed)
             .flat_map(|c| {
                 [
+                    // Expire these states even if no packets arrive and
+                    // the caller has no periodic maintenance to perform.
+                    match c.state {
+                        TcpState::TimeWait => Some(c.state_since_ms.saturating_add(TIME_WAIT_MS)),
+                        TcpState::FinWait2 => {
+                            Some(c.state_since_ms.saturating_add(FIN_WAIT2_TIMEOUT_MS))
+                        }
+                        _ => None,
+                    },
                     c.syn_deadline_ms,
                     // Match poll's eligibility. A completed persist byte
                     // may still have a backed-off deadline while its ACK
@@ -2895,6 +2904,25 @@ mod tests {
     /// Handshake; returns (engine, id, server_isn).
     fn established() -> (TcpEngine, ConnId, u32) {
         establish(engine())
+    }
+
+    #[test]
+    fn closing_states_supply_their_own_wakeup() {
+        for (state, ttl) in [
+            (TcpState::TimeWait, TIME_WAIT_MS),
+            (TcpState::FinWait2, FIN_WAIT2_TIMEOUT_MS),
+        ] {
+            let (mut tcp, id, _) = established();
+            let conn = tcp.conns.get_mut(&id).unwrap();
+            conn.state = state;
+            conn.state_since_ms = 73;
+            assert_eq!(tcp.next_deadline_ms(), Some(73 + ttl));
+            tcp.poll(72 + ttl);
+            assert_eq!(tcp.state(id), Some(state));
+            tcp.poll(73 + ttl);
+            assert!(tcp.state(id).is_none_or(|s| s == TcpState::Closed));
+            assert_eq!(tcp.next_deadline_ms(), None);
+        }
     }
 
     fn tun_established() -> (TcpEngine, ConnId, u32) {

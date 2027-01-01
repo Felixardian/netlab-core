@@ -204,6 +204,9 @@ fn tcp_flow_nat_rewrite_and_return_golden() {
         syn.clone(),
         flow_verdict(&port, Some(tracker.clone())),
     );
+    assert!(dispatcher
+        .next_sweep_delay()
+        .is_some_and(|d| d > Duration::from_secs(1) && d <= SWEEP_INTERVAL));
     assert!(matches!(outputs[0], DispatchOutput::Consumed));
     let written = port.written();
     assert_eq!(written.len(), 1);
@@ -1424,4 +1427,12 @@ fn batch135_ipv4_local_mtu() {
 #[test]
 fn batch135_ipv6_local_mtu() {
     local_fragment_flow(true)
+}
+
+#[test]
+fn idle_dispatcher_parks_and_pending_log_uses_short_gate() {
+    let (dispatcher, _rx) = dispatcher();
+    assert_eq!(dispatcher.next_sweep_delay(), None);
+    dispatcher.inner.lock().unwrap().exhausted_pending_log = true;
+    assert_eq!(dispatcher.next_sweep_delay(), Some(Duration::ZERO));
 }

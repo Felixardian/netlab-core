@@ -98,9 +98,8 @@ pub struct UrlTestState {
     pub(crate) selected_tcp: Mutex<Option<String>>,
     pub(crate) selected_udp: Mutex<Option<String>>,
     pub(crate) latencies: Mutex<HashMap<String, u16>>,
-    pub(crate) last_active: Mutex<Instant>,
+    pub(crate) clock: Arc<ProbeClock>,
     pub(crate) checking: AtomicBool,
-    pub(crate) loop_started: AtomicBool,
     /// A forced recheck (interface switch) requested while
     /// a recheck task is already running: the task reruns
     /// instead of the request dying on the checking
@@ -128,12 +127,111 @@ impl Drop for CheckingGuard<'_> {
     }
 }
 
-/// RAII reset for `loop_started`: a cancelled/panicked loop
-/// task must not latch the flag and suppress all future loops.
-pub(crate) struct LoopGuard<'a>(pub(crate) &'a AtomicBool);
-impl Drop for LoopGuard<'_> {
+/// Traffic touches and retirement use the same lock, so a dial racing
+/// the last tick either keeps that loop alive or starts the next one.
+pub(crate) struct ProbeClock {
+    demand: bool,
+    inner: Mutex<ProbeState>,
+}
+
+struct ProbeState {
+    active: Instant,
+    running: bool,
+    resume: bool,
+}
+
+impl ProbeClock {
+    pub(crate) fn new(demand: bool) -> Arc<Self> {
+        Arc::new(Self {
+            demand,
+            inner: Mutex::new(ProbeState {
+                active: Instant::now(),
+                running: false,
+                resume: false,
+            }),
+        })
+    }
+
+    pub(crate) fn touch(self: &Arc<Self>) -> Option<LoopGuard> {
+        let mut state = self.inner.lock().unwrap();
+        state.active = Instant::now();
+        if state.running {
+            return None;
+        }
+        state.running = true;
+        Some(LoopGuard {
+            clock: self.clone(),
+            resume: std::mem::take(&mut state.resume),
+            checked: None,
+            retired: false,
+        })
+    }
+}
+
+pub(crate) struct LoopGuard {
+    clock: Arc<ProbeClock>,
+    resume: bool,
+    checked: Option<Instant>,
+    retired: bool,
+}
+
+impl LoopGuard {
+    pub(crate) fn first_deadline(&self, interval: Duration) -> tokio::time::Instant {
+        // A cold group still waits one interval. Refresh a parked group
+        // asynchronously on renewed demand, with the usual freshness check.
+        tokio::time::Instant::now()
+            + if self.resume {
+                Duration::ZERO
+            } else {
+                interval
+            }
+    }
+
+    pub(crate) fn due(&mut self, now: Instant, idle_timeout: Duration) -> bool {
+        let mut state = self.clock.inner.lock().unwrap();
+        if now.saturating_duration_since(state.active) > idle_timeout
+            || (self.clock.demand && self.checked.is_some_and(|last| state.active <= last))
+        {
+            state.running = false;
+            state.resume = self.clock.demand;
+            self.retired = true;
+            return false;
+        }
+        self.checked = Some(now);
+        true
+    }
+}
+
+impl Drop for LoopGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        // Also release a task cancelled before its first poll.
+        if !self.retired {
+            self.clock.inner.lock().unwrap().running = false;
+        }
+    }
+}
+
+#[test]
+fn probe_clock_parks_only_implicit_schedules_and_restarts_once() {
+    let interval = Duration::from_secs(180);
+    let idle = Duration::from_secs(1800);
+    for demand in [false, true] {
+        let clock = ProbeClock::new(demand);
+        let mut first = clock.touch().unwrap();
+        assert!(!first.resume);
+        assert!(clock.touch().is_none());
+        let now = Instant::now();
+        assert!(first.due(now + interval, idle));
+        assert_eq!(first.due(now + interval * 2, idle), !demand);
+        if !demand {
+            assert!(!first.due(now + idle + interval, idle));
+        }
+        let next = clock.touch().unwrap();
+        assert_eq!(next.resume, demand);
+        drop(first);
+        assert!(clock.touch().is_none());
+        drop(next);
+        assert!(clock.touch().is_some());
     }
 }
 
@@ -189,9 +287,8 @@ impl UrlTestState {
             selected_tcp: Mutex::new(None),
             selected_udp: Mutex::new(None),
             latencies: Mutex::new(HashMap::new()),
-            last_active: Mutex::new(Instant::now()),
+            clock: ProbeClock::new(interval.is_none() && idle_timeout.is_none()),
             checking: AtomicBool::new(false),
-            loop_started: AtomicBool::new(false),
             recheck_pending: AtomicBool::new(false),
             checking_done: tokio::sync::Notify::new(),
         })
@@ -264,11 +361,9 @@ impl GroupManager {
     pub fn urltest_touch_groups(self: &Arc<Self>, chain: &[String]) {
         for tag in chain {
             if let Some(state) = self.urltest.get(tag) {
-                *state.last_active.lock().unwrap() = Instant::now();
                 self.urltest_ensure_loop(tag.clone(), state.clone());
             }
             if let Some(state) = self.loadbalance.get(tag) {
-                *state.last_active.lock().unwrap() = Instant::now();
                 self.loadbalance_ensure_loop(tag.clone(), state.clone());
             }
         }
@@ -288,10 +383,10 @@ impl GroupManager {
     /// interface-switch recheck.
     pub fn urltest_post_start(self: &Arc<Self>) {
         for state in self.urltest.values() {
-            *state.last_active.lock().unwrap() = Instant::now();
+            state.clock.inner.lock().unwrap().active = Instant::now();
         }
         for state in self.loadbalance.values() {
-            *state.last_active.lock().unwrap() = Instant::now();
+            state.clock.inner.lock().unwrap().active = Instant::now();
         }
     }
 
@@ -363,24 +458,17 @@ impl GroupManager {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        if state.loop_started.swap(true, Ordering::SeqCst) {
+        let Some(mut timer) = state.clock.touch() else {
             return;
-        }
+        };
         // Weak: the loop must not keep the manager (and
         // through it the engine assembly) alive (strong Arc
         // here formed a manager<->loop cycle that only
         // idle_timeout eventually broke).
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
-            let _loop_guard = LoopGuard(&state.loop_started);
-            // Ticker every interval, first check one interval
-            // after Touch (no startup/first-dial probe; see
-            // urltest_post_start deviation note); stop when
-            // idle beyond idle_timeout (loopCheck). Detail
-            // batch 6: deadline-anchored like the official
-            // time.Ticker — check duration no longer drifts
-            // the cadence, missed beats are skipped.
-            let mut deadline = tokio::time::Instant::now() + state.interval;
+            // Preserve the deadline-anchored cadence while active.
+            let mut deadline = timer.first_deadline(state.interval);
             loop {
                 tokio::time::sleep_until(deadline).await;
                 deadline = tokio::time::Instant::from_std(common::next_deadline(
@@ -388,7 +476,7 @@ impl GroupManager {
                     state.interval,
                     std::time::Instant::now(),
                 ));
-                if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
+                if !timer.due(Instant::now(), state.idle_timeout) {
                     return;
                 }
                 let Some(manager) = weak.upgrade() else {

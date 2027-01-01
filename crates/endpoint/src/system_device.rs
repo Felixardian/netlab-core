@@ -39,6 +39,8 @@ use tokio::sync::mpsc;
 pub struct SystemDeviceOptions {
     pub name: String,
     pub gso: bool,
+    /// Require a new device and a confirmed MTU for managed interfaces.
+    pub exclusive: bool,
 }
 
 impl SystemDeviceOptions {
@@ -49,6 +51,7 @@ impl SystemDeviceOptions {
         Self {
             name: name.to_string(),
             gso: gso.unwrap_or(true),
+            exclusive: false,
         }
     }
 
@@ -235,6 +238,9 @@ mod linux {
         let mut ifr = [0u8; 40];
         ifr[..requested.len()].copy_from_slice(requested.as_bytes());
         let mut flags: i16 = 0x0001 | 0x1000; // IFF_TUN | IFF_NO_PI
+        if options.exclusive {
+            flags |= i16::MIN; // IFF_TUN_EXCL: never adopt a pre-existing interface.
+        }
         if options.gso {
             flags |= 0x4000; // IFF_VNET_HDR
         }
@@ -256,7 +262,10 @@ mod linux {
         // Configure like sing-tun: MTU (best effort, EPERM
         // tolerated upstream), addresses (replace, so a
         // persistent device reuses cleanly), link up.
-        let _ = ip(&["link", "set", "dev", &name, "mtu", &mtu.to_string()]);
+        let mtu_result = ip(&["link", "set", "dev", &name, "mtu", &mtu.to_string()]);
+        if options.exclusive {
+            mtu_result?;
+        }
         for (addr, bits) in addresses {
             let prefix = format!("{addr}/{bits}");
             ip(&[

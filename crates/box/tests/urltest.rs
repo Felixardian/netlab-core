@@ -1329,6 +1329,33 @@ async fn dial_failure_deletes_history_and_reselects() {
     assert!(n > 0);
 }
 
+async fn counting_probe() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if buf[..n].starts_with(b"HEAD") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (addr, count)
+}
+
 /// A6: Touch is per-group (protocol/group/urltest.go
 /// DialContext/ListenPacket/AttachConnection Touch only
 /// their own group; PostStart starts no ticker and, by
@@ -1337,32 +1364,7 @@ async fn dial_failure_deletes_history_and_reselects() {
 /// group's idle_timeout from expiring.
 #[tokio::test]
 async fn touch_only_touches_dialed_group() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    async fn counting_probe() -> (SocketAddr, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let counter = count.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let counter = counter.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if buf[..n].starts_with(b"HEAD") {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                        .await;
-                });
-            }
-        });
-        (addr, count)
-    }
+    use std::sync::atomic::Ordering;
     let (probe1, count1) = counting_probe().await;
     let (probe2, count2) = counting_probe().await;
     let json = format!(
@@ -1415,4 +1417,36 @@ async fn touch_only_touches_dialed_group() {
         count2.load(Ordering::SeqCst)
     );
     engine.close_tasks();
+}
+
+// Run explicitly: the default 3 minute interval is part of this contract.
+#[tokio::test]
+#[ignore = "two real default probe intervals; run in the idle power audit"]
+async fn demand_probe_parks_then_refreshes_on_real_dial() {
+    use std::sync::atomic::Ordering;
+    let (probe, count) = counting_probe().await;
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["direct"],"url":"http://{probe}/"}},
+            {{"type":"direct","tag":"direct"}}],"route":{{"final":"auto"}}}}"#
+    );
+    let engine = engine(&json);
+    engine.start_inbounds().await.unwrap();
+    let target = singbox::Target {
+        host: "127.0.0.1".into(),
+        port: probe.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    drop(engine.dial(&target).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(170)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_secs(185)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    drop(engine.dial(&target).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
 }

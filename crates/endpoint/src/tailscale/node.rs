@@ -591,57 +591,44 @@ impl GoEndpoint {
             return Err(msg("tailscale sidecar session: bad callback token"));
         }
         let (read_half, write_half) = stream.into_split();
-        Ok(SidecarSession {
-            reader: tokio::io::BufReader::new(read_half),
-            writer: write_half,
-        })
+        Ok(SidecarSession::new(read_half, write_half))
     }
 }
 
-/// One framed session to the sidecar (SSH / taildrop send):
-/// newline-delimited JSON frames in both directions (see
-/// `crates/endpoint/tsnet-go/api.go`). Dropping the session closes
-/// the callback connection and aborts the sidecar session.
+/// Daemon JSON-lines session. Go uses a checked callback socket, native
+/// endpoints use bounded in-process pipes. Reader drop cancels native work.
 pub struct SidecarSession {
-    pub(super) reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
-    pub(super) writer: tokio::net::tcp::OwnedWriteHalf,
+    reader: tokio::io::BufReader<adapter::TailscaleSessionReader>,
+    writer: adapter::TailscaleSessionWriter,
 }
-
 impl SidecarSession {
-    pub async fn send_frame(&mut self, frame: &Value) -> Result<(), CoreError> {
-        let mut line = frame.to_string();
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
-        self.writer.flush().await?;
-        Ok(())
-    }
-
-    /// Next sidecar frame, or None at end of session.
-    pub async fn recv_frame(&mut self) -> Result<Option<Value>, CoreError> {
-        use tokio::io::AsyncBufReadExt;
-        let mut line = String::new();
-        let read = self.reader.read_line(&mut line).await?;
-        if read == 0 {
-            return Ok(None);
+    pub(super) fn new(
+        reader: impl tokio::io::AsyncRead + Send + 'static,
+        writer: impl tokio::io::AsyncWrite + Send + 'static,
+    ) -> Self {
+        Self {
+            reader: tokio::io::BufReader::new(Box::pin(reader)),
+            writer: Box::pin(writer),
         }
-        let value: Value = serde_json::from_str(line.trim_end())
-            .map_err(|e| msg(format!("tailscale sidecar frame: {e}")))?;
-        Ok(Some(value))
     }
-
-    /// Split for concurrent send/receive pumps.
+    pub async fn send_frame(&mut self, frame: &Value) -> Result<(), CoreError> {
+        write_session_frame(&mut self.writer, frame).await
+    }
+    pub async fn recv_frame(&mut self) -> Result<Option<Value>, CoreError> {
+        read_session_frame(&mut self.reader).await
+    }
     pub fn split(
         self,
     ) -> (
-        tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
-        tokio::net::tcp::OwnedWriteHalf,
+        tokio::io::BufReader<adapter::TailscaleSessionReader>,
+        adapter::TailscaleSessionWriter,
     ) {
         (self.reader, self.writer)
     }
 }
 
 pub async fn read_session_frame(
-    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
 ) -> Result<Option<Value>, CoreError> {
     use tokio::io::AsyncBufReadExt;
     let mut line = String::new();
@@ -655,7 +642,7 @@ pub async fn read_session_frame(
 }
 
 pub async fn write_session_frame(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     frame: &Value,
 ) -> Result<(), CoreError> {
     let mut line = frame.to_string();
@@ -688,12 +675,8 @@ impl adapter::Endpoint for TailscaleEndpoint {
 
 /// Derived exit-node endpoint (beta.5+ Tag Options,
 /// official protocol/tailscale/exit.go DeriveOutbound):
-/// shares the base tsnet node and carries the exit_node
-/// selection into every dial. The sidecar selects it
-/// only when it names the endpoint's configured exit
-/// node and errors explicitly otherwise (tsnet prefs are
-/// node-global; there is no per-dial exit node), so a
-/// mismatched selection never silently dials direct.
+/// shares the base node. Rust binds each selected socket before traffic
+/// starts. The Go adapter requires an exact match with tsnet global prefs.
 pub struct ExitNodeEndpoint {
     base: Arc<TailscaleEndpoint>,
     exit_node: String,

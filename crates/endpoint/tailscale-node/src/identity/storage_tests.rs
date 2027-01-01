@@ -423,3 +423,53 @@ fn rejects_broken_host_before_staging_a_replacement() {
     assert!(fs::read(primary(&f)).unwrap() == v1);
     assert!(!pending(&f).exists());
 }
+
+/// Host-injected absolute path (`.../tailscale-rust/<tag>`)
+/// whose parent does not exist yet: creation builds the
+/// ancestors level by level, ancestors are not mode-checked
+/// (app files dirs are not 0700 and may sit behind symlinks),
+/// and the leaf keeps 0700 + NOFOLLOW.
+#[test]
+fn absolute_path_creates_missing_ancestors_leaf_stays_private() {
+    let f = Fixture::new();
+    // Ancestor with a non-private mode is host territory.
+    let host = f.root.join("files");
+    fs::create_dir(&host).unwrap();
+    fs::set_permissions(&host, Permissions::from_mode(0o755)).unwrap();
+    let leaf = host.join("tailscale-rust").join("tag1");
+    let mut opts = options();
+    opts.state_dir = leaf.clone();
+    // Resume before creation: Missing, and nothing is made.
+    assert_eq!(opts.resume(&f.root, None).err(), Some(Error::Missing));
+    assert!(!host.join("tailscale-rust").exists());
+    // Create: ancestors and leaf appear; leaf is 0700.
+    let mut id = opts.create(&f.root, Some(provider())).unwrap();
+    let first = join(&mut id, None);
+    assert_eq!(fs::metadata(&leaf).unwrap().mode() & 0o7777, 0o700);
+    assert!(leaf.join("identity.sealed").exists());
+    drop(id);
+    // Resume through the same absolute path reuses it.
+    let mut resumed = opts.resume(&f.root, Some(provider())).unwrap();
+    compare(&first, &join(&mut resumed, None), true);
+    drop(resumed);
+    // A symlinked ancestor is followed (Android /data/user/0).
+    symlink(&host, f.root.join("link")).unwrap();
+    opts.state_dir = f.root.join("link").join("tailscale-rust").join("tag1");
+    drop(opts.resume(&f.root, Some(provider())).unwrap());
+    // But a symlinked leaf is still rejected, as is a leaf
+    // whose mode was loosened.
+    symlink(&leaf, host.join("leaf-link")).unwrap();
+    opts.state_dir = host.join("leaf-link");
+    assert_eq!(
+        opts.resume(&f.root, Some(provider())).err(),
+        Some(Error::UnsafePath)
+    );
+    fs::set_permissions(&leaf, Permissions::from_mode(0o755)).unwrap();
+    opts.state_dir = leaf.clone();
+    assert_eq!(
+        opts.resume(&f.root, Some(provider())).err(),
+        Some(Error::UnsafePath)
+    );
+    fs::set_permissions(&leaf, Permissions::from_mode(0o700)).unwrap();
+    drop(opts.resume(&f.root, Some(provider())).unwrap());
+}

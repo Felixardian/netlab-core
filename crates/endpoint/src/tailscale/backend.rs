@@ -7,7 +7,7 @@ pub const BACKEND_ENV: &str = "SING_BOX_TAILSCALE_BACKEND";
 enum Backend {
     Go(Arc<node::GoEndpoint>),
     #[cfg(feature = "with_tailscale")]
-    Rust(native::Native),
+    Rust(Box<native::Native>),
 }
 
 pub struct TailscaleEndpoint(Backend);
@@ -32,7 +32,7 @@ pub async fn start_endpoint(
         #[cfg(feature = "with_tailscale")]
         return native::Native::start(engine, tag, options, dialer)
             .await
-            .map(|n| Arc::new(TailscaleEndpoint(Backend::Rust(n))));
+            .map(|n| Arc::new(TailscaleEndpoint(Backend::Rust(Box::new(n)))));
     }
     node::start_go(engine, tag, options, dialer)
         .await
@@ -40,13 +40,6 @@ pub async fn start_endpoint(
 }
 
 impl TailscaleEndpoint {
-    fn go(&self, _feature: &str) -> Result<&node::GoEndpoint, CoreError> {
-        match &self.0 {
-            Backend::Go(go) => Ok(go),
-            #[cfg(feature = "with_tailscale")]
-            Backend::Rust(_) => Err(msg(format!("native Tailscale does not support {_feature}"))),
-        }
-    }
     pub fn tag(&self) -> &str {
         match &self.0 {
             Backend::Go(go) => go.tag(),
@@ -75,6 +68,15 @@ impl TailscaleEndpoint {
             Backend::Rust(n) => Ok(n.status()),
         }
     }
+    /// Only used by the encrypted netmap DNS transport.
+    pub async fn dial_dns_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        match &self.0 {
+            Backend::Go(go) => go.dial_tcp_exit(dst, None).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.dial_resolver(dst).await,
+        }
+    }
+
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
         self.dial_tcp_exit(dst, None).await
     }
@@ -100,10 +102,18 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
-        self.go("explicit UDP listeners")?.listen_udp(address).await
+        match &self.0 {
+            Backend::Go(go) => go.listen_udp(address).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.listen_udp(address).await,
+        }
     }
     pub async fn close_listener(&self, id: i64) -> Result<(), CoreError> {
-        self.go("explicit UDP listeners")?.close_listener(id).await
+        match &self.0 {
+            Backend::Go(go) => go.close_listener(id).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.close_listener(id).await,
+        }
     }
     pub async fn dns_exchange(
         &self,
@@ -117,13 +127,17 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
-        self.go("certificate provisioning")?.cert_pair(domain).await
+        match &self.0 {
+            Backend::Go(go) => go.cert_pair(domain).await,
+            #[cfg(feature = "with_tailscale")]
+            Backend::Rust(n) => n.cert_pair(domain).await,
+        }
     }
     pub fn set_keep_idle_connections(&self, keep: bool) {
         match &self.0 {
             Backend::Go(go) => go.set_keep_idle_connections(keep),
             #[cfg(feature = "with_tailscale")]
-            Backend::Rust(_) => {} // Always active. on_demand is rejected at startup.
+            Backend::Rust(n) => n.on_demand.set_keep_idle_connections(keep),
         }
     }
     pub async fn peers(&self) -> Result<TailscalePeers, CoreError> {
@@ -141,10 +155,22 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn ssh_session(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        self.go("SSH sessions")?.ssh_session(request).await
+        match &self.0 {
+            Backend::Go(go) => go.ssh_session(request).await,
+            #[cfg(all(feature = "with_tailscale", unix))]
+            Backend::Rust(n) => n.ssh_session(request).await,
+            #[cfg(all(feature = "with_tailscale", not(unix)))]
+            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        }
     }
     pub async fn taildrop_send(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        self.go("Taildrop")?.taildrop_send(request).await
+        match &self.0 {
+            Backend::Go(go) => go.taildrop_send(request).await,
+            #[cfg(all(feature = "with_tailscale", unix))]
+            Backend::Rust(n) => n.taildrop_send(request).await,
+            #[cfg(all(feature = "with_tailscale", not(unix)))]
+            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 mod crypto;
 mod format;
 mod store;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 pub use crypto::LocalCipher;
 pub use crypto::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 
@@ -19,6 +19,32 @@ use tailscale::{
 };
 use ts_control_serde::RegisterResponse;
 
+/// I/O failure detail that is safe to surface: the error
+/// kind and OS errno only, never a path or file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoDetail {
+    pub kind: std::io::ErrorKind,
+    pub errno: Option<i32>,
+}
+
+impl IoDetail {
+    pub fn from_errno(errno: i32) -> Self {
+        Self {
+            kind: std::io::Error::from_raw_os_error(errno).kind(),
+            errno: Some(errno),
+        }
+    }
+}
+
+impl From<&std::io::Error> for IoDetail {
+    fn from(error: &std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            errno: error.raw_os_error(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Busy,
@@ -31,7 +57,7 @@ pub enum Error {
     CryptoRequired,
     Crypto(CryptoError),
     Closed,
-    Io,
+    Io(IoDetail),
     NeedsAuthorization,
     WrongNode,
     Expired,
@@ -40,6 +66,51 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    #[cfg(unix)]
+    pub(crate) fn io_errno(errno: i32) -> Self {
+        Error::Io(IoDetail::from_errno(errno))
+    }
+}
+
+/// Readable, secret-free category text for start errors and
+/// logs. No paths, key material, or provider strings.
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Busy => f.write_str("identity storage is busy (another instance holds it)"),
+            Error::Exists => f.write_str("identity already exists"),
+            Error::Missing => f.write_str("no stored identity"),
+            Error::UnsafePath => {
+                f.write_str("identity storage path is unsafe (symlink, owner, or permissions)")
+            }
+            Error::InvalidState => f.write_str("stored identity is damaged or unreadable"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported identity format version {v}"),
+            Error::ProtectionMismatch => {
+                f.write_str("stored identity protection does not match the configured provider")
+            }
+            Error::CryptoRequired => {
+                f.write_str("persistent identity requires a host storage crypto provider")
+            }
+            Error::Crypto(e) => write!(f, "identity storage crypto failed ({e:?})"),
+            Error::Closed => f.write_str("identity is closed"),
+            Error::Io(detail) => match detail.errno {
+                Some(errno) => write!(
+                    f,
+                    "identity storage I/O error ({:?}, errno {errno})",
+                    detail.kind
+                ),
+                None => write!(f, "identity storage I/O error ({:?})", detail.kind),
+            },
+            Error::NeedsAuthorization => f.write_str("identity is not authorized yet"),
+            Error::WrongNode => f.write_str("control server returned a different node identity"),
+            Error::Expired => f.write_str("node key has expired"),
+            Error::Revoked => f.write_str("node identity has been revoked"),
+            Error::NotExpired => f.write_str("node key has not expired"),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +154,8 @@ pub struct StorageOptions {
 
 impl StorageOptions {
     /// Explicit enrollment. Without a provider desktop Unix writes **plaintext**.
-    /// On Android persistent storage always requires a host provider.
+    /// Android requires a provider (host pair or the JNI AndroidKeyStore bridge).
+    /// Windows defaults to current-user DPAPI under a trusted private base.
     pub fn create(&self, base: &Path, crypto: Option<Box<dyn StorageCrypto>>) -> Result<Identity> {
         self.open(base, crypto, true)
     }
@@ -124,7 +196,7 @@ impl StorageOptions {
 
 impl Identity {
     /// Compatibility API for hosts using the original encrypted format.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn create(path: &Path, material: &[u8; 32]) -> Result<Self> {
         StorageOptions {
             state_dir: path.into(),
@@ -133,7 +205,7 @@ impl Identity {
         .create(Path::new("."), Some(Box::new(LocalCipher::new(material))))
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn resume(path: &Path, material: &[u8; 32]) -> Result<Self> {
         StorageOptions {
             state_dir: path.into(),
@@ -168,7 +240,10 @@ impl Identity {
         if self.store.is_none() {
             Error::Closed
         } else {
-            Error::Io
+            Error::Io(IoDetail {
+                kind: std::io::ErrorKind::InvalidData,
+                errno: None,
+            })
         }
     }
 
@@ -333,5 +408,5 @@ impl Drop for Identity {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, unix, not(target_os = "android")))]
 mod tests;
