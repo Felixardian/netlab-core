@@ -93,11 +93,40 @@ tor-keymgr = { path = "vendor/tor-keymgr" }
 tor-key-forge = { path = "vendor/tor-key-forge" }
 tor-llcrypto = { path = "vendor/tor-llcrypto" }
 
-# One SDK graph, including the reviewed runtime, policy and underlay changes.
-ts_netcheck = { path = "experiments/tailscale-slice/forks/ts_netcheck-0.8.1" }
-ts_control = { path = "experiments/tailscale-slice/forks/ts_control-0.8.1" }
-tailscale = { path = "experiments/tailscale-slice/forks/tailscale-0.8.1" }
-ts_runtime = { path = "experiments/tailscale-slice/forks/ts_runtime-0.8.1" }
+# netlab-hooks fork of tailscale-rs, based on v0.8.1 (see NETLAB-HOOKS.md there).
+# Whole SDK graph at one rev: patching only hooked crates splits type identity.
+tailscale = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_array256 = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_bart = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_bart_packetfilter = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_bitset = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_capabilityversion = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_control = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_control_noise = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_control_serde = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_dataplane = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_derp = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_disco_protocol = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_dynbitset = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_http_util = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_keys = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_kv_store = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_kv_store_kameo = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_kv_store_tokio = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_netcheck = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_netmon = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_netstack_smoltcp = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_nodecapability = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_noise = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_packet = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_packetfilter = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_packetfilter_serde = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_packetfilter_state = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_peercapability = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_runtime = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_time = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_tls_util = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_transport = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_tunnel = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+ts_util = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
 kameo = { path = "experiments/tailscale-slice/forks/kameo-0.21.1" }
-ts_dataplane = { path = "experiments/tailscale-slice/forks/ts_dataplane-0.8.1" }
-ts_derp = { path = "experiments/tailscale-slice/forks/ts_derp-0.8.1" }
