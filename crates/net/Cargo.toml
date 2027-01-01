@@ -9,6 +9,7 @@ name = "net"
 path = "src/lib.rs"
 
 [dependencies]
+socket2 = "0.6"
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
 tokio = { workspace = true }

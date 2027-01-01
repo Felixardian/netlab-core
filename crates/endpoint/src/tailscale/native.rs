@@ -20,12 +20,15 @@ mod taildrop;
 mod cert;
 mod ingress;
 mod relay;
+mod system;
+mod transport;
 mod udp;
 
 use tokio_util::sync::CancellationToken;
 const UDP_IDLE: Duration = Duration::from_secs(300);
 
 struct Host {
+    transport: transport::Options,
     engine: Weak<dyn DialContext>,
     tag: String,
     resolver: Option<common::DomainResolver>,
@@ -34,6 +37,21 @@ struct Host {
 }
 
 impl sdk::Resolver for Host {
+    fn dial_derp<'a>(&'a self, target: sdk::DerpTarget<'a>) -> Option<sdk::DerpDial<'a>> {
+        if target.profile.is_none() && self.transport.derp.is_empty() {
+            return None;
+        }
+        Some(Box::pin(self.connect_derp(target)))
+    }
+
+    fn resolve_derp<'a>(&'a self, host: &'a str, _: u64) -> sdk::PeerIo<'a, Vec<IpAddr>> {
+        Box::pin(self.derp_ips(host))
+    }
+
+    fn bind_peer(&self, local: SocketAddr) -> Option<io::Result<sdk::PeerBinding>> {
+        self.peer_binding(local)
+    }
+
     fn dial_control<'a>(&'a self, host: &'a str, port: u16) -> Option<sdk::ControlDial<'a>> {
         let detour = self.detour.as_deref()?;
         Some(Box::pin(async move {
@@ -176,6 +194,8 @@ fn preflight(
     let mut errors = capability_problems(options, true);
     errors.extend(dialer_problems(dialer));
     relay::validate(options, &mut errors);
+    transport::validate(options, &mut errors);
+    system::validate(options, &mut errors);
     if options.ssh_server_enabled
         && !cfg!(all(
             unix,
@@ -263,7 +283,9 @@ pub(super) struct Native {
     node: Arc<Node>,
     certificates: cert::Manager,
     engine: Weak<dyn DialContext>,
-    listeners: udp::Listeners,
+    listeners: Arc<udp::Listeners>,
+    ingress: Arc<ingress::Ingress>,
+    inner_tcp: bool,
     pub(super) on_demand: Arc<OnDemandController>,
     stop: CancellationToken,
     refresh_lan: bool,
@@ -307,7 +329,20 @@ impl Native {
             return Err(msg("Tailscale control detour references itself"));
         }
         let (config, lan) = preflight(&options, &dialer, crypto.is_some())?;
-        if let Some(ref hop) = options.detour {
+        for hop in [
+            options.detour.as_ref(),
+            options.derp_dialer.as_ref().and_then(|d| d.detour.as_ref()),
+            options
+                .wireguard_dialer
+                .as_ref()
+                .and_then(|d| d.detour.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if hop == &tag {
+                return Err(msg("Tailscale dialer detour references itself"));
+            }
             engine.check_detour(hop)?;
         }
         #[cfg(unix)]
@@ -319,6 +354,7 @@ impl Native {
             ..policy
         };
         let host = Arc::new(Host {
+            transport: transport::Options::new(&options),
             engine: Arc::downgrade(&engine),
             tag: tag.clone(),
             resolver: options.domain_resolver.clone(),
@@ -333,7 +369,11 @@ impl Native {
         let network = Underlay::new(host.clone(), host);
         network.publish(1, sdk::NetworkEvent::Up)?;
         let relay = relay::Prepared::new(&options, network.clone())?;
-        let ingress = Arc::new(ingress::Ingress::default());
+        let listeners = Arc::new(udp::Listeners::default());
+        let stack = system::Config::new(&options);
+        let inner_tcp =
+            stack.options.system.is_some() || !options.tcp_congestion_control.is_empty();
+        let ingress = Arc::new(ingress::Ingress::new(stack, &listeners));
         let reserved = policy
             .advertisement
             .peer_api
@@ -341,6 +381,7 @@ impl Native {
             .chain(options.ssh_server_enabled.then_some(22))
             .collect::<Vec<_>>();
         let policy = LocalPolicy {
+            derp: transport::policy(&options),
             ingress: Some(ingress.clone()),
             relay: relay
                 .as_ref()
@@ -375,6 +416,7 @@ impl Native {
             let ingress = ingress.clone();
             let engine = engine_ref.clone();
             let tag = tag.clone();
+            let activity = Arc::downgrade(&on_demand);
             async move {
                 let local = session
                     .snapshot()
@@ -383,7 +425,17 @@ impl Native {
                     .ips;
                 #[cfg(unix)]
                 prepared.start(session, shutdown.clone()).await?;
-                ingress.start(engine, tag, local, reserved, idle.unwrap_or(UDP_IDLE))?;
+                ingress
+                    .start(
+                        engine,
+                        tag,
+                        local,
+                        reserved,
+                        idle.unwrap_or(UDP_IDLE),
+                        activity,
+                        shutdown.clone(),
+                    )
+                    .await?;
                 if let Some(relay) = relay {
                     relay.start(shutdown)
                 }
@@ -408,6 +460,7 @@ impl Native {
         let log_engine = engine_ref.clone();
         let log_tag = tag.clone();
         let controller = on_demand.clone();
+        let owner = ingress.clone();
         runtime::spawn_scoped(async move {
             let deferred = async {
                 if let Some(setup) = setup {
@@ -436,7 +489,7 @@ impl Native {
             };
             controller.close();
             shutdown.cancel();
-            ingress.stop();
+            owner.stop();
             if close {
                 session.close().await;
             }
@@ -490,7 +543,9 @@ impl Native {
             node,
             _stop: drop_tx,
             engine: engine_ref,
-            listeners: Default::default(),
+            listeners,
+            ingress,
+            inner_tcp,
             on_demand,
             stop,
             refresh_lan: options.exit_node_allow_lan_access || options.advertise_exit_node,
@@ -657,6 +712,15 @@ impl Native {
 
     pub async fn dial(&self, dst: SocketAddr, exit: Option<&str>) -> Result<BoxStream, CoreError> {
         let lease = self.lease().await?;
+        if self.inner_tcp {
+            let stream = timeout(self.dial_timeout, self.ingress.dial(&self.node, dst, exit))
+                .await
+                .map_err(|_| msg("native Tailscale TCP timeout"))??;
+            return Ok(Box::pin(crate::on_demand::LeaseStream {
+                inner: stream,
+                _lease: lease,
+            }));
+        }
         let (stream, route) = timeout(self.dial_timeout, async {
             match exit.filter(|e| !e.is_empty()) {
                 Some(id) => self.node.tcp_via(dst, id).await,
@@ -935,7 +999,7 @@ mod tests {
         assert!(sdk::validate(json, local_policy(Vec::new())).is_err());
     }
 
-    fn parse(json: &str) -> TailscaleOptions {
+    pub(super) fn parse(json: &str) -> TailscaleOptions {
         let opts = option::parse(json).unwrap();
         let common::EndpointKind::Tailscale(ts) = &opts.endpoints[0].kind else {
             panic!("endpoint kind")
@@ -988,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn ref1nd_congestion_is_parsed_but_unsupported_stacks_reject_it() {
+    fn ref1nd_congestion_selects_only_the_rust_backend() {
         for value in ["reno", "cubic", "bbr"] {
             let opts = parse(
                 &json!({"endpoints":[{"type":"tailscale","tcp_congestion_control":value}]})
@@ -996,7 +1060,7 @@ mod tests {
             );
             assert_eq!(opts.tcp_congestion_control, value);
             assert!(sidecar_config(&opts, None).is_err());
-            assert!(preflight(&opts, &Default::default(), false).is_err());
+            preflight(&opts, &Default::default(), true).unwrap();
         }
         for value in [json!(""), json!("other"), json!(true), Value::Null] {
             assert!(option::parse(
@@ -1012,6 +1076,7 @@ mod tests {
         let engine: Arc<dyn DialContext> = Arc::new(super::super::tests::StubEngine {});
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
+            transport: Default::default(),
             tag: "ts".into(),
             resolver: None,
             detour: Some("in-memory-hop".into()),
@@ -1067,6 +1132,7 @@ mod tests {
         let engine: Arc<dyn DialContext> = Arc::new(super::super::tests::StubEngine {});
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
+            transport: Default::default(),
             tag: "ts".into(),
             resolver: None,
             detour: opts.detour.clone(),
@@ -1089,7 +1155,7 @@ mod tests {
     async fn preflight_aggregates_before_any_io() {
         let opts = parse(
             r#"{"endpoints":[{"type":"tailscale","ephemeral":true,
-          "exit_node":"auto","advertise_exit_node":true,"on_demand":true,"system_interface":true,
+          "exit_node":"auto","advertise_exit_node":true,"on_demand":true,"system_interface":true,"system_interface_name":"invalid/name",
           "derp_region":1,"disable_control_derp_servers":true,"relay_server_port":41641,"listen_port":41641}]}"#,
         );
         let e = Native::start(

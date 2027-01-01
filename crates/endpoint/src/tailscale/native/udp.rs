@@ -93,6 +93,13 @@ impl State {
 }
 
 impl Listeners {
+    // Never hand a packet to the kernel while a bind is in progress.
+    pub(super) fn owns(&self, addr: SocketAddr) -> bool {
+        self.state.try_lock().map_or(true, |s| {
+            s.sockets.get(&addr).is_some_and(|s| s.strong_count() != 0)
+        })
+    }
+
     pub async fn ephemeral(
         &self,
         node: &Node,

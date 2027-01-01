@@ -1,6 +1,9 @@
 //! Native endpoint node. No live registration occurs on import,
 //! configuration, lookup, or in the offline test driver.
 mod config;
+mod derp;
+pub use derp::{DerpPolicy, DerpServer};
+pub use slice_underlay::{DerpDial, DerpTarget, PeerBinding, PeerIo, PeerTunnel, PeerUdp};
 mod map;
 mod services;
 pub use services::{Advertisement, ServicePeer};
@@ -40,6 +43,12 @@ pub use ts_runtime::policy::OverlayOutput;
 
 /// Optional second consumer, downstream of authenticated ingress filtering.
 pub trait Ingress: Send + Sync {
+    fn ready(&self, _output: OverlayOutput) {}
+    fn stack_output(&self, _packet: &[u8]) {}
+    fn wants_routes(&self) -> bool {
+        false
+    }
+    fn routes(&self, _local: Option<[IpAddr; 2]>, _routes: &[ipnet::IpNet]) {}
     fn consume(&self, packet: &[u8], reply: &OverlayOutput) -> bool;
 }
 
@@ -54,6 +63,7 @@ pub trait Relay: Send + Sync {
 /// LANs are supplied by the host. Group membership is indexed by stable ID.
 #[derive(Default)]
 pub struct LocalPolicy {
+    pub derp: DerpPolicy,
     pub advertisement: Advertisement,
     pub ingress: Option<Arc<dyn Ingress>>,
     pub relay: Option<Arc<dyn Relay>>,
@@ -759,6 +769,34 @@ impl Node {
         Err("exit TCP ports exhausted")
     }
 
+    /// Retired explicit exits must not capture a later ordinary SYN.
+    pub fn tcp_port_available(&self, local: SocketAddr) -> bool {
+        self.policy
+            .flows
+            .available(ts_packetfilter::IpProto::TCP, local)
+    }
+
+    /// Reserve a source before a host TCP engine can enqueue a SYN.
+    pub fn bind_exit_tcp(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        wanted: &str,
+    ) -> crate::Result<Option<FlowLease>> {
+        if !self.ready() {
+            return Err("not authorized");
+        }
+        if self.policy.specific(remote.ip()) {
+            return Ok(None);
+        }
+        let lease = self
+            .policy
+            .flows
+            .bind(wanted, ts_packetfilter::IpProto::TCP, local)?;
+        lease.permit(remote)?;
+        Ok(Some(lease))
+    }
+
     pub fn bind_exit_udp(&self, local: SocketAddr, wanted: &str) -> crate::Result<FlowLease> {
         if !self.ready() {
             return Err("not authorized");
@@ -768,7 +806,9 @@ impl Node {
             .bind(wanted, ts_packetfilter::IpProto::UDP, local)
     }
     pub fn udp_port_available(&self, local: SocketAddr) -> bool {
-        self.policy.flows.udp_available(local)
+        self.policy
+            .flows
+            .available(ts_packetfilter::IpProto::UDP, local)
     }
 
     /// Returns only local MagicDNS answers. No fallback resolver.

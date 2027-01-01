@@ -249,8 +249,18 @@ fn parse_nested_dialer(
     };
     let nested = obj_of(value, &format!("{what} {key}"))?;
     check_keys(nested, DIALER_KEYS, &format!("{what} {key}"))?;
+    let detour = get_ref(nested, "detour");
+    if nested
+        .get("detour")
+        .is_some_and(|v| !v.is_null() && !v.is_string())
+        && detour.is_none()
+    {
+        return Err(invalid(format!(
+            "{key}.detour must be an outbound reference"
+        )));
+    }
     Ok(Some(NestedDialerOptions {
-        detour: get_ref(nested, "detour").filter(|d| !d.is_empty()),
+        detour: detour.filter(|d| !d.is_empty()),
         domain_resolver: opt_resolver(nested)?,
         dialer: parse_dialer_options(nested, &format!("{what} {key}"))?,
     }))

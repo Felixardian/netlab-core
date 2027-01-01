@@ -418,17 +418,19 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     if let Some(final_tag) = &options.dns.final_server {
         check_dns_ref(final_tag, "dns final", problems);
     }
-    // Tailscale derp_dialer.domain_resolver is a DNS
-    // reference (protocol/tailscale/endpoint.go References).
     for endpoint in &options.endpoints {
-        if let EndpointKind::Tailscale(tailscale) = &endpoint.kind {
-            if let Some(tag) = tailscale
-                .derp_dialer
-                .as_ref()
-                .and_then(|d| d.domain_resolver.as_ref())
-                .and_then(|r| r.server_tag())
-            {
-                check_dns_ref(tag, "derp_dialer.domain_resolver", problems);
+        if let EndpointKind::Tailscale(ts) = &endpoint.kind {
+            for (key, dialer) in [
+                ("derp_dialer.domain_resolver", &ts.derp_dialer),
+                ("wireguard_dialer.domain_resolver", &ts.wireguard_dialer),
+            ] {
+                if let Some(tag) = dialer
+                    .as_ref()
+                    .and_then(|d| d.domain_resolver.as_ref())
+                    .and_then(|r| r.server_tag())
+                {
+                    check_dns_ref(tag, key, problems);
+                }
             }
         }
     }
