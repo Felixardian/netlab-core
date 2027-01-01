@@ -2,6 +2,9 @@
 //! configuration, lookup, or in the offline test driver.
 mod config;
 mod map;
+mod services;
+pub use services::{Advertisement, ServicePeer};
+pub use tailscale::netstack::{TcpListener as OverlayListener, TcpStream as OverlayStream};
 mod portmap_io;
 pub use crate::identity::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 pub use ipnet::IpNet;
@@ -34,6 +37,7 @@ use tokio::time::timeout;
 /// LANs are supplied by the host. Group membership is indexed by stable ID.
 #[derive(Default)]
 pub struct LocalPolicy {
+    pub advertisement: Advertisement,
     pub rules: Vec<AclRule>,
     pub lan: Vec<ipnet::IpNet>,
     pub groups: BTreeMap<String, Vec<String>>,

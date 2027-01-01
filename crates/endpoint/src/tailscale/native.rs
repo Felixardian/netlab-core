@@ -6,6 +6,17 @@ use native_ts::node::{self as sdk, LocalPolicy, Node, Peer, Underlay};
 use std::{io, sync::Weak, time::Instant};
 use tokio::{sync::oneshot, time::timeout};
 
+#[cfg(unix)]
+mod files;
+#[cfg(unix)]
+mod services;
+#[cfg(unix)]
+mod ssh_client;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+mod ssh_server;
+#[cfg(unix)]
+mod taildrop;
+
 struct Host {
     engine: Weak<dyn DialContext>,
     tag: String,
@@ -97,13 +108,18 @@ fn preflight(
     dialer: &common::DialerOptions,
     has_crypto: bool,
 ) -> Result<String, CoreError> {
-    let mut errors = capability_problems(options);
+    let mut errors = capability_problems(options, true);
     errors.extend(dialer_problems(dialer));
-    if options.ssh_server_enabled {
-        errors.push("ssh_server: native endpoint lacks tailssh policy support".into());
+    if options.ssh_server_enabled
+        && !cfg!(all(
+            unix,
+            not(any(target_os = "android", target_os = "ios"))
+        ))
+    {
+        errors.push("ssh_server requires a desktop Unix host with local accounts".into());
     }
-    if !options.taildrop_directory.is_empty() {
-        errors.push("taildrop_directory: native endpoint lacks PeerAPI inbox".into());
+    if !cfg!(unix) && !options.taildrop_directory.is_empty() {
+        errors.push("taildrop_directory requires Unix directory handles".into());
     }
     for (set, name) in [
         (!cfg!(unix), "host socket protection on this platform"),
@@ -180,6 +196,8 @@ pub(super) struct Native {
     idle: Option<Duration>,
     // Closing this sender also works if the endpoint drops outside a Tokio context.
     _stop: oneshot::Sender<()>,
+    #[cfg(unix)]
+    services: services::Owner,
 }
 
 impl Native {
@@ -194,6 +212,14 @@ impl Native {
         // one fails preflight explicitly.
         let crypto = host_crypto();
         let config = preflight(&options, &dialer, crypto.is_some())?;
+        #[cfg(unix)]
+        let prepared = services::Prepared::new(&options)?;
+        let policy = local_policy();
+        #[cfg(unix)]
+        let policy = LocalPolicy {
+            advertisement: prepared.advertisement(),
+            ..policy
+        };
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
             tag: tag.clone(),
@@ -206,22 +232,40 @@ impl Native {
         let network = Underlay::new(host.clone(), host);
         network.publish(1, sdk::NetworkEvent::Up)?;
         let node = Arc::new(
-            Node::start_with_crypto(&config, local_policy(), options.auth_key, network, crypto)
+            Node::start_with_crypto(&config, policy, options.auth_key, network, crypto)
                 .await
                 .map_err(|e| msg(format!("native Tailscale start failed: {e:?}")))?,
         );
+        #[cfg(unix)]
+        let services = match prepared.start(node.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                node.close().await;
+                return Err(e);
+            }
+        };
+        #[cfg(unix)]
+        let shutdown = services.stop.clone();
         let (stop, rx) = oneshot::channel();
         let session = node.clone();
         runtime::spawn_scoped(async move {
             tokio::select! {
-                _ = rx => { session.close().await; }
+                _ = rx => {
+                    #[cfg(unix)]
+                    shutdown.cancel();
+                    session.close().await;
+                }
                 _ = session.supervise() => {}
             }
+            #[cfg(unix)]
+            shutdown.cancel();
         });
         Ok(Self {
             tag,
             node,
             _stop: stop,
+            #[cfg(unix)]
+            services,
             dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
             idle: options
                 .udp_timeout
@@ -269,16 +313,25 @@ impl Native {
             exit_node: view.exit.as_ref() == Some(&p.id),
             exit_node_option: p.offers_exit,
             stable_id: p.id,
+            os: p.services.os,
+            user_id: p.services.user,
+            ssh_host_keys: p.services.keys,
+            peer_api_urls: p
+                .services
+                .api
+                .iter()
+                .map(|a| format!("http://{a}"))
+                .collect(),
+            can_receive_files: p.services.send_to,
             hostname: p.hostname,
             dns_name: p.name,
             ips: p.ips.to_vec(),
             node_key: p.key.iter().map(|b| format!("{b:02x}")).collect(),
             online: p.online,
-            ..Default::default()
         };
         Ok(TailscalePeers {
             state: "Running".into(),
-            can_share_files: false,
+            can_share_files: view.me.services.file_sharing && view.me.services.valid,
             self_peer: Some(convert(view.me)),
             peers: view.peers.into_iter().map(convert).collect(),
         })
@@ -522,14 +575,20 @@ mod tests {
         (**ts).clone()
     }
     #[test]
-    fn batch135_native_services_fail_before_start() {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    fn native_services_pass_preflight_without_relaxing_go_checks() {
         let opts = parse(
             r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":true,"taildrop_directory":"inbox"}]}"#,
         );
-        let err = preflight(&opts, &Default::default(), false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("ssh_server") && err.contains("taildrop_directory"));
+        preflight(&opts, &Default::default(), false).unwrap();
+        let opts = parse(
+            r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":{"enabled":true,"disable_pty":true,"disable_sftp":true,"disable_forwarding":true},"taildrop_directory":"inbox"}]}"#,
+        );
+        preflight(&opts, &Default::default(), false).unwrap();
+        let err = sidecar_config(&opts, None).unwrap_err().to_string();
+        for field in ["disable_pty", "disable_sftp", "disable_forwarding"] {
+            assert!(err.contains(field));
+        }
     }
 
     #[test]
@@ -663,3 +722,6 @@ mod tests {
         assert!(magic_response(&[], |_| None).is_err());
     }
 }
+
+#[cfg(all(test, unix))]
+mod service_tests;

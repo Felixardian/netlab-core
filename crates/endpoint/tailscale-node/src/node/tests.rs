@@ -718,3 +718,70 @@ async fn dns_view_preserves_omitted_deltas_and_clears_explicit_empty() {
     assert!(lab.policy.resolve("n2.lab.test").is_none());
     lab.stop().await;
 }
+
+#[tokio::test]
+async fn service_map_wire_advertisement_grants_and_revocation() {
+    use ts_runtime::policy::NodePolicy;
+    let mut lab = Lab::new(
+        BASE,
+        LocalPolicy {
+            advertisement: Advertisement {
+                peer_api: Some(4444),
+                ssh_keys: vec!["synthetic".into()],
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut host = ts_control_serde::HostInfo::default();
+    lab.policy.host_info(&mut host);
+    let host = serde_json::to_value(host).unwrap();
+    assert_eq!(host["sshHostKeys"][0], "synthetic");
+    assert_eq!(host["Services"][0]["Proto"], "peerapi4");
+    assert_eq!(host["Services"][1]["Proto"], "peerapi6");
+    let mut initial = full(vec![node(2, &[])]);
+    initial["Node"]["Key"] = lab.public.clone();
+    initial["Node"]["User"] = json!(7);
+    initial["Node"]["CapMap"] =
+        json!({"https://tailscale.com/cap/file-sharing":null,"https://tailscale.com/cap/ssh":null});
+    initial["SSHPolicy"] = json!({"rules":[]});
+    initial["Peers"][0]["Hostinfo"] = json!({"OS":"linux","sshHostKeys":["test-key"],"Services":[{"Proto":"peerapi4","Port":4444}]});
+    initial["Peers"][0]["User"] = json!(8);
+    let grant = json!({"PacketFilters":{"files":[{"SrcIPs":["100.64.0.2"],"CapGrant":[{"Dsts":["100.64.0.1/32"],"CapMap":{"https://tailscale.com/cap/file-send":null,"https://tailscale.com/cap/file-sharing-target":null}}]}]}});
+    let mut wire = Vec::new();
+    for map in [
+        initial,
+        grant,
+        json!({"PacketFilters":{"files":null},"SSHPolicy":{}}),
+        json!({"PeersRemoved":[2]}),
+    ] {
+        let encoded = serde_json::to_vec(&map).unwrap();
+        wire.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&encoded);
+    }
+    let policy = lab.policy.clone();
+    let stream = ts_control::client::map_stream_with(wire.as_slice(), |f, first| {
+        policy.observe_map(f, first)
+    });
+    futures_util::pin_mut!(stream);
+    for index in 0..4 {
+        lab.runtime
+            .apply(stream.next().await.unwrap())
+            .await
+            .unwrap();
+        let view = policy.snapshot().unwrap();
+        assert!(view.me.services.file_sharing && view.me.services.ssh);
+        if index == 3 {
+            assert!(view.peers.is_empty());
+            break;
+        }
+        let p = &view.peers[0].services;
+        assert_eq!(p.os, "linux");
+        assert_eq!(p.keys, ["test-key"]);
+        assert_eq!(p.api[0].to_string(), "100.64.0.2:4444");
+        assert_eq!(p.receive_from, index == 1);
+        assert_eq!(p.send_to, index == 1);
+        assert_eq!(view.ssh_policy.unwrap()["rules"].is_array(), index < 2);
+    }
+    lab.stop().await;
+}

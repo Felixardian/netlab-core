@@ -8,4 +8,4 @@ publish = false
 description = "Re-export shim: the underlay now lives in the Felixardian/tailscale-rs netlab-hooks fork"
 
 [dependencies]
-slice-underlay-fork = { package = "slice-underlay", git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+slice-underlay-fork = { package = "slice-underlay", git = "https://github.com/Felixardian/tailscale-rs.git", rev = "9378a63fc043c501968b0029b3b4f7327a061dfa" }

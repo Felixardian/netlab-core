@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "543e6d28f9f9a9651351783558b17a10547b7878" }
+slice-underlay = { git = "https://github.com/Felixardian/tailscale-rs.git", rev = "9378a63fc043c501968b0029b3b4f7327a061dfa" }
 netlab-acl = { path = "../../../experiments/acl" }
 netlab-endpoint-config = { path = "../../../experiments/endpoint-config" }
 netlab-exit-node = { path = "../../../experiments/exit-node" }
@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 ipnet = "2"
 ts_runtime = "=0.8.1"
 ts_transport = "=0.8.1"
+ts_packetfilter_serde = "=0.8.1"
 ts_packetfilter = "=0.8.1"
 
 tailscale = { version = "=0.8.1", default-features = false }
