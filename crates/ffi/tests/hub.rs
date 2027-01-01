@@ -147,9 +147,9 @@ fn hub_hello_and_protocol_errors() {
     // Advertised methods only: the 16 removed-processing
     // stubs dispatch but are not advertised (see
     // UNADVERTISED_REMOVED_METHODS). Hub-native additions
-    // include service.tailscaleStatus, service.stunTest
-    // and service.resetNetwork.
-    assert_eq!(methods.len(), 88, "{methods:?}");
+    // include service.tailscaleStatus, service.stunTest,
+    // service.resetNetwork and the nine remote.* methods.
+    assert_eq!(methods.len(), 97, "{methods:?}");
     for removed in [
         "config.describeModule",
         "service.mitmGenerateCa",
@@ -173,6 +173,9 @@ fn hub_hello_and_protocol_errors() {
         "ui.dnsCache",
         "ui.addConfigNodes",
         "warpTask.register",
+        "remote.connect",
+        "remote.snapshot",
+        "remote.disconnect",
         "events.watch",
         "tun.adoptFd",
         "core.freeString",

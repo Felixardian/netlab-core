@@ -56,6 +56,7 @@ pub mod cert_provider;
 mod command;
 pub mod host;
 pub mod manager;
+pub mod remote_client;
 pub mod service_runtime;
 pub mod services;
 pub mod ui;
