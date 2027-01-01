@@ -35,9 +35,8 @@ pub struct TailscaleServiceStatus {
     pub cert_domains: Vec<String>,
 }
 
-/// One framed sidecar session (SSH / taildrop send):
-/// JSON-line frames over the split halves, exactly
-/// the former endpoint SidecarSession wire shape.
+/// One framed node session (SSH / taildrop send):
+/// JSON-line frames over the split halves.
 pub type TailscaleSessionReader = Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 pub type TailscaleSessionWriter = Pin<Box<dyn tokio::io::AsyncWrite + Send>>;
 pub type TailscaleSession = (TailscaleSessionReader, TailscaleSessionWriter);
@@ -45,8 +44,8 @@ pub type TailscaleSession = (TailscaleSessionReader, TailscaleSessionWriter);
 /// Tailscale endpoint node as seen by the service
 /// domain. `request_json` is the daemon request
 /// object serialized; the engine parses it back for
-/// the sidecar call, preserving the former request
-/// contents and error strings.
+/// the node call, preserving the request contents and
+/// error strings.
 pub trait TailscaleServiceNode: Send + Sync {
     fn status<'a>(&'a self) -> BoxFuture<'a, Result<TailscaleServiceStatus, CoreError>>;
     fn cert_pair<'a>(

@@ -65,7 +65,7 @@ impl sdk::Resolver for Host {
             };
             let stream = timeout(
                 self.dial_timeout,
-                node::dial_control(
+                session::dial_control(
                     &*engine,
                     "tcp",
                     Some(detour),
@@ -191,7 +191,7 @@ fn preflight(
     } else {
         Vec::new()
     };
-    let mut errors = capability_problems(options, true);
+    let mut errors = capability_problems(options);
     errors.extend(dialer_problems(dialer));
     relay::validate(options, &mut errors);
     transport::validate(options, &mut errors);
@@ -1008,7 +1008,7 @@ mod tests {
     }
     #[test]
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-    fn native_services_pass_preflight_without_relaxing_go_checks() {
+    fn native_services_pass_preflight() {
         let opts = parse(
             r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":true,"taildrop_directory":"inbox"}]}"#,
         );
@@ -1017,10 +1017,6 @@ mod tests {
             r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":{"enabled":true,"disable_pty":true,"disable_sftp":true,"disable_forwarding":true},"taildrop_directory":"inbox"}]}"#,
         );
         preflight(&opts, &Default::default(), false).unwrap();
-        let err = sidecar_config(&opts, None).unwrap_err().to_string();
-        for field in ["disable_pty", "disable_sftp", "disable_forwarding"] {
-            assert!(err.contains(field));
-        }
     }
 
     #[test]
@@ -1040,10 +1036,6 @@ mod tests {
         let mut ts = parse(json);
         assert!(!ts.accept_routes && !ts.ephemeral);
         assert_eq!(ts.advertise_tags, ["tag:lab"]);
-        assert_eq!(
-            sidecar_config(&ts, None).unwrap()["state_directory"],
-            "tailscale"
-        );
         ts.ephemeral = true;
         ts.auth_key = "synthetic-only".to_owned();
         let (wire, _) = preflight(&ts, &Default::default(), false).unwrap();
@@ -1052,14 +1044,13 @@ mod tests {
     }
 
     #[test]
-    fn ref1nd_congestion_selects_only_the_rust_backend() {
+    fn ref1nd_congestion_values() {
         for value in ["reno", "cubic", "bbr"] {
             let opts = parse(
                 &json!({"endpoints":[{"type":"tailscale","tcp_congestion_control":value}]})
                     .to_string(),
             );
             assert_eq!(opts.tcp_congestion_control, value);
-            assert!(sidecar_config(&opts, None).is_err());
             preflight(&opts, &Default::default(), true).unwrap();
         }
         for value in [json!(""), json!("other"), json!(true), Value::Null] {

@@ -8,9 +8,9 @@
 // non-NXDOMAIN answer, restoring the original question;
 // split-DNS routes and (only with accept_default_resolvers)
 // the tailnet default resolvers are queried through the
-// endpoint; tailnet names go to MagicDNS. The sidecar
+// endpoint; tailnet names go to MagicDNS. The Rust node
 // exposes the netmap DNS config through endpoint status, so
-// selection happens here instead of inside a Go resolver:
+// selection happens here:
 // a name with no route and no accepted default resolvers is
 // an explicit error. With opt-in and no tailnet upstream the configured
 // kernel resolver handles public names. Never forward a MagicDNS miss.

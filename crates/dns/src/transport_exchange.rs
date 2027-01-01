@@ -112,7 +112,7 @@ impl DnsRouter {
             } => {
                 if type_name == "tailscale" {
                     // protocol/tailscale/dns_transport.go via
-                    // the tsnet sidecar endpoint.
+                    // the Rust Tailscale endpoint.
                     Box::pin(self.exchange_tailscale(
                         query,
                         endpoint.as_deref(),

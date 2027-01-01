@@ -29,92 +29,6 @@ pub struct TailscaleStatus {
     pub health: Vec<String>,
 }
 
-impl TailscaleStatus {
-    pub(super) fn from_json(value: &Value) -> TailscaleStatus {
-        let strings = |key: &str| -> Vec<String> {
-            value
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut dns_routes: Vec<(String, Vec<String>)> = value
-            .get("dns_routes")
-            .and_then(Value::as_object)
-            .map(|routes| {
-                routes
-                    .iter()
-                    .map(|(suffix, resolvers)| {
-                        (
-                            suffix.clone(),
-                            resolvers
-                                .as_array()
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Longest suffix first for split-DNS matching.
-        dns_routes.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
-        TailscaleStatus {
-            state: value
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            auth_url: value
-                .get("auth_url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            ips: strings("ips")
-                .iter()
-                .filter_map(|ip| ip.parse().ok())
-                .collect(),
-            dns_name: value
-                .get("dns_name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            magic_dns_suffix: value
-                .get("magic_dns_suffix")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            cert_domains: strings("cert_domains"),
-            dns_resolvers: strings("dns_resolvers"),
-            search_domains: strings("search_domains"),
-            dns_routes,
-            dns_hosts: Default::default(),
-            dns_bootstrap: Default::default(),
-            exit_node_applied: value
-                .get("exit_node_applied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            prefs_error: value
-                .get("prefs_error")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            health: strings("health"),
-        }
-    }
-}
-
 // ----------------------------------------------------------------
 // Peers (netmap view for api + DERP admission)
 // ----------------------------------------------------------------
@@ -152,74 +66,6 @@ pub struct TailscalePeer {
 }
 
 impl TailscalePeer {
-    pub(super) fn from_json(value: &Value) -> TailscalePeer {
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
-        let strings = |key: &str| -> Vec<String> {
-            value
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
-        TailscalePeer {
-            stable_id: text("stable_id"),
-            login_name: text("login_name"),
-            display_name: text("display_name"),
-            profile_pic_url: text("profile_pic_url"),
-            sharee_node: flag("sharee_node"),
-            expired: flag("expired"),
-            last_seen: value
-                .get("last_seen")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
-            key_expiry: value
-                .get("key_expiry")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
-            active: flag("active"),
-            rx_bytes: value
-                .get("rx_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            tx_bytes: value
-                .get("tx_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            tags: strings("tags"),
-            allowed_ips: strings("allowed_ips"),
-            derp_region: text("derp_region"),
-
-            node_key: text("node_key"),
-            hostname: text("hostname"),
-            dns_name: text("dns_name"),
-            os: text("os"),
-            user_id: value.get("user_id").and_then(Value::as_i64).unwrap_or(0),
-            ips: strings("ips")
-                .iter()
-                .filter_map(|ip| ip.parse().ok())
-                .collect(),
-            online: flag("online"),
-            exit_node: flag("exit_node"),
-            exit_node_option: flag("exit_node_option"),
-            peer_api_urls: strings("peer_api_urls"),
-            ssh_host_keys: strings("ssh_host_keys"),
-            can_receive_files: flag("can_receive_files"),
-        }
-    }
-
     pub fn node_key_bytes(&self) -> Option<[u8; 32]> {
         let bytes = hex_decode(&self.node_key)?;
         bytes.try_into().ok()
@@ -232,31 +78,6 @@ pub struct TailscalePeers {
     pub can_share_files: bool,
     pub self_peer: Option<TailscalePeer>,
     pub peers: Vec<TailscalePeer>,
-}
-
-impl TailscalePeers {
-    pub(super) fn from_json(value: &Value) -> TailscalePeers {
-        TailscalePeers {
-            state: value
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            can_share_files: value
-                .get("can_share_files")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            self_peer: value
-                .get("self")
-                .filter(|v| !v.is_null())
-                .map(TailscalePeer::from_json),
-            peers: value
-                .get("peers")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().map(TailscalePeer::from_json).collect())
-                .unwrap_or_default(),
-        }
-    }
 }
 
 pub(super) fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -278,9 +99,10 @@ pub(super) fn hex_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 // ----------------------------------------------------------------
-// Config mapping (option/tailscale.go -> sidecar JSON)
+// Config validation (option/tailscale.go)
 // ----------------------------------------------------------------
 
+#[cfg_attr(not(feature = "with_tailscale"), allow(dead_code))]
 pub(super) fn expand_env(value: &str) -> String {
     // os.ExpandEnv equivalent for $VAR and ${VAR}.
     let mut out = String::with_capacity(value.len());
@@ -321,50 +143,19 @@ pub(super) fn expand_env(value: &str) -> String {
     out
 }
 
-/// Map endpoint options to the sidecar start config, listing
-/// every unsupported/invalid field at once (official
+/// List every unsupported/invalid field at once (official
 /// NewEndpoint validation + explicit residuals).
-pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> Vec<String> {
+#[cfg_attr(not(feature = "with_tailscale"), allow(dead_code))]
+pub(super) fn capability_problems(options: &TailscaleOptions) -> Vec<String> {
     let mut problems = Vec::new();
-    if !native && !options.tcp_congestion_control.is_empty() {
-        problems.push(
-            "tcp_congestion_control: tsnet does not expose a per-endpoint congestion controller"
-                .to_string(),
-        );
-    }
-    if !native && options.system_interface {
-        problems.push(
-            "system_interface is unimplemented (the tsnet sidecar runs userspace-only; \
-             no system TUN interface is created)"
-                .to_string(),
-        );
-    }
-    if (!native || !options.system_interface) && !options.system_interface_name.is_empty() {
+    if !options.system_interface && !options.system_interface_name.is_empty() {
         problems.push("system_interface_name requires system_interface".into());
     }
-    if (!native || !options.system_interface) && options.system_interface_mtu != 0 {
+    if !options.system_interface && options.system_interface_mtu != 0 {
         problems.push("system_interface_mtu requires system_interface".into());
     }
-    if (!native || !options.system_interface) && options.system_interface_gso == Some(true) {
+    if !options.system_interface && options.system_interface_gso == Some(true) {
         problems.push("system_interface_gso requires system_interface".into());
-    }
-    if options.ssh_server_enabled && !native {
-        // SbTsnetSSH opens an outbound session. It cannot enforce
-        // tailssh host admission or the server-side restrictions.
-        let disabled = [
-            (options.ssh_disable_pty, "disable_pty"),
-            (options.ssh_disable_sftp, "disable_sftp"),
-            (options.ssh_disable_forwarding, "disable_forwarding"),
-        ]
-        .into_iter()
-        .filter_map(|(set, name)| set.then_some(name))
-        .collect::<Vec<_>>();
-        if !disabled.is_empty() {
-            problems.push(format!(
-                "tailscale.ssh_server: SSH server unavailable: tsnet cannot enforce {}",
-                disabled.join(", ")
-            ));
-        }
     }
     if !options.taildrop_directory.is_empty() {
         let path = expand_env(&options.taildrop_directory);
@@ -372,7 +163,7 @@ pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> V
             problems.push("taildrop_directory: empty or invalid expanded path".into());
         }
     }
-    // Shared NewEndpoint conflicts apply before selecting either backend.
+    // Official NewEndpoint conflicts.
     if options.derp_region != 0 {
         if !options.derp_servers.is_empty() {
             problems.push("`derp_region` conflicts with `derp_servers`".into());
@@ -412,51 +203,6 @@ pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> V
             problems.push("missing `server` in `derp_servers`".into());
         }
     }
-    if !native {
-        if options.derp_region != 0 {
-            problems.push(
-                "derp_region is unimplemented (the tsnet sidecar cannot select a home DERP \
-             region; netcheck picks it)"
-                    .into(),
-            );
-        }
-        if !options.derp_servers.is_empty() {
-            problems.push(
-                "derp_servers is unimplemented (the tsnet sidecar cannot install a custom \
-             DERP region; the control server DERP map is used)"
-                    .into(),
-            );
-        }
-        if options.disable_control_derp_servers {
-            problems.push(
-                "disable_control_derp_servers is unimplemented (the tsnet sidecar cannot \
-             suppress the control server DERP map)"
-                    .into(),
-            );
-        }
-        if options
-            .derp_dialer
-            .as_ref()
-            .is_some_and(|dialer| !dialer.is_empty())
-        {
-            problems.push(
-                "derp_dialer is unimplemented (the tsnet sidecar dials DERP traffic \
-             directly; SystemDial covers control-plane dials only)"
-                    .into(),
-            );
-        }
-        if options
-            .wireguard_dialer
-            .as_ref()
-            .is_some_and(|dialer| !dialer.is_empty())
-        {
-            problems.push(
-                "wireguard_dialer is unimplemented (the tsnet sidecar dials WireGuard \
-             peer traffic directly; SystemDial covers control-plane dials only)"
-                    .into(),
-            );
-        }
-    }
     for route in &options.advertise_routes {
         if route == "0.0.0.0/0" || route == "::/0" {
             problems.push(
@@ -477,46 +223,7 @@ pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> V
     problems
 }
 
-pub fn sidecar_config(
-    options: &TailscaleOptions,
-    system_dial: Option<(&str, &str)>,
-) -> Result<Value, CoreError> {
-    let problems = capability_problems(options, false);
-    if !problems.is_empty() {
-        return Err(msg(format!("tailscale endpoint: {}", problems.join("; "))));
-    }
-    // Official default state_directory is "tailscale"
-    // (protocol/tailscale/endpoint.go NewEndpoint).
-    let state_directory = if options.state_directory.is_empty() {
-        "tailscale".to_string()
-    } else {
-        expand_env(&options.state_directory)
-    };
-    let (callback, token) = system_dial.unwrap_or(("", ""));
-    Ok(json!({
-        "state_directory": state_directory,
-        "ssh_server": options.ssh_server_enabled,
-        "taildrop_directory": if options.taildrop_directory.is_empty() {
-            "Taildrop".to_owned()
-        } else {expand_env(&options.taildrop_directory)},
-        "auth_key": options.auth_key,
-        "control_url": options.control_url,
-        "hostname": options.hostname,
-        "ephemeral": options.ephemeral,
-        "accept_routes": options.accept_routes,
-        "exit_node": options.exit_node,
-        "exit_node_allow_lan_access": options.exit_node_allow_lan_access,
-        "advertise_routes": options.advertise_routes,
-        "advertise_exit_node": options.advertise_exit_node,
-        "advertise_tags": options.advertise_tags,
-        "listen_port": options.listen_port,
-        "relay_server_port": options.relay_server_port,
-        "relay_server_static_endpoints": options.relay_server_static_endpoints,
-        "system_dial_callback": callback,
-        "system_dial_token": token,
-    }))
-}
-
+#[cfg_attr(not(feature = "with_tailscale"), allow(dead_code))]
 pub(super) fn dialer_problems(dialer: &common::DialerOptions) -> Vec<String> {
     let mut problems = Vec::new();
     if dialer.bind_interface.is_some() {
@@ -547,46 +254,4 @@ pub(super) fn dialer_problems(dialer: &common::DialerOptions) -> Vec<String> {
         problems.push("fallback_network_type".into());
     }
     problems
-}
-
-pub(super) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    fn value(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some((byte - b'A') as u32),
-            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let padding = chunk.iter().filter(|&&b| b == b'=').count();
-        if padding > 2 {
-            return None;
-        }
-        let mut n: u32 = 0;
-        for &byte in chunk {
-            n = (n << 6) | if byte == b'=' { 0 } else { value(byte)? };
-        }
-        out.push((n >> 16) as u8);
-        if padding < 2 {
-            out.push((n >> 8) as u8);
-        }
-        if padding < 1 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
-}
-
-pub(super) fn new_token() -> String {
-    let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).expect("os rng");
-    raw.iter().map(|byte| format!("{byte:02x}")).collect()
 }

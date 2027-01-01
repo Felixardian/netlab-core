@@ -1253,8 +1253,8 @@ pub fn apply_endpoint_overrides(
 /// (clash.go ParseClashSubscription / sing_box.go).
 ///
 /// Deviation (explicit): SBR silently skips unknown Clash proxy
-/// types; here those (and Tailscale proxies, whose tsnet runtime
-/// is not ported) are skipped with a counted note instead of
+/// types; here those (and Tailscale proxies, which have no
+/// Clash-provider mapping) are skipped with a counted note instead of
 /// silently. Nodes of a known type that this kernel cannot
 /// build come back in `failed` (per-node update semantics,
 /// adapter/provider/update.go UpdateNodes: the old node with

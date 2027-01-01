@@ -46,7 +46,7 @@
 //!   challenge certificate is selected by pure acme-tls/1
 //!   ALPN offer (std_server.go), as upstream.
 //! - tailscale providers fetch pairs from the endpoint's
-//!   tsnet node ahead of handshakes (official GetCertificate
+//!   Rust node ahead of handshakes (official GetCertificate
 //!   fetches per SNI; the synchronous resolve hook here
 //!   cannot wait, so a handshake before the first fetch
 //!   fails explicitly and new cert domains land on refresh).
@@ -570,7 +570,7 @@ fn spawn_renewal(engine: std::sync::Weak<ServiceManager>, state: Arc<ProviderSta
 
 /// Tailscale certificate provider runtime
 /// (protocol/tailscale/certificate_provider.go): certificates
-/// come from the endpoint's tsnet node (LocalClient CertPair
+/// come from the endpoint's Rust node (LocalClient CertPair
 /// for the node's cert domains). Official GetCertificate
 /// fetches on demand per SNI with a one-minute budget; the
 /// transport resolve hook here is synchronous, so pairs are

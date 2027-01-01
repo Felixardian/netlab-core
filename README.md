@@ -58,9 +58,9 @@ the adapter traits.
   OpenVPN (static_key + TLS, client/server), OpenConnect CSTP
   + DTLS-PSK client, IKEv2 (PSK / certificate / EAP-MSCHAPv2 /
   EAP-TLS, client/server) endpoints on a generic own-engine
-  inner stack; Tailscale runs through a self-written Go
-  tsnet sidecar (`libsbtsnet`, dlopen at endpoint start; the
-  kernel never links Go — see `crates/endpoint/tsnet-go/`).
+  inner stack; Tailscale runs the in-tree Rust node
+  (`crates/endpoint/tailscale-node/`; the former Go tsnet
+  sidecar was removed, `SING_BOX_TAILSCALE_BACKEND=go` errors).
   Reference:
   `protocol/{wireguard,masque,openvpn,openconnect,ikev2,sstp,tailscale}/`.
 - `crates/engine` — route evaluation, DNS layer, providers, UDP NAT
@@ -199,7 +199,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | openconnect | done | anyconnect CSTP + DTLS 1.2 PSK data channel with CSTP fallback; legacy DTLS session-resumption, DTLS rekey, other flavors, token/CSD/HIP error |
 | ikev2-client / ikev2-server | done | PSK + X.509 cert AUTH + EAP-MSCHAPv2/EAP-TLS, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; peer-initiated Child/IKE rekey handled; MOBIKE/fragmentation/ADDKE error, local rekey not initiated (see endpoint doc) |
 | sstp-client / sstp-server | done | EAP-TLS unsupported, MPPE stateless-128 only; real server unverified |
-| tailscale | done (sidecar) | own Go tsnet sidecar dlopen'd at start (`crates/endpoint/tsnet-go/`); DERP five fields (derp_region/derp_servers/disable_control_derp_servers/derp_dialer/wireguard_dialer), system_interface, ssh_server/taildrop receive explicit start errors; real tailnet unverified |
+| tailscale | done (Rust node) | in-tree Rust node is the only backend (Go tsnet sidecar removed); DERP fields, Linux system_interface, ssh_server/Taildrop receive (desktop Unix; Android/iOS reject ssh_server) implemented in Rust; cross-node live verification pending |
 
 ### Services
 
@@ -377,10 +377,9 @@ deviation — nothing is silently accepted, narrowed, or
 faked. Reasons are technical/ecosystem, not TODOs that a
 config can work around:
 
-- Decisions / platform: tailscale sidecar limits (DERP
-  five fields, system_interface, ssh_server/taildrop
-  receive — see endpoint row; closing the DERP fields
-  would require forking the Tailscale stack, not done),
+- Decisions / platform: tailscale Rust-node limits
+  (ssh_server desktop Unix only, system_interface Linux
+  only — see endpoint row),
   tailscale certificate provider, bridge off Linux
   (darwin pf / Windows WinDivert / Android platform session
   not ported; Linux L3 backend done), `set_system_proxy`

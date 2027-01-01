@@ -132,7 +132,7 @@ impl Engine {
     /// Read-only Tailscale status snapshot for the host UI
     /// (hub `service.tailscaleStatus`). One entry per
     /// configured tailscale endpoint; an endpoint whose
-    /// tsnet node has not been built yet reports
+    /// Rust node has not been built yet reports
     /// `started: false` instead of being started by the
     /// poll. Fresh sidecar status/peers are used when the
     /// node exists, falling back to the cached status and
@@ -298,7 +298,7 @@ impl Engine {
 
     /// Concrete Tailscale node by tag, building and caching
     /// it on first use (derived exit-node endpoints share
-    /// the base tsnet node through this cache).
+    /// the base Rust node through this cache).
     pub(crate) async fn tailscale_base_node(
         self: &Arc<Self>,
         tag: &str,
@@ -947,7 +947,7 @@ impl tunnel::TunnelHost for Engine {
                             .iter()
                             .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
                             .collect();
-                        // tsnet netstack MTU (tailscale
+                        // Tailscale netstack MTU (tailscale
                         // DefaultMTU 1280).
                         let node: Arc<dyn adapter::Endpoint> = match exit_node {
                             Some(exit_node) => Arc::new(

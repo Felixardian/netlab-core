@@ -53,8 +53,8 @@ pub(crate) fn service_unimplemented(
                     "verify_client_endpoint: endpoint is not Tailscale: {endpoint_tag}"
                 )),
                 // Real tailscale endpoint: admission reads
-                // self + netmap peer node keys from the tsnet
-                // sidecar at connect time (official
+                // self + netmap peer node keys from the Rust
+                // node at connect time (official
                 // derp.Admission Sources / HasNodeKey).
                 Some(_) => {}
             }

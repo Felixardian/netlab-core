@@ -59,7 +59,7 @@ pub(crate) struct DerpState {
     /// verify_client_endpoint tags (official Admission
     /// Sources): resolved lazily per admission because
     /// services start before endpoints here; node keys come
-    /// from the endpoint's tsnet sidecar netmap view.
+    /// from the endpoint's Rust node netmap view.
     pub(crate) verify_endpoint_tags: Vec<String>,
     /// Remote peer key -> (mesh connection id, frame sender)
     /// (derpserver AddPacketForwarder).

@@ -1,3 +1,5 @@
+> 注：Go tsnet sidecar 已删除、Rust 节点为唯一后端（`SING_BOX_TAILSCALE_BACKEND=go` 明确报错）。下文第 135 批涉及 Go sidecar 的内容为历史记录，不再适用。
+
 # HANDOFF · 第 135 批 netlab-core
 
 ## 1. 当前总目标与验收标准
