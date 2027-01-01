@@ -1359,15 +1359,16 @@ impl GroupManager {
             .as_ref()
             .map(|splice| splice.diag_summary())
             .unwrap_or_default();
-        self.log_tagged(
-            common::LogLevel::Warn,
-            "outbound/urltest",
+        // DEBUG only: the batch caller already emits one WARN
+        // "urltest probe failed" line per failed member, so a
+        // WARN diag here doubles every failure in the log.
+        self.log_tagged_lazy(common::LogLevel::Debug, "outbound/urltest", || {
             format!(
                 "urltest probe diag {} attempt={attempt} {summary} {} {vision}",
                 member_descriptor(self, member),
                 marks.lock().unwrap().summary()
-            ),
-        );
+            )
+        });
     }
 
     /// common/urltest.URLTest (urltest.go:94-108): a
@@ -1701,8 +1702,10 @@ impl GroupManager {
             )
         });
         if total_ms >= 500 {
+            // DEBUG: a successful probe is not an event worth
+            // an INFO line per member per round.
             self.log_tagged(
-                common::LogLevel::Info,
+                common::LogLevel::Debug,
                 "outbound/urltest",
                 format!(
                     "urltest probe slow {} attempt={attempt} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
