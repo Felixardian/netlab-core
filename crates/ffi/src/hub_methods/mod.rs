@@ -28,6 +28,7 @@ mod events;
 mod finish;
 mod params;
 mod processing;
+mod remote;
 mod service;
 mod state;
 mod tun;
@@ -79,6 +80,15 @@ pub(crate) const METHODS: &[&str] = &[
     "httpTask.create",
     "httpTask.destroy",
     "httpTask.profileGet",
+    "remote.clear_logs",
+    "remote.close_all_connections",
+    "remote.close_connection",
+    "remote.connect",
+    "remote.disconnect",
+    "remote.select",
+    "remote.set_mode",
+    "remote.snapshot",
+    "remote.urltest",
     "ruleSetUpdateTask.close",
     "ruleSetUpdateTask.destroy",
     "ruleSetUpdateTask.join",
@@ -234,6 +244,15 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         "httpTask.create" => ui_tasks::http_task_create(params, ctx),
         "httpTask.destroy" => destroy_task(params, ctx, HandleKind::HttpTask),
         "httpTask.profileGet" => ui_tasks::http_task_profile_get(params, ctx),
+        "remote.clear_logs" => remote::remote_clear_logs(params, ctx),
+        "remote.close_all_connections" => remote::remote_close_all_connections(params, ctx),
+        "remote.close_connection" => remote::remote_close_connection(params, ctx),
+        "remote.connect" => remote::remote_connect(params, ctx),
+        "remote.disconnect" => remote::remote_disconnect(params, ctx),
+        "remote.select" => remote::remote_select(params, ctx),
+        "remote.set_mode" => remote::remote_set_mode(params, ctx),
+        "remote.snapshot" => remote::remote_snapshot(params, ctx),
+        "remote.urltest" => remote::remote_urltest(params, ctx),
         "ruleSetUpdateTask.close" => diagnostics::rule_set_update_task_close(params, ctx),
         "ruleSetUpdateTask.destroy" => destroy_task(params, ctx, HandleKind::RuleSetUpdateTask),
         "ruleSetUpdateTask.join" => diagnostics::rule_set_update_task_join(params, ctx),

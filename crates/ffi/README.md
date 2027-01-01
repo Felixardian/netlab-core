@@ -241,6 +241,15 @@ a working migration transform and stays advertised.
 | `httpTask.create` | `—` | {task} | `sbffi_ui_http_task_create` |
 | `httpTask.destroy` | `task` | {} | `sbffi_ui_http_task_destroy` |
 | `httpTask.profileGet` | `task, url, user_agent` | string (JSON text) | `sbffi_ui_http_task_profile_get` |
+| `remote.clear_logs` | `—` | {} | (hub-native) |
+| `remote.close_all_connections` | `—` | {} | (hub-native) |
+| `remote.close_connection` | `id` | {} | (hub-native) |
+| `remote.connect` | `url, secret?` | snapshot object | (hub-native) |
+| `remote.disconnect` | `—` | {} | (hub-native) |
+| `remote.select` | `group, outbound` | {} | (hub-native) |
+| `remote.set_mode` | `mode` | {} | (hub-native) |
+| `remote.snapshot` | `—` | snapshot object | (hub-native) |
+| `remote.urltest` | `group` | {} | (hub-native) |
 | `ruleSetUpdateTask.close` | `task` | {} | `sbffi_ui_rule_set_update_task_close` |
 | `ruleSetUpdateTask.destroy` | `task` | {} | `sbffi_ui_rule_set_update_task_destroy` |
 | `ruleSetUpdateTask.join` | `task` | {} | `sbffi_ui_rule_set_update_task_join` |
