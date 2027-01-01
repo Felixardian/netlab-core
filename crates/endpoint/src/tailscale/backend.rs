@@ -141,10 +141,22 @@ impl TailscaleEndpoint {
         }
     }
     pub async fn ssh_session(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        self.go("SSH sessions")?.ssh_session(request).await
+        match &self.0 {
+            Backend::Go(go) => go.ssh_session(request).await,
+            #[cfg(all(feature = "with_tailscale", unix))]
+            Backend::Rust(n) => n.ssh_session(request),
+            #[cfg(all(feature = "with_tailscale", not(unix)))]
+            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        }
     }
     pub async fn taildrop_send(&self, request: Value) -> Result<SidecarSession, CoreError> {
-        self.go("Taildrop")?.taildrop_send(request).await
+        match &self.0 {
+            Backend::Go(go) => go.taildrop_send(request).await,
+            #[cfg(all(feature = "with_tailscale", unix))]
+            Backend::Rust(n) => n.taildrop_send(request),
+            #[cfg(all(feature = "with_tailscale", not(unix)))]
+            Backend::Rust(_) => Err(msg("native Tailscale needs Unix socket protection")),
+        }
     }
 }
 

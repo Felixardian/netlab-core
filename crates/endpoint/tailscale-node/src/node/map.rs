@@ -1,5 +1,8 @@
 //! Publish one immutable set of decisions per committed peer view.
-use super::LocalPolicy;
+use super::{
+    LocalPolicy,
+    services::{ServiceMap, ServicePeer},
+};
 use netlab_acl::{self as acl, AclDecision, AclQuery};
 use netlab_endpoint_config::{ExitMode, NormalizedConfig};
 use netlab_exit_node::{self as exit, ExitCandidate, ExitConfig, ExitDecision};
@@ -20,6 +23,10 @@ use ts_transport::PeerId;
 
 #[derive(Clone)]
 pub struct Peer {
+    pub services: ServicePeer,
+    pub(super) number: i64,
+    pub(super) expiry: Option<jiff::Timestamp>,
+    pub(super) caps: BTreeMap<String, Vec<String>>,
     pub id: String,
     pub hostname: String,
     pub name: String,
@@ -32,6 +39,10 @@ pub struct Peer {
 impl Peer {
     fn from_node(n: &Node) -> Self {
         Self {
+            number: n.id,
+            expiry: n.node_key_expiry,
+            caps: n.node_capabilities.clone(),
+            services: Default::default(),
             id: n.stable_id.0.clone(),
             hostname: n.hostname.clone(),
             name: n.fqdn(false),
@@ -44,6 +55,7 @@ impl Peer {
 }
 
 pub struct Snapshot {
+    pub ssh_policy: Option<std::sync::Arc<serde_json::Value>>,
     pub me: Peer,
     pub suffix: String,
     pub peers: Vec<Peer>,
@@ -91,6 +103,7 @@ impl Tables {
 pub(super) struct Policy {
     start: Instant,
     listen: u16,
+    services: RwLock<ServiceMap>,
     dns: RwLock<Option<ts_control::DnsView>>,
     expected: tailscale::keys::NodePublicKey,
     local: LocalPolicy,
@@ -144,6 +157,7 @@ impl Policy {
         };
         Self {
             start: Instant::now(),
+            services: RwLock::default(),
             dns: RwLock::default(),
             listen: config.listen_port,
             expected,
@@ -205,10 +219,22 @@ impl Policy {
                 search: vec![local.suffix.clone()],
                 ..Default::default()
             });
+        let services = self.services.read().ok()?;
+        let mut me = local.me.clone();
+        services.attach(&mut me, None);
+        let mut peers = view.peers.clone();
+        for peer in &mut peers {
+            services.attach(peer, Some(&me));
+            peer.services
+                .api
+                .retain(|a| view.route(a.ip()) == Some(&peer.id));
+            peer.services.send_to &= !peer.services.api.is_empty();
+        }
         Some(Snapshot {
-            me: local.me.clone(),
+            ssh_policy: services.ssh_policy.clone(),
+            me,
             suffix: local.suffix.clone(),
-            peers: view.peers.clone(),
+            peers,
             exit: view.exit.as_ref()?.active.clone(),
             dns,
         })
@@ -516,6 +542,14 @@ impl Policy {
 }
 
 impl NodePolicy for Policy {
+    fn host_info<'a>(&'a self, host: &mut ts_control_serde::HostInfo<'a>) {
+        self.local.advertisement.apply(host);
+    }
+    fn observe_map(&self, frame: &ts_control_serde::MapResponse<'_>, first: bool) {
+        if let Ok(mut services) = self.services.write() {
+            services.update(frame, first);
+        }
+    }
     fn listen_port(&self) -> u16 {
         self.listen
     }

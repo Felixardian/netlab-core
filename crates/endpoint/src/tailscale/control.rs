@@ -278,7 +278,7 @@ pub(super) fn expand_env(value: &str) -> String {
 /// Map endpoint options to the sidecar start config, listing
 /// every unsupported/invalid field at once (official
 /// NewEndpoint validation + explicit residuals).
-pub(super) fn capability_problems(options: &TailscaleOptions) -> Vec<String> {
+pub(super) fn capability_problems(options: &TailscaleOptions, native: bool) -> Vec<String> {
     let mut problems = Vec::new();
     if !options.tcp_congestion_control.is_empty() {
         problems.push("tcp_congestion_control: neither tsnet nor the native stack exposes a per-endpoint congestion controller".to_string());
@@ -299,7 +299,7 @@ pub(super) fn capability_problems(options: &TailscaleOptions) -> Vec<String> {
     if options.system_interface_gso == Some(true) {
         problems.push("system_interface_gso requires system_interface".into());
     }
-    if options.ssh_server_enabled {
+    if options.ssh_server_enabled && !native {
         // SbTsnetSSH opens an outbound session. It cannot enforce
         // tailssh host admission or the server-side restrictions.
         let disabled = [
@@ -446,7 +446,7 @@ pub fn sidecar_config(
     options: &TailscaleOptions,
     system_dial: Option<(&str, &str)>,
 ) -> Result<Value, CoreError> {
-    let problems = capability_problems(options);
+    let problems = capability_problems(options, false);
     if !problems.is_empty() {
         return Err(msg(format!("tailscale endpoint: {}", problems.join("; "))));
     }
