@@ -119,6 +119,47 @@ pub fn socket_protector() -> Option<SocketProtector> {
     protector_slot().lock().unwrap().clone()
 }
 
+/// Host callback: authenticated-encrypt (`seal = true`) or
+/// decrypt (`seal = false`) one Tailscale identity record
+/// under the given AAD. On Android the host keeps the key in
+/// its platform keystore, so protected material never enters
+/// the kernel store; the ffi layer installs this on service
+/// start and clears it on stop, like the socket protector.
+/// Errors must not carry the input bytes.
+pub type HostStorageCrypto = Arc<dyn Fn(bool, &[u8], &[u8]) -> io::Result<Vec<u8>> + Send + Sync>;
+
+fn storage_crypto_slot() -> &'static Mutex<Option<HostStorageCrypto>> {
+    static SLOT: OnceLock<Mutex<Option<HostStorageCrypto>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or clear, with `None`) the process-wide host
+/// storage crypto provider.
+pub fn set_host_storage_crypto(crypto: Option<HostStorageCrypto>) {
+    *storage_crypto_slot().lock().unwrap() = crypto;
+}
+
+/// Clear the storage crypto slot only if it still holds
+/// `crypto` (the exact `Arc` this owner installed), so a
+/// stopping service cannot clear a newer service's provider.
+/// Returns whether the slot was cleared.
+pub fn clear_host_storage_crypto_if(crypto: &HostStorageCrypto) -> bool {
+    let mut slot = storage_crypto_slot().lock().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, crypto))
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn host_storage_crypto() -> Option<HostStorageCrypto> {
+    storage_crypto_slot().lock().unwrap().clone()
+}
+
 /// Host-reported VPN lifecycle (R5 fail-closed gate, see module
 /// docs). `Unmanaged` is the default: no host has reported a
 /// lifecycle, legacy protector behaviour applies.
@@ -1087,6 +1128,30 @@ fn detect_default_interface() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// Process-wide storage crypto registry: set/get, and
+    /// clear_if only clears the exact installed `Arc`.
+    #[test]
+    fn host_storage_crypto_registry_set_and_clear_if() {
+        let crypto: HostStorageCrypto = Arc::new(|seal, aad, input| {
+            let mut out = input.to_vec();
+            out.extend_from_slice(aad);
+            if seal {
+                out.push(1);
+            }
+            Ok(out)
+        });
+        let other: HostStorageCrypto = Arc::new(|_, _, _| Ok(Vec::new()));
+        set_host_storage_crypto(Some(crypto.clone()));
+        let installed = host_storage_crypto().expect("installed");
+        assert!(Arc::ptr_eq(&installed, &crypto));
+        assert_eq!(installed(true, b"aad", b"in").unwrap(), b"inaad\x01");
+        assert!(!clear_host_storage_crypto_if(&other));
+        assert!(host_storage_crypto().is_some());
+        assert!(clear_host_storage_crypto_if(&crypto));
+        assert!(host_storage_crypto().is_none());
+        set_host_storage_crypto(None);
+    }
 
     /// Process-wide registry: this is the only test touching it,
     /// and it restores the defaults at the end.

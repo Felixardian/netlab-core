@@ -261,6 +261,8 @@ fn mock_callbacks(host: &Arc<MockHost>) -> SbPlatformCallbacks {
         local_dns_raw: Some(mock_local_dns_raw),
         local_dns_exchange: None,
         local_dns_lookup: Some(mock_local_dns_lookup),
+        tailscale_seal: None,
+        tailscale_open: None,
     }
 }
 
@@ -681,7 +683,7 @@ fn ffi_unimplemented_is_explicit() {
     let result = call_void(|err| unsafe { sbffi_unimplemented(feature.as_ptr(), err) });
     assert_eq!(result.code, SBFFI_ERROR);
     assert!(result.err.unwrap().contains("not implemented"));
-    assert_eq!(sbffi_abi_version(), 3);
+    assert_eq!(sbffi_abi_version(), 4);
     let version = unsafe { CStr::from_ptr(sbffi_version()) }
         .to_string_lossy()
         .to_string();

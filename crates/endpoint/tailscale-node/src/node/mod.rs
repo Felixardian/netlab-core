@@ -3,6 +3,7 @@
 mod config;
 mod map;
 mod portmap_io;
+pub use crate::identity::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 pub use ipnet::IpNet;
 pub use map::{Peer, Snapshot};
 pub use netlab_acl::{AclAction, AclRule};
@@ -51,7 +52,66 @@ pub enum StartError {
 
 /// Validates the same JSON and capability subset used by start, without I/O.
 pub fn validate(json: &str, local: LocalPolicy) -> Result<(), Vec<ConfigError>> {
-    Prepared::parse(json, local, false).map(drop)
+    validate_with_crypto(json, local, false)
+}
+
+/// [`validate`] for a host that will supply a storage crypto
+/// provider at start: Android persistent identities are then
+/// accepted instead of rejected for lack of a provider.
+pub fn validate_with_crypto(
+    json: &str,
+    local: LocalPolicy,
+    has_crypto: bool,
+) -> Result<(), Vec<ConfigError>> {
+    Prepared::parse(json, local, false, has_crypto).map(drop)
+}
+
+/// Cloneable handle so one provider can serve the resume
+/// attempt and, only on `Missing`, the create attempt.
+#[cfg(unix)]
+struct SharedCrypto(Arc<dyn StorageCrypto>);
+
+#[cfg(unix)]
+impl StorageCrypto for SharedCrypto {
+    fn seal(&self, aad: &[u8], clear: &[u8]) -> CryptoResult<Vec<u8>> {
+        self.0.seal(aad, clear)
+    }
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> CryptoResult<Zeroizing<Vec<u8>>> {
+        self.0.open(aad, sealed)
+    }
+    fn open_v1(&self, aad: &[u8], sealed: &[u8]) -> CryptoResult<Zeroizing<Vec<u8>>> {
+        self.0.open_v1(aad, sealed)
+    }
+}
+
+/// Open the identity, returning whether the enrollment
+/// credential should still be presented to the control
+/// server. Resume wins: a config that keeps its `auth_key`
+/// across restarts must reuse the enrolled identity instead
+/// of failing with `Exists` or re-registering. Only a
+/// genuinely missing identity falls through to creation
+/// (with enrollment); busy/unsafe/crypto failures are
+/// terminal, never a reason to enroll over the top.
+/// Ephemeral identities are always fresh and always enroll.
+#[cfg(unix)]
+fn open_identity(
+    options: &crate::identity::StorageOptions,
+    base: &std::path::Path,
+    crypto: Option<Arc<dyn StorageCrypto>>,
+    enrolled: bool,
+) -> crate::identity::Result<(crate::identity::Identity, bool)> {
+    use crate::identity::Error;
+    let boxed = |crypto: Option<Arc<dyn StorageCrypto>>| {
+        crypto.map(|provider| Box::new(SharedCrypto(provider)) as Box<dyn StorageCrypto>)
+    };
+    if options.ephemeral {
+        return Ok((options.resume(base, boxed(crypto))?, enrolled));
+    }
+    match options.resume(base, boxed(crypto.clone())) {
+        Ok(identity) => Ok((identity, false)),
+        Err(Error::Missing) if enrolled => Ok((options.create(base, boxed(crypto))?, true)),
+        Err(error) => Err(error),
+    }
 }
 
 pub struct Node {
@@ -73,31 +133,45 @@ impl Node {
         enrollment: String,
         network: Underlay,
     ) -> Result<Self, StartError> {
+        Self::start_with_crypto(json, local, enrollment, network, None).await
+    }
+
+    /// [`Node::start`] with a host storage crypto provider.
+    /// Required for persistent identities on Android, where
+    /// the host keystore seals the identity record; optional
+    /// on desktop Unix (plaintext without one).
+    pub async fn start_with_crypto(
+        json: &str,
+        local: LocalPolicy,
+        enrollment: String,
+        network: Underlay,
+        crypto: Option<Box<dyn StorageCrypto>>,
+    ) -> Result<Self, StartError> {
         let present = !enrollment.trim().is_empty();
+        let has_crypto = crypto.is_some();
         let Prepared {
             device: mut cfg,
             mut policy,
             state,
-        } = Prepared::parse(json, local, present).map_err(StartError::Configuration)?;
+        } = Prepared::parse(json, local, present, has_crypto).map_err(StartError::Configuration)?;
         if cfg.ephemeral && !present {
             return Err(StartError::MissingEnrollment);
         }
         #[cfg(unix)]
-        let mut identity = {
+        let (mut identity, use_enrollment) = {
             use crate::identity::StorageOptions;
             let options = StorageOptions {
                 state_dir: state.into(),
                 ephemeral: cfg.ephemeral,
             };
             let base = std::path::Path::new(".");
-            // A supplied credential selects explicit creation. Never create on a
-            // failed resume, overwrite another profile or retry a revoked node.
-            let mut id = if present {
-                options.create(base, None)
-            } else {
-                options.resume(base, None)
-            }
-            .map_err(|_| StartError::Storage)?;
+            // Resume first even with a credential configured
+            // (see open_identity): restart must not fail or
+            // re-register, and a failed resume never creates
+            // over another profile or retries a revoked node.
+            let (mut id, use_enrollment) =
+                open_identity(&options, base, crypto.map(Arc::from), present)
+                    .map_err(|_| StartError::Storage)?;
             cfg.key_state = id.begin().map_err(|_| StartError::Storage)?.key_state;
             Arc::get_mut(&mut policy)
                 .ok_or(StartError::Device)?
@@ -106,10 +180,13 @@ impl Node {
                         .node_keys
                         .public,
                 );
-            id
+            (id, use_enrollment)
         };
         #[cfg(not(unix))]
-        let _ = state;
+        let use_enrollment = {
+            let _ = (state, crypto);
+            present
+        };
         // Retire all protected socket leases even if the future is dropped
         // before authorization or while waiting for the initial map.
         struct Pending(Option<Underlay>);
@@ -126,7 +203,7 @@ impl Node {
             Device::new_with_network_policy(
                 &network,
                 &cfg,
-                present.then_some(enrollment),
+                use_enrollment.then_some(enrollment),
                 policy.clone(),
             ),
         )

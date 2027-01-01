@@ -1,5 +1,5 @@
 //! Host boundary. Never export Android protected material to the Rust store.
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
@@ -24,7 +24,7 @@ pub trait StorageCrypto: Send + Sync {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 mod local {
     use super::*;
     use chacha20poly1305::{
@@ -68,5 +68,5 @@ mod local {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 pub use local::LocalCipher;

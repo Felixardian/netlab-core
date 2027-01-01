@@ -356,6 +356,87 @@ impl ServiceInner {
         }
     }
 
+    /// Install this service's host storage crypto provider
+    /// (native Tailscale identity), remembering the exact
+    /// Arc for ownership-aware clearing. Both callbacks must
+    /// be present; with either missing the slot is left
+    /// alone and a persistent identity on Android fails
+    /// explicitly at endpoint preflight. The closure fails
+    /// closed once the service stops, like the protector:
+    /// residual work must not call the host, and error text
+    /// never carries the record bytes.
+    pub(crate) fn install_storage_crypto(&mut self) {
+        self.clear_own_storage_crypto();
+        let (Some(seal), Some(open)) =
+            (self.callbacks.tailscale_seal, self.callbacks.tailscale_open)
+        else {
+            return;
+        };
+        let user_data = self.callbacks.user_data as usize;
+        let gate = self.host_gate.clone();
+        let crypto: ::platform::HostStorageCrypto = Arc::new(move |sealing, aad, input| {
+            if let Some(gate) = &gate {
+                if !gate.is_alive() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "service stopped; host tailscale storage crypto not called",
+                    ));
+                }
+            }
+            let call = if sealing { seal } else { open };
+            // Identity records are a few KiB; the cap only
+            // guards against a host demanding a huge buffer.
+            let mut cap = input.len().saturating_add(512);
+            for _ in 0..2 {
+                let mut buf = vec![0u8; cap];
+                let mut out_len = 0usize;
+                // SAFETY: host callback contract; buffers live
+                // for the call.
+                let code = unsafe {
+                    call(
+                        user_data as *mut c_void,
+                        aad.as_ptr(),
+                        aad.len(),
+                        input.as_ptr(),
+                        input.len(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut out_len,
+                    )
+                };
+                match code {
+                    0 => {
+                        if out_len > buf.len() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "host tailscale storage crypto returned oversized length",
+                            ));
+                        }
+                        buf.truncate(out_len);
+                        return Ok(buf);
+                    }
+                    2 if out_len > cap && out_len <= 64 * 1024 => cap = out_len,
+                    _ => {
+                        return Err(std::io::Error::other(format!(
+                            "host tailscale storage crypto failed (code {code})"
+                        )))
+                    }
+                }
+            }
+            Err(std::io::Error::other(
+                "host tailscale storage crypto buffer size keeps growing",
+            ))
+        });
+        ::platform::set_host_storage_crypto(Some(crypto.clone()));
+        self.installed_storage_crypto = Some(crypto);
+    }
+
+    pub(crate) fn clear_own_storage_crypto(&mut self) {
+        if let Some(crypto) = self.installed_storage_crypto.take() {
+            ::platform::clear_host_storage_crypto_if(&crypto);
+        }
+    }
+
     /// Pull wifi state + interface list from the host into the
     /// engine host environment (libbox ReadWIFIState /
     /// GetInterfaces; upstream monitors push instead — the host

@@ -45,6 +45,10 @@ pub(crate) struct ServiceInner {
     /// process-wide slot; stop clears only its own (a reload's
     /// new service may already have installed a newer one).
     pub(crate) installed_protector: Option<::platform::SocketProtector>,
+    /// The exact host storage crypto Arc this service
+    /// installed; stop clears only its own, like the
+    /// protector.
+    pub(crate) installed_storage_crypto: Option<::platform::HostStorageCrypto>,
     /// Hub handle id naming this service (0 until registered
     /// by hub dispatch / the shim's service.create).
     pub(crate) hub_handle: u64,

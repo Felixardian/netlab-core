@@ -61,7 +61,7 @@ struct Lab {
 
 impl Lab {
     async fn new(json: &str, local: LocalPolicy) -> Self {
-        let Prepared { device, policy, .. } = Prepared::parse(json, local, false).unwrap();
+        let Prepared { device, policy, .. } = Prepared::parse(json, local, false, false).unwrap();
         let runtime = Offline::start(policy.clone(), &device.key_state)
             .await
             .unwrap();
@@ -165,11 +165,83 @@ async fn validation_precedes_device_and_reports_multiple_problems() {
         "hostname":"  lab-node ","advertise_tags":[" tag:lab "]}"#,
         LocalPolicy::default(),
         false,
+        false,
     )
     .unwrap();
     assert!(cfg.device.ephemeral);
     assert_eq!(cfg.device.requested_hostname.as_deref(), Some("lab-node"));
     assert_eq!(cfg.device.requested_tags, ["tag:lab"]);
+    // A host crypto provider never makes validation stricter.
+    assert!(
+        validate_with_crypto(
+            r#"{"type":"tailscale","ephemeral":true}"#,
+            LocalPolicy::default(),
+            true
+        )
+        .is_ok()
+    );
+}
+
+/// Restart with `auth_key` still configured must resume the
+/// enrolled identity (enrollment ignored), not fail with
+/// `Exists`; only a missing identity creates, and
+/// busy/crypto failures never fall back to creation.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn open_identity_resumes_before_creating() {
+    use crate::identity::{Error as IdentityError, LocalCipher, StorageOptions};
+    struct Failing;
+    impl StorageCrypto for Failing {
+        fn seal(&self, _: &[u8], _: &[u8]) -> CryptoResult<Vec<u8>> {
+            Err(CryptoError::Unavailable)
+        }
+        fn open(&self, _: &[u8], _: &[u8]) -> CryptoResult<Zeroizing<Vec<u8>>> {
+            Err(CryptoError::Invalidated)
+        }
+    }
+    let root = std::env::temp_dir().join(format!("ts-node-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&root).unwrap();
+    let options = StorageOptions {
+        state_dir: "state".into(),
+        ephemeral: false,
+    };
+    let provider = || Some(Arc::new(LocalCipher::new(&[0x5a; 32])) as Arc<dyn StorageCrypto>);
+    // Missing without enrollment: terminal, nothing created.
+    assert!(matches!(
+        open_identity(&options, &root, provider(), false),
+        Err(IdentityError::Missing)
+    ));
+    assert!(!root.join("state").exists());
+    // Missing with enrollment: creates and enrolls.
+    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
+    assert!(use_enrollment);
+    // While the lease is held, a second opener gets Busy and
+    // must not fall back to creation.
+    assert!(matches!(
+        open_identity(&options, &root, provider(), true),
+        Err(IdentityError::Busy)
+    ));
+    drop(identity);
+    // Restart with the credential still configured: resumes,
+    // enrollment ignored.
+    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
+    assert!(!use_enrollment);
+    drop(identity);
+    // A failing provider is terminal too, and the stored
+    // identity survives for the correct provider.
+    assert!(matches!(
+        open_identity(
+            &options,
+            &root,
+            Some(Arc::new(Failing) as Arc<dyn StorageCrypto>),
+            true
+        ),
+        Err(IdentityError::Crypto(CryptoError::Invalidated))
+    ));
+    let (identity, use_enrollment) = open_identity(&options, &root, provider(), true).unwrap();
+    assert!(!use_enrollment);
+    drop(identity);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]

@@ -102,6 +102,24 @@ typedef struct SbPlatformCallbacks {
     int32_t (*local_dns_lookup)(void *user_data, const char *network,
                                 const char *domain, char *buf,
                                 int32_t cap);
+    /* ABI 4: host storage crypto for the native Tailscale
+       persistent identity. Seal = authenticated-encrypt
+       input under aad (fresh nonce; output nonce +
+       ciphertext + tag), open = decrypt. The key stays with
+       the host (Android keystore). Same buffer contract as
+       local_dns_exchange: return 0 + *out_len, or 2 + needed
+       *out_len when out is too small (kernel retries once),
+       other non-zero = failure. Both must be set together;
+       on Android a persistent identity without them fails
+       explicitly instead of storing plaintext. */
+    int32_t (*tailscale_seal)(void *user_data, const uint8_t *aad,
+                              size_t aad_len, const uint8_t *input,
+                              size_t input_len, uint8_t *out,
+                              size_t out_cap, size_t *out_len);
+    int32_t (*tailscale_open)(void *user_data, const uint8_t *aad,
+                              size_t aad_len, const uint8_t *input,
+                              size_t input_len, uint8_t *out,
+                              size_t out_cap, size_t *out_len);
 } SbPlatformCallbacks;
 
 /* ---- Hub entry points (the whole host surface) ---- */

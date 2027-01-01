@@ -60,9 +60,42 @@ fn local_policy() -> LocalPolicy {
     }
 }
 
+/// Host storage crypto (Android keystore via the ffi
+/// callbacks) adapted to the node's provider trait. Errors
+/// carry no platform strings or input bytes: a stopped
+/// service / missing provider is `Unavailable`, a failed
+/// seal is `Unavailable`, and a failed open (wrong key or
+/// damaged record) is `Rejected`.
+struct HostCrypto(platform::HostStorageCrypto);
+
+impl sdk::StorageCrypto for HostCrypto {
+    fn seal(&self, aad: &[u8], clear: &[u8]) -> sdk::CryptoResult<Vec<u8>> {
+        (self.0)(true, aad, clear).map_err(|error| host_crypto_error(&error, true))
+    }
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> sdk::CryptoResult<sdk::Zeroizing<Vec<u8>>> {
+        (self.0)(false, aad, sealed)
+            .map(sdk::Zeroizing::new)
+            .map_err(|error| host_crypto_error(&error, false))
+    }
+}
+
+fn host_crypto_error(error: &io::Error, seal: bool) -> sdk::CryptoError {
+    if seal || error.kind() == io::ErrorKind::PermissionDenied {
+        sdk::CryptoError::Unavailable
+    } else {
+        sdk::CryptoError::Rejected
+    }
+}
+
+fn host_crypto() -> Option<Box<dyn sdk::StorageCrypto>> {
+    platform::host_storage_crypto()
+        .map(|crypto| Box::new(HostCrypto(crypto)) as Box<dyn sdk::StorageCrypto>)
+}
+
 fn preflight(
     options: &TailscaleOptions,
     dialer: &common::DialerOptions,
+    has_crypto: bool,
 ) -> Result<String, CoreError> {
     let mut errors = capability_problems(options);
     errors.extend(dialer_problems(dialer));
@@ -124,7 +157,7 @@ fn preflight(
         "advertise_routes":options.advertise_routes,"advertise_exit_node":options.advertise_exit_node,
         "advertise_tags":options.advertise_tags, "listen_port":options.listen_port,
     }).to_string();
-    if let Err(problems) = sdk::validate(&json, local_policy()) {
+    if let Err(problems) = sdk::validate_with_crypto(&json, local_policy(), has_crypto) {
         errors.extend(
             problems
                 .into_iter()
@@ -156,7 +189,11 @@ impl Native {
         options: TailscaleOptions,
         dialer: common::DialerOptions,
     ) -> Result<Self, CoreError> {
-        let config = preflight(&options, &dialer)?;
+        // Capture the provider once so preflight and start
+        // agree; on Android a persistent identity without
+        // one fails preflight explicitly.
+        let crypto = host_crypto();
+        let config = preflight(&options, &dialer, crypto.is_some())?;
         let host = Arc::new(Host {
             engine: Arc::downgrade(&engine),
             tag: tag.clone(),
@@ -169,7 +206,7 @@ impl Native {
         let network = Underlay::new(host.clone(), host);
         network.publish(1, sdk::NetworkEvent::Up)?;
         let node = Arc::new(
-            Node::start(&config, local_policy(), options.auth_key, network)
+            Node::start_with_crypto(&config, local_policy(), options.auth_key, network, crypto)
                 .await
                 .map_err(|e| msg(format!("native Tailscale start failed: {e:?}")))?,
         );
@@ -489,7 +526,7 @@ mod tests {
         let opts = parse(
             r#"{"endpoints":[{"tag":"ts","type":"tailscale","ssh_server":true,"taildrop_directory":"inbox"}]}"#,
         );
-        let err = preflight(&opts, &Default::default())
+        let err = preflight(&opts, &Default::default(), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("ssh_server") && err.contains("taildrop_directory"));
@@ -518,7 +555,7 @@ mod tests {
         );
         ts.ephemeral = true;
         ts.auth_key = "synthetic-only".to_owned();
-        let wire = preflight(&ts, &Default::default()).unwrap();
+        let wire = preflight(&ts, &Default::default(), false).unwrap();
         assert!(!wire.contains("synthetic-only"));
         assert!(wire.contains("41641"));
     }
@@ -532,7 +569,7 @@ mod tests {
             );
             assert_eq!(opts.tcp_congestion_control, value);
             assert!(sidecar_config(&opts, None).is_err());
-            assert!(preflight(&opts, &Default::default()).is_err());
+            assert!(preflight(&opts, &Default::default(), false).is_err());
         }
         for value in [json!(""), json!("other"), json!(true), Value::Null] {
             assert!(option::parse(
@@ -571,6 +608,37 @@ mod tests {
         ] {
             assert!(e.contains(problem), "missing {problem}");
         }
+    }
+
+    #[test]
+    fn host_crypto_adapter_maps_errors_without_platform_strings() {
+        use sdk::StorageCrypto as _;
+        let ok = HostCrypto(Arc::new(|seal, aad, input| {
+            let mut out = input.to_vec();
+            out.extend_from_slice(aad);
+            if seal {
+                out.push(1);
+            }
+            Ok(out)
+        }));
+        assert_eq!(ok.seal(b"aad", b"in").unwrap(), b"inaad\x01");
+        assert_eq!(&*ok.open(b"aad", b"in").unwrap(), b"inaad");
+        let failing = HostCrypto(Arc::new(|_, _, _| Err(io::Error::other("host detail"))));
+        assert_eq!(
+            failing.seal(b"aad", b"in"),
+            Err(sdk::CryptoError::Unavailable)
+        );
+        assert_eq!(
+            failing.open(b"aad", b"in").map(|v| v.len()),
+            Err(sdk::CryptoError::Rejected)
+        );
+        let stopped = HostCrypto(Arc::new(|_, _, _| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "stopped"))
+        }));
+        assert_eq!(
+            stopped.open(b"aad", b"in").map(|v| v.len()),
+            Err(sdk::CryptoError::Unavailable)
+        );
     }
 
     #[test]

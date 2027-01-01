@@ -9,7 +9,11 @@ pub const SBFFI_ERROR: i32 = 1;
 pub const SBFFI_INVALID: i32 = 2;
 
 /// ABI version of the `sbffi_*` surface; bump on breaking change.
-pub const SBFFI_ABI_VERSION: u32 = 3;
+/// ABI 4 appends `tailscale_seal`/`tailscale_open` to
+/// `SbPlatformCallbacks` (host storage crypto for the native
+/// Tailscale identity; older hosts must not be handed the
+/// larger struct).
+pub const SBFFI_ABI_VERSION: u32 = 4;
 
 /// ABI 3: `destination` is the dial destination IP as text
 /// (NULL when the dial site does not know it), so the host can
@@ -86,6 +90,25 @@ pub(crate) type LocalDnsLookupFn = unsafe extern "C" fn(
     buf: *mut c_char,
     cap: i32,
 ) -> i32;
+/// ABI 4 host storage crypto for the native Tailscale
+/// identity record: authenticated-encrypt (`tailscale_seal`)
+/// or decrypt (`tailscale_open`) `input` under `aad`, with
+/// the key held by the host (Android keystore). Same buffer
+/// contract as `local_dns_exchange`: return 0 and set
+/// `*out_len` on success; return 2 and set `*out_len` to the
+/// needed capacity when `out` is too small (kernel retries
+/// once); any other non-zero is failure. Seal output must be
+/// nonce + ciphertext + tag with a fresh nonce per call.
+pub(crate) type TailscaleStorageFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32;
 
 /// Host platform callbacks (libbox `PlatformInterface` +
 /// `CommandClientHandler` push events). Any field may be NULL;
@@ -137,6 +160,12 @@ pub struct SbPlatformCallbacks {
     pub local_dns_raw: Option<LocalDnsRawFn>,
     pub local_dns_exchange: Option<LocalDnsExchangeFn>,
     pub local_dns_lookup: Option<LocalDnsLookupFn>,
+    /// ABI 4: host storage crypto for the native Tailscale
+    /// persistent identity. Both must be set together; on
+    /// Android a persistent identity without them fails
+    /// explicitly instead of storing plaintext.
+    pub tailscale_seal: Option<TailscaleStorageFn>,
+    pub tailscale_open: Option<TailscaleStorageFn>,
 }
 
 impl Default for SbPlatformCallbacks {
@@ -157,6 +186,8 @@ impl Default for SbPlatformCallbacks {
             local_dns_raw: None,
             local_dns_exchange: None,
             local_dns_lookup: None,
+            tailscale_seal: None,
+            tailscale_open: None,
         }
     }
 }
@@ -363,6 +394,14 @@ mod entry_robustness_tests {
             "release must run"
         );
         drop(unsafe { Box::from_raw(counter) });
+    }
+
+    #[test]
+    fn default_callbacks_have_no_tailscale_storage_crypto() {
+        let callbacks = SbPlatformCallbacks::default();
+        assert!(callbacks.tailscale_seal.is_none());
+        assert!(callbacks.tailscale_open.is_none());
+        assert_eq!(SBFFI_ABI_VERSION, 4);
     }
 
     #[test]

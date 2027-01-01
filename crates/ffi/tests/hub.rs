@@ -184,7 +184,7 @@ fn hub_hello_and_protocol_errors() {
     let version = client.call_ok("core.version", json!({}));
     assert!(version["version"].as_str().unwrap().contains("sing-box"));
     let abi = client.call_ok("core.abiVersion", json!({}));
-    assert_eq!(abi["abi_version"], 3);
+    assert_eq!(abi["abi_version"], 4);
     assert_eq!(client.call_ok("core.freeString", json!({})), json!({}));
 
     // Unknown method / bad params / unimplemented feature.

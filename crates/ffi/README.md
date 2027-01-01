@@ -36,7 +36,7 @@ Entry points (the whole host surface):
 
 | Function | Purpose |
 | --- | --- |
-| `sbffi_hub_set_platform_host(callbacks)` | Register the reverse platform callbacks (`SbPlatformCallbacks`: protect, openTun, getInterfaces, readWifiState, findConnectionOwner, send/cancelNotification, clearDnsCache, local DNS) once per process; NULL clears. `service.create` uses it unless params say `"platform":"none"` |
+| `sbffi_hub_set_platform_host(callbacks)` | Register the reverse platform callbacks (`SbPlatformCallbacks`: protect, openTun, getInterfaces, readWifiState, findConnectionOwner, send/cancelNotification, clearDnsCache, local DNS, Tailscale storage crypto) once per process; NULL clears. `service.create` uses it unless params say `"platform":"none"` |
 | `sbffi_hub_init_dart_api(data)` | `Dart_InitializeApiDL` with `NativeApi.initializeApiDLData`, before the first Dart session |
 | `sbffi_hub_open(port)` | Open a session posting messages to a Dart `ReceivePort` as `Uint8List` |
 | `sbffi_hub_open_callback(deliver, user_data, release)` | Open a session delivering to a C callback on the session's delivery thread (see delivery contract below); `deliver` returning false ends it, `release` runs on that thread once the session ended |
@@ -552,6 +552,15 @@ TLS 1.0/1.1 support was removed (user decision): there is no
 `min_version`/`max_version` of 1.0/1.1 errors explicitly
 (minimum TLS 1.2) instead of negotiating.
 
+- ABI version 4: `SbPlatformCallbacks` gained
+  `tailscale_seal`/`tailscale_open` host storage crypto for
+  the native Tailscale persistent identity (key held by the
+  host, e.g. Android keystore; same buffer contract as
+  `local_dns_exchange`). On Android a persistent identity
+  without both callbacks fails explicitly instead of storing
+  plaintext; JNI hosts implement
+  `tailscaleSeal(aad, input): ByteArray?` /
+  `tailscaleOpen(aad, input): ByteArray?` (null = failure).
 - ABI version 2: `SbPlatformCallbacks` gained LocalDNSTransport
   callbacks (`local_dns_raw`/`local_dns_exchange`/
   `local_dns_lookup`, libbox `LocalDNSTransport` semantics:

@@ -431,3 +431,135 @@ pub(crate) unsafe extern "C" fn jni_local_dns_lookup(
         None => -1,
     }
 }
+
+/// Shared body for `tailscaleSeal`/`tailscaleOpen`:
+/// `fun tailscaleSeal(aad: ByteArray, input: ByteArray): ByteArray?`
+/// (null = failure; the host keystore holds the key, so no
+/// protected material crosses into the kernel). Same buffer
+/// contract as `jni_local_dns_exchange`: 0 + `*out_len`,
+/// 2 + needed `*out_len` when `out` is too small, other
+/// non-zero = failure. Input bytes are never logged here.
+#[allow(clippy::too_many_arguments)]
+unsafe fn jni_tailscale_crypto(
+    user_data: *mut c_void,
+    method: &str,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    if out_len.is_null() || (aad.is_null() && aad_len > 0) || (input.is_null() && input_len > 0) {
+        return 1;
+    }
+    // SAFETY: caller buffer contract; empty inputs may be null.
+    let mut aad = if aad_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(aad, aad_len) }.to_vec()
+    };
+    let mut input = if input_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(input, input_len) }.to_vec()
+    };
+    let response = cb.with_env(|env, obj| {
+        let aad = env.byte_array_from_slice(&aad).ok()?;
+        let input = env.byte_array_from_slice(&input).ok()?;
+        let value = env
+            .call_method(
+                obj,
+                method,
+                "([B[B)[B",
+                &[JValue::Object(&aad), JValue::Object(&input)],
+            )
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        env.convert_byte_array(&::jni::objects::JByteArray::from(object))
+            .ok()
+    });
+    // The copies may hold the plaintext record; scrub them
+    // whatever the host returned.
+    aad.fill(0);
+    input.fill(0);
+    let Some(mut response) = response else {
+        return 1;
+    };
+    // SAFETY: caller out pointer.
+    unsafe { *out_len = response.len() };
+    if response.len() > out_cap {
+        response.fill(0);
+        return 2;
+    }
+    if response.is_empty() {
+        return 0;
+    }
+    if out.is_null() {
+        response.fill(0);
+        return 1;
+    }
+    // SAFETY: caller buffer of out_cap bytes.
+    unsafe { std::ptr::copy_nonoverlapping(response.as_ptr(), out, response.len()) };
+    response.fill(0);
+    0
+}
+
+pub(crate) unsafe extern "C" fn jni_tailscale_seal(
+    user_data: *mut c_void,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: forwarded from this callback's contract.
+    unsafe {
+        jni_tailscale_crypto(
+            user_data,
+            "tailscaleSeal",
+            aad,
+            aad_len,
+            input,
+            input_len,
+            out,
+            out_cap,
+            out_len,
+        )
+    }
+}
+
+pub(crate) unsafe extern "C" fn jni_tailscale_open(
+    user_data: *mut c_void,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: forwarded from this callback's contract.
+    unsafe {
+        jni_tailscale_crypto(
+            user_data,
+            "tailscaleOpen",
+            aad,
+            aad_len,
+            input,
+            input_len,
+            out,
+            out_cap,
+            out_len,
+        )
+    }
+}
