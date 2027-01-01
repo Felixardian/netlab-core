@@ -45,14 +45,15 @@ pub use egress::{
 };
 pub use host::{
     auto_detect_interface, bind_interface, bind_to_interface, claim_vpn_generation,
-    clear_gate_logger, clear_socket_protector_if, default_interface, default_mark, format_os_error,
-    host_interfaces, interface_for_type, interface_index, protect_fd, protect_fd_for,
-    resolve_netns, resolve_netns_path, set_auto_detect_interface, set_bind_interface,
-    set_default_interface, set_default_mark, set_gate_logger, set_host_interfaces,
-    set_network_namespace_paths, set_socket_mark, set_socket_protector, set_vpn_lifecycle,
-    set_vpn_starting_wait_timeout, socket_protector, sync_default_host_interface,
-    update_network_namespace_path, vpn_generation, vpn_lifecycle, DefaultInterface, HostInterface,
-    SocketProtector, VpnLifecycle, VpnProtectState,
+    clear_gate_logger, clear_host_storage_crypto_if, clear_socket_protector_if, default_interface,
+    default_mark, format_os_error, host_interfaces, host_storage_crypto, interface_for_type,
+    interface_index, protect_fd, protect_fd_for, resolve_netns, resolve_netns_path,
+    set_auto_detect_interface, set_bind_interface, set_default_interface, set_default_mark,
+    set_gate_logger, set_host_interfaces, set_host_storage_crypto, set_network_namespace_paths,
+    set_socket_mark, set_socket_protector, set_vpn_lifecycle, set_vpn_starting_wait_timeout,
+    socket_protector, sync_default_host_interface, update_network_namespace_path, vpn_generation,
+    vpn_lifecycle, DefaultInterface, HostInterface, HostStorageCrypto, SocketProtector,
+    VpnLifecycle, VpnProtectState,
 };
 pub use neighbor::interface_name_by_index;
 

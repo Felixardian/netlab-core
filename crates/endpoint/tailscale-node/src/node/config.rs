@@ -43,7 +43,12 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    pub fn parse(json: &str, local: LocalPolicy, enrolled: bool) -> Result<Self, Vec<ConfigError>> {
+    pub fn parse(
+        json: &str,
+        local: LocalPolicy,
+        enrolled: bool,
+        has_crypto: bool,
+    ) -> Result<Self, Vec<ConfigError>> {
         let o: Options = serde_json::from_str(json)
             .map_err(|_| vec![problem("endpoint", "invalid or unsupported JSON field")])?;
         let raw = RawEndpointConfig {
@@ -65,10 +70,15 @@ impl Prepared {
         if o.kind != "tailscale" {
             errors.push(problem("type", "expected tailscale"));
         }
-        if !cfg!(all(unix, not(target_os = "android"))) && !raw.ephemeral.unwrap_or(false) {
+        // Desktop Unix may store plaintext or use a provider;
+        // Android persistent identities require a host storage
+        // crypto provider. Non-Unix has no identity store at
+        // all, so a provider cannot make it persistent there.
+        let storage_ok = cfg!(all(unix, not(target_os = "android"))) || (cfg!(unix) && has_crypto);
+        if !storage_ok && !raw.ephemeral.unwrap_or(false) {
             errors.push(problem(
                 "ephemeral",
-                "persistent identity requires a desktop Unix storage provider",
+                "persistent identity requires a host storage crypto provider",
             ));
         }
         if !raw.advertise_routes.is_empty() {

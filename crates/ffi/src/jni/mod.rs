@@ -13,7 +13,10 @@
 //! `fun onMessage(message: String): Boolean` and the
 //! platform callbacks object implements the protect/openTun/
 //! interfaces/wifi/owner/notification/local-DNS methods
-//! resolved by name in callbacks.rs. Everything else is a
+//! resolved by name in callbacks.rs, plus
+//! `tailscaleSeal(aad, input): ByteArray?` /
+//! `tailscaleOpen(aad, input): ByteArray?` (host keystore
+//! storage crypto for the native Tailscale identity). Everything else is a
 //! hub method (ffi/README.md); log/clash-mode/select pushes
 //! arrive as `events.*` notifications on the session.
 //!

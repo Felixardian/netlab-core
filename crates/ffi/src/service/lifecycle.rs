@@ -363,6 +363,7 @@ impl ServiceInner {
             .build()
             .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();
+        self.install_storage_crypto();
         // Starting was published atomically at claim. Never restore
         // it over a host stop received while preparing this engine.
         if !intent.is_current(self.generation) {
@@ -468,6 +469,7 @@ impl ServiceInner {
             gate.close();
         }
         self.clear_own_protector();
+        self.clear_own_storage_crypto();
         // R5: refuse new dials from the moment stop begins
         // (host-managed lifecycle only). The host confirms
         // routes withdrawn after closing the TUN fd and
@@ -656,6 +658,7 @@ impl ServiceInner {
             mark("ops");
         }
         self.clear_own_protector();
+        self.clear_own_storage_crypto();
         // R5: kernel stop alone does not prove the host TUN
         // routes are gone, so Stopped keeps routes_withdrawn
         // only when the host had already confirmed absence

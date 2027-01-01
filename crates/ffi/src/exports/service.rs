@@ -63,6 +63,7 @@ pub(crate) unsafe fn impl_service_create_with_code(
                 globals_claimed: false,
                 generation: 0,
                 installed_protector: None,
+                installed_storage_crypto: None,
                 hub_handle: 0,
                 event_sink: None,
                 #[cfg(unix)]

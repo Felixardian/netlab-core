@@ -7,7 +7,7 @@ mod format;
 mod store;
 #[cfg(not(target_os = "android"))]
 pub use crypto::LocalCipher;
-pub use crypto::{CryptoError, CryptoResult, StorageCrypto};
+pub use crypto::{CryptoError, CryptoResult, StorageCrypto, Zeroizing};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
