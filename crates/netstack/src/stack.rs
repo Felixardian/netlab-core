@@ -117,23 +117,26 @@ pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV4: u8 = 1;
 pub const PROTO_ICMPV6: u8 = 58;
 
-/// Internet checksum contribution of an even prefix of an IP packet.
-/// A 32-bit lane represents two consecutive 16-bit words. End-around
-/// carry makes their weights identical modulo 65535. A 64-bit sum
-/// holds every lane in a full length IP segment without overflowing.
-/// The caller handles an odd trailing byte and the final carry.
+/// Internet checksum contribution of the even prefix of an IP packet.
+/// Sum native 32-bit lanes into a 64-bit accumulator. Both halves have
+/// the same weight modulo 65535. On little-endian machines every 16-bit
+/// word is byte-swapped, so undo that once after all end-around carries.
+/// The caller adds the odd trailing byte, if present, in network order.
 #[inline]
 pub fn ip_word_sum(data: &[u8]) -> u32 {
     let (words, rest) = data.as_chunks::<4>();
-    let sum = words
+    let sum: u64 = words
         .iter()
-        .map(|w| u64::from(u32::from_be_bytes(*w)))
-        .sum::<u64>();
+        .map(|w| u64::from(u32::from_ne_bytes(*w)))
+        .sum();
     let last = match rest {
-        [a, b, ..] => u32::from(u16::from_be_bytes([*a, *b])),
+        [a, b, ..] => u32::from(u16::from_ne_bytes([*a, *b])),
         _ => 0,
     };
-    (sum as u32 & 65535) + ((sum >> 16) as u32 & 65535) + (sum >> 32) as u32 + last
+    let partial = (sum as u32 & 65535) + ((sum >> 16) as u32 & 65535) + (sum >> 32) as u32 + last;
+    // At most 16,384 complete lanes per 64 KiB block, so two folds suffice.
+    let folded = (partial & 65535) + (partial >> 16);
+    u32::from((((folded & 65535) + (folded >> 16)) as u16).to_be())
 }
 
 #[cfg(test)]
