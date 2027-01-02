@@ -1,6 +1,6 @@
 //! Native JNI storage for hosts without the optional ABI-4 callback pair.
 //! Select once at registration. Never change providers after an error.
-use super::{JNIEnv, JObject, JValue, JniCallbacks};
+use super::{restore_thread_name, JNIEnv, JObject, JValue, JniCallbacks};
 use ::jni::{errors::Result, objects::JByteArray};
 use std::sync::Mutex;
 
@@ -272,6 +272,7 @@ pub(super) fn exchange(
     input: &[u8],
 ) -> Option<Vec<u8>> {
     let mut env = cb.vm.attach_current_thread_as_daemon().ok()?;
+    restore_thread_name();
     let result = env.with_local_frame(64, |env| invoke(env, cb, method, aad, input));
     if env.exception_check().unwrap_or(true) {
         let _ = env.exception_clear();

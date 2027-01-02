@@ -356,10 +356,19 @@ impl ServiceInner {
                 self.callbacks.open_tun.is_some()
             ),
         );
+        // Numbered worker names (sb-w0..): the CPU sampler
+        // attributes busy threads by comm, and four identical
+        // names cannot tell a single hot worker from all four.
+        // JNI attach renames comm to Thread-N on Android; the
+        // jni layer restores this name after every attach.
+        let worker_seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
-            .thread_name("singbox-ffi")
+            .thread_name_fn(move || {
+                let n = worker_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("sb-w{n}")
+            })
             .build()
             .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();

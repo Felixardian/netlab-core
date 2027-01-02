@@ -21,6 +21,11 @@ impl DnsRouter {
         query: &Message,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
+        // External entry only (inner recursion is follow-up
+        // resolution, not a new query): the diagnostic sampler
+        // compares this rate against upstream sends to spot a
+        // DNS hijack loop.
+        common::power::DNS_QUERY.inc();
         Box::pin(self.dns_exchange_ctx_inner(query, ctx, Vec::new(), None)).await
     }
 

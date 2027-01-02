@@ -40,3 +40,40 @@ pub use callbacks::*;
 pub use helpers::*;
 #[allow(unused_imports)]
 pub use hub_jni::*;
+
+/// Restore the OS thread name after a JNI daemon attach.
+/// `attach_current_thread_as_daemon` passes null attach args,
+/// so ART renames the thread comm to `Thread-N`; the CPU
+/// sampler then cannot attribute busy workers (the .110
+/// sample showed four anonymous Thread-xx at 20-60% each).
+/// Called after every attach (cheap, idempotent) so a thread
+/// renamed by an earlier attach also recovers.
+pub(crate) fn restore_thread_name() {
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("sb-worker")
+        .to_string();
+    // comm is 15 visible chars; truncate on a char boundary.
+    let mut truncated = String::new();
+    for ch in name.chars() {
+        if truncated.len() + ch.len_utf8() > 15 {
+            break;
+        }
+        truncated.push(ch);
+    }
+    if truncated.is_empty() {
+        return;
+    }
+    if let Ok(c_name) = std::ffi::CString::new(truncated) {
+        // SAFETY: pthread_self is the calling thread and
+        // c_name is a valid NUL-terminated string that
+        // outlives the call. Failure only loses the label.
+        unsafe {
+            extern "C" {
+                fn pthread_self() -> usize;
+                fn pthread_setname_np(thread: usize, name: *const std::ffi::c_char) -> i32;
+            }
+            let _ = pthread_setname_np(pthread_self(), c_name.as_ptr());
+        }
+    }
+}

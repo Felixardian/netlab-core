@@ -11,6 +11,10 @@ impl Counter {
     pub fn inc(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
+
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 macro_rules! counters {
@@ -28,6 +32,8 @@ macro_rules! counters {
 
 counters! {
     TUN_READ => tun_read, TUN_WRITTEN => tun_written,
+    TUN_READ_BYTES => tun_read_bytes, TUN_WRITTEN_BYTES => tun_written_bytes,
+    DNS_QUERY => dns_query,
     TUN_DNS_READ => tun_dns_read, TUN_DNS_WRITTEN => tun_dns_written,
     TUN_TCP_READ => tun_tcp_read, TUN_TCP_WRITTEN => tun_tcp_written,
     TUN_UDP_READ => tun_udp_read, TUN_UDP_WRITTEN => tun_udp_written,
@@ -92,6 +98,14 @@ fn classify(p: &[u8]) -> Class {
 pub fn tun_packet(packet: &[u8], read: bool) {
     let count = |a: &Counter, b: &Counter| if read { a.inc() } else { b.inc() };
     count(&TUN_READ, &TUN_WRITTEN);
+    // Packet count alone cannot separate a small-packet loop
+    // (huge count, tiny bytes) from real bulk traffic; the
+    // diagnostic sampler reports both rates per second.
+    if read {
+        TUN_READ_BYTES.add(packet.len() as u64);
+    } else {
+        TUN_WRITTEN_BYTES.add(packet.len() as u64);
+    }
     let dns = match classify(packet) {
         Class::Udp(dns) => {
             count(&TUN_UDP_READ, &TUN_UDP_WRITTEN);
