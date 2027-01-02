@@ -98,9 +98,9 @@ public class MainActivity extends Activity {
         show(sb.toString());
 
         for (int i = 0; i < conns.length; i++) {
-            show(sb + conns[i] + " 条  下行测速中…");
+            show(sb.toString() + conns[i] + " 条  下行测速中…");
             down[i] = nativeRun(conns[i], 1, 1000, 10000);
-            show(sb + conns[i] + " 条  上行测速中…");
+            show(sb.toString() + conns[i] + " 条  上行测速中…");
             up[i] = nativeRun(conns[i], 0, 1000, 10000);
             sb.append(String.format(Locale.US, "%2d 条  %6.2f Gbit/s  %6.2f Gbit/s\n",
                     conns[i], down[i], up[i]));
