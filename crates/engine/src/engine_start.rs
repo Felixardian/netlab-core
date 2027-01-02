@@ -345,9 +345,18 @@ impl Engine {
                 return Err(error);
             }
         };
-        // PostStart: mark urltest/loadbalance groups started
-        // (no initial probe by user decision 2026-12-23).
-        self.urltest_post_start();
+        // PostStart: reF1nd performs the initial URLTest check
+        // after inbounds are ready. Await the bounded URLTest-only
+        // fan-out so the first routed dial sees the measured member.
+        // LoadBalance remains lazy on first use (D03).
+        let stage = std::time::Instant::now();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(msg("service start interrupted")),
+            result = self.urltest_post_start() => Ok(result),
+        };
+        self.log_startup_stage("urltest", stage, &result);
+        result?;
         // C-level measurement: periodic resource sample log
         // (60s INFO, default on; docs/perf-c-measurement.md).
         // Scope-registered, aborted on engine stop.

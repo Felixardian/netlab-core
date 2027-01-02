@@ -188,8 +188,8 @@ impl Engine {
         self.group.urltest_touch_groups(chain);
     }
 
-    pub(crate) fn urltest_post_start(self: &Arc<Self>) {
-        self.group.urltest_post_start();
+    pub(crate) async fn urltest_post_start(self: &Arc<Self>) {
+        self.group.urltest_post_start().await;
     }
 
     /// A5: leaf dial/listen failure inside a group chain

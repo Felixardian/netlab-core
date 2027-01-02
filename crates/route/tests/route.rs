@@ -418,6 +418,140 @@ fn route_only_addresses_promoted_only_for_ip_only_outbounds() {
 }
 
 #[test]
+fn ip_version_uses_resolved_and_rewritten_destination_family() {
+    // D06 matrix. A resolved address is the family seen by the
+    // re-walk for both route_only values. A later rewrite replaces
+    // that family instead of inheriting the original literal.
+    let engine = Engine::new(option::parse("{}").unwrap());
+    let matches = |target: &common::Target, version| {
+        engine.conditions_match(
+            &option::Conditions {
+                ip_version: Some(version),
+                ..Default::default()
+            },
+            target,
+            false,
+        )
+    };
+
+    let mut resolved_v4 = target("resolved.test");
+    resolved_v4.meta.response_ips = vec!["192.0.2.7".parse().unwrap()];
+    resolved_v4.meta.destination_ips = resolved_v4.meta.response_ips.clone();
+    assert!(matches(&resolved_v4, 4));
+    assert!(!matches(&resolved_v4, 6));
+
+    let mut resolved_v6 = target("resolved.test");
+    resolved_v6.meta.response_ips = vec!["2001:db8::7".parse().unwrap()];
+    resolved_v6.meta.route_only_destination_ips = resolved_v6.meta.response_ips.clone();
+    assert!(matches(&resolved_v6, 6));
+    assert!(!matches(&resolved_v6, 4));
+
+    let mut rewritten_domain = target("192.0.2.7");
+    rewritten_domain.override_host("rewritten.test");
+    assert!(!matches(&rewritten_domain, 4));
+    assert!(!matches(&rewritten_domain, 6));
+
+    let mut rewritten_v6 = target("192.0.2.7");
+    rewritten_v6.override_host("2001:db8::7");
+    assert!(!matches(&rewritten_v6, 4));
+    assert!(matches(&rewritten_v6, 6));
+    // Distinguish the three metadata sources and query-type dispatch.
+    let mut response = target("reply.test");
+    response.meta.response_ips = vec!["2001:db8::1".parse().unwrap()];
+    assert!(matches(&response, 6));
+    response.meta.route_only_destination_ips = vec!["192.0.2.1".parse().unwrap()];
+    assert!(matches(&response, 4));
+    assert!(!matches(&response, 6));
+    response.meta.destination_ips = vec!["2001:db8::2".parse().unwrap()];
+    assert!(matches(&response, 6));
+    response.meta.preferred_by_dns_context = true;
+    for qtype in [Some(4), Some(6), None] {
+        response.meta.original_ip_version = qtype;
+        for version in [4, 6] {
+            assert_eq!(matches(&response, version), qtype == Some(version));
+        }
+    }
+}
+
+// The two listeners share a port. A byte returned by the receiving
+// socket proves which address was dialed independently of route metadata.
+#[tokio::test]
+async fn ip_version_route_walk_and_direct_destination() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let v6 = TcpListener::bind(("::1", port)).await.unwrap();
+    for (family, listener) in [(4, v4), (6, v6)] {
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                stream.write_u8(family).await.unwrap();
+            }
+        });
+    }
+    for (family, addr, other) in [(4, "127.0.0.1", "::1"), (6, "::1", "127.0.0.1")] {
+        let opposite = 10 - family;
+        for (case, host, action, expected) in [
+            (
+                "resolve",
+                "route.test",
+                format!(
+                    r#"{{"action":"resolve","server":"lookup","strategy":"ipv{family}_only","route_only":false}}"#
+                ),
+                family,
+            ),
+            (
+                "route_only",
+                "route.test",
+                format!(
+                    r#"{{"action":"resolve","server":"lookup","strategy":"ipv{family}_only","route_only":true}}"#
+                ),
+                opposite,
+            ),
+            (
+                "rewrite",
+                other,
+                format!(r#"{{"action":"route-options","override_address":"{addr}"}}"#),
+                family,
+            ),
+        ] {
+            // Check the old family first so retaining it after a rewrite fails.
+            let config = format!(
+                r#"{{
+                "dns":{{"servers":[
+                    {{"type":"hosts","tag":"lookup","predefined":{{"route.test":["{addr}"]}}}},
+                    {{"type":"hosts","tag":"egress","predefined":{{"route.test":["{other}"]}}}}
+                ],"final":"lookup"}},
+                "outbounds":[{{"type":"direct","tag":"ok","domain_resolver":"egress"}},
+                    {{"type":"block","tag":"miss"}}],
+                "route":{{"rules":[{action},{{"ip_version":{opposite},"outbound":"miss"}},
+                    {{"ip_version":{family},"outbound":"ok"}}],"final":"miss"}}
+            }}"#
+            );
+            let engine = Engine::new(option::parse(&config).unwrap());
+            let mut original = target(host);
+            original.port = port;
+            let mut routed = original.clone();
+            let plan = engine.route_async(&mut routed).await.unwrap();
+            let hit = plan.decision == Some(RouteDecision::Outbound("ok".into()));
+            let actual = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut stream = engine.dial(&original).await.ok()?;
+                stream.read_u8().await.ok()
+            })
+            .await
+            .unwrap();
+            eprintln!(
+                "D06 case={case} family={family} hit={hit} expected={expected} actual={actual:?}"
+            );
+            assert!(hit, "{case} v{family}");
+            assert_eq!(actual, Some(expected), "{case} v{family}");
+            engine.close_tasks();
+        }
+    }
+}
+
+#[test]
 fn gateway_mac_address_match_and_no_match() {
     let engine = Engine::new(option::parse("{}").unwrap());
     let conditions = option::Conditions {
