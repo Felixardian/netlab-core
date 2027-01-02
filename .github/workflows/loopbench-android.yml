@@ -1,6 +1,8 @@
 name: loopbench-android
 on:
   workflow_dispatch:
+  push:
+    branches: [loopbench-android]
 permissions:
   contents: read
 concurrency:
