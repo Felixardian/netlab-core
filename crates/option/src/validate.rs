@@ -347,7 +347,23 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
         }
     }
+    fn check_preferred(
+        tags: &[String],
+        kind: &str,
+        all: &HashSet<String>,
+        capable: &HashSet<&str>,
+        problems: &mut Vec<String>,
+    ) {
+        for tag in tags {
+            if !all.contains(tag) {
+                problems.push(format!("preferred_by references unknown {kind} {tag}"));
+            } else if !capable.contains(tag.as_str()) {
+                problems.push(format!("{kind} {tag} does not support preferred_by"));
+            }
+        }
+    }
     fn check_route_rule(
+        preferred: &dyn Fn(&[String], &mut Vec<String>),
         rule: &Rule,
         inbound_tags: &HashSet<String>,
         rule_set_tags: &HashSet<String>,
@@ -356,6 +372,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     ) {
         match rule {
             Rule::Default { conditions, action } => {
+                preferred(&conditions.preferred_by, problems);
                 check_conditions(conditions, inbound_tags, rule_set_tags, problems);
                 match action {
                     RuleAction::Route { outbound, .. } => {
@@ -372,7 +389,14 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
             Rule::Logical { rules, action, .. } => {
                 for sub in rules {
-                    check_route_rule(sub, inbound_tags, rule_set_tags, check_ref, problems);
+                    check_route_rule(
+                        preferred,
+                        sub,
+                        inbound_tags,
+                        rule_set_tags,
+                        check_ref,
+                        problems,
+                    );
                 }
                 match action {
                     RuleAction::Route { outbound, .. } => {
@@ -387,8 +411,33 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
         }
     }
+    // The preferred-routes interface is implemented by bridge and by
+    // endpoint kinds other than the OpenVPN server.
+    let route_capable: HashSet<_> = options
+        .endpoints
+        .iter()
+        .filter(|ep| !matches!(ep.kind, EndpointKind::OpenVpnServer(_)))
+        .map(|ep| ep.tag.as_str())
+        .chain(
+            options
+                .outbounds
+                .iter()
+                .filter(|o| matches!(o.kind, OutboundKind::Bridge { .. }))
+                .map(|o| o.tag.as_str()),
+        )
+        .collect();
+    let route_preferred = |tags: &[String], errors: &mut Vec<String>| {
+        check_preferred(tags, "outbound", &outbound_tags, &route_capable, errors);
+    };
     for rule in &options.route.rules {
-        check_route_rule(rule, &inbound_tags, &rule_set_tags, &check_ref, problems);
+        check_route_rule(
+            &route_preferred,
+            rule,
+            &inbound_tags,
+            &rule_set_tags,
+            &check_ref,
+            problems,
+        );
     }
     // DNS reference integrity.
     let mut dns_tags = HashSet::new();
@@ -591,6 +640,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
     }
     fn check_dns_rule(
+        capable: &HashSet<&str>,
         rule: &DnsRule,
         dns_tags: &HashSet<String>,
         inbound_tags: &HashSet<String>,
@@ -601,6 +651,13 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             DnsRule::Default {
                 conditions, action, ..
             } => {
+                check_preferred(
+                    &conditions.preferred_by,
+                    "dns server",
+                    dns_tags,
+                    capable,
+                    problems,
+                );
                 for tag in &conditions.inbound {
                     if !inbound_tags.contains(tag) {
                         problems.push(format!("dns rule references unknown inbound: {tag}"));
@@ -618,7 +675,14 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
             DnsRule::Logical { rules, action, .. } => {
                 for sub in rules {
-                    check_dns_rule(sub, dns_tags, inbound_tags, rule_set_tags, problems);
+                    check_dns_rule(
+                        capable,
+                        sub,
+                        dns_tags,
+                        inbound_tags,
+                        rule_set_tags,
+                        problems,
+                    );
                 }
                 action
             }
@@ -635,8 +699,30 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
         }
     }
+    let dns_capable: HashSet<_> = options
+        .dns
+        .servers
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                DnsServerKind::Hosts { .. }
+                    | DnsServerKind::Mdns { .. }
+                    | DnsServerKind::Local { .. }
+                    | DnsServerKind::Endpoint { .. }
+            )
+        })
+        .map(|s| s.tag.as_str())
+        .collect();
     for rule in &options.dns.rules {
-        check_dns_rule(rule, &dns_tags, &inbound_tags, &rule_set_tags, problems);
+        check_dns_rule(
+            &dns_capable,
+            rule,
+            &dns_tags,
+            &inbound_tags,
+            &rule_set_tags,
+            problems,
+        );
     }
     // dns/router.go validateLegacyDNSModeDisabledRules +
     // validateRuleActionServers: evaluate tags are defined
@@ -792,6 +878,12 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             "domain_resolver",
             problems,
         );
+        if let Some(tag) = endpoint
+            .inner_domain_resolver()
+            .and_then(|r| r.server_tag())
+        {
+            check_dns_ref(tag, "endpoint inner_domain_resolver", problems);
+        }
     }
     for service in &options.services {
         check_resolver(
@@ -830,13 +922,23 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         check_dns_ref(tag, "ntp domain_resolver", problems);
     }
     for outbound in &options.outbounds {
+        if let OutboundKind::Socks {
+            version,
+            inner_domain_resolver,
+            ..
+        } = &outbound.kind
+        {
+            if version == "4" {
+                check_resolver(
+                    inner_domain_resolver,
+                    "socks4 inner_domain_resolver",
+                    problems,
+                );
+            }
+        }
         match &outbound.kind {
-            // HTTP and SSH construct a resolver for a detoured TCP server
-            // name, never for an IP literal (common/dialer/dialer.go).
             OutboundKind::Http {
                 server,
-                version: 0..=2,
-                detour: Some(_),
                 domain_resolver,
                 ..
             }

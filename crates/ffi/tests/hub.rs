@@ -962,3 +962,51 @@ fn hub_generation_belongs_to_the_operation_handle() {
         client.call_ok("service.destroy", json!({"service": handle}));
     }
 }
+
+#[test]
+fn config_p1_local_rule_failure_keeps_the_running_service() {
+    let client = Client::open();
+    let base = json!({"outbounds":[{"type":"direct","tag":"out"}]}).to_string();
+    let created = client.call_ok("service.create", json!({"config":base,"platform":"none"}));
+    let service = created["service"].as_u64().unwrap();
+    let handle = json!({"service":service});
+    client.call_ok("service.start", handle.clone());
+    let start_time = || {
+        client.call_ok("service.startedAt", handle.clone())["started_at"]
+            .as_i64()
+            .unwrap()
+    };
+    let first = start_time();
+    assert!(first > 0);
+    let dir = std::env::temp_dir().join(format!("local-rules-{}-{}", std::process::id(), first));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("rules.json");
+    let candidate = json!({
+        "outbounds":[{"type":"direct","tag":"out"}],
+        "route":{"rule_set":[{"type":"local","tag":"probe","format":"source","path":file}]}
+    })
+    .to_string();
+    for truncated in [false, true] {
+        if truncated {
+            std::fs::write(&file, br#"{"version":"#).unwrap();
+        }
+        assert!(client
+            .call("config.check", json!({"config":candidate}))
+            .is_err());
+        for method in ["service.reload", "service.start"] {
+            assert!(client
+                .call(method, json!({"service":service,"config":candidate}))
+                .is_err());
+            assert_eq!(start_time(), first);
+        }
+    }
+    std::fs::write(&file, br#"{"version":3,"rules":[{"domain":"probe.test"}]}"#).unwrap();
+    client.call_ok("config.check", json!({"config":candidate}));
+    client.call_ok(
+        "service.reload",
+        json!({"service":service,"config":candidate}),
+    );
+    client.call_ok("service.destroy", handle);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

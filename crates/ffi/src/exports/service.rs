@@ -180,7 +180,8 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
 }
 
 /// reF1nd daemon/started_service.go StartOrReloadService serializes the
-/// whole replacement and retires the previous instance before construction.
+/// whole replacement. Check local rule sets before retiring a working
+/// instance. Keep the hub's existing teardown order for other configs.
 pub(crate) unsafe fn impl_configured_start(
     service: *mut SbService,
     config: *const c_char,
@@ -198,9 +199,23 @@ pub(crate) unsafe fn impl_configured_start(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        let prepared = match preflight.then(|| precheck_config(&config)).transpose() {
-            Ok(prepared) => prepared,
-            Err(error) => return fail(err_out, SBFFI_ERROR, error),
+        let candidate = ServiceConfig::parse(&config);
+        let check_now = preflight
+            || candidate.as_ref().is_ok_and(|c| {
+                c.prepared
+                    .options()
+                    .route
+                    .rule_sets
+                    .iter()
+                    .any(|set| matches!(set.kind, common::RuleSetKind::Local { .. }))
+            });
+        let prepared = if check_now {
+            match candidate.and_then(precheck_prepared) {
+                Ok(validated) => Ok(validated),
+                Err(error) => return fail(err_out, SBFFI_ERROR, error),
+            }
+        } else {
+            candidate
         };
         // One guard across stop+start (see impl_service_start).
         let _lifecycle = match crate::service::acquire_lifecycle("reload", service) {
@@ -225,9 +240,10 @@ pub(crate) unsafe fn impl_configured_start(
                     )
                     .into());
                 }
-                let config = match prepared {
-                    Some(config) => config,
-                    None => precheck_config(&config)?,
+                let config = if check_now {
+                    prepared?
+                } else {
+                    precheck_prepared(prepared?)?
                 };
                 inner.start(intent, Some(config), &_lifecycle.cancel)?;
                 generation = inner.generation;
