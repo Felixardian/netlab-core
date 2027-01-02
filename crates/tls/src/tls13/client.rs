@@ -1682,7 +1682,12 @@ fn hello12<'a>(
         return Err(msg("tls12: invalid server version"));
     }
     let random = r.take(32)?;
-    if random == HRR_RANDOM || matches!(&random[24..], b"DOWNGRD\x01" | b"DOWNGRD\x00") {
+    // RFC 8446 §4.1.3: a 1.3-capable server sets the 1.2 marker even
+    // when we intentionally capped the ClientHello at 1.2.
+    if random == HRR_RANDOM
+        || (shape.versions.contains(&0x0304)
+            && matches!(&random[24..], b"DOWNGRD\x01" | b"DOWNGRD\x00"))
+    {
         return Err(msg("tls12: prohibited downgrade marker or HRR"));
     }
     let sid = r.vec8()?;
@@ -1779,7 +1784,9 @@ fn append12(dst: &mut Vec<u8>, typ: u8, body: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn check_request12(body: &[u8], has_cert: bool) -> Result<(), CoreError> {
+/// Select the configured identity only when the peer accepts its issuer.
+/// A valid request with no matching CA gets an empty Certificate (RFC 5246 §7.4.6).
+fn check_request12(body: &[u8], chain: Option<&[Vec<u8>]>) -> Result<bool, CoreError> {
     let mut r = Reader::new(body);
     let types = r.vec8()?;
     let algs = r.vec16()?;
@@ -1788,20 +1795,34 @@ fn check_request12(body: &[u8], has_cert: bool) -> Result<(), CoreError> {
     if types.is_empty() || algs.is_empty() || algs.len() % 2 != 0 {
         return Err(msg("tls12: malformed CertificateRequest"));
     }
-    let mut ca = Reader::new(issuers);
-    while ca.pos < ca.data.len() {
-        if ca.vec16()?.is_empty() {
-            return Err(msg("tls12: empty CA name"));
+    // Go SupportsCertificate compares RawIssuer on every certificate
+    // in the chain. webpki omits the outer SEQUENCE. Keep only local
+    // names and parse the entire peer vector, even after a match.
+    let mut local = Vec::new();
+    if let Some(chain) = chain {
+        if !types.contains(&64) || !algs.as_chunks::<2>().0.contains(&[4, 3]) {
+            return Err(msg("tls12: unsupported client certificate constraints"));
+        }
+        if issuers.is_empty() {
+            return Ok(true);
+        }
+        for cert in chain {
+            let der = rustls::pki_types::CertificateDer::from(cert.as_slice());
+            let parsed = webpki::EndEntityCert::try_from(&der)
+                .map_err(|_| msg("tls12: malformed client certificate"))?;
+            local.push(rustls::DistinguishedName::in_sequence(parsed.issuer()));
         }
     }
-    if has_cert
-        && (!issuers.is_empty()
-            || !types.contains(&64)
-            || !algs.as_chunks::<2>().0.contains(&[4, 3]))
-    {
-        return Err(msg("tls12: unsupported client certificate constraints"));
+    let mut ca = Reader::new(issuers);
+    let mut matched = false;
+    while ca.pos < ca.data.len() {
+        let name = ca.vec16()?;
+        if name.is_empty() {
+            return Err(msg("tls12: empty CA name"));
+        }
+        matched = matched || local.iter().any(|issuer| issuer.as_ref() == name);
     }
-    Ok(())
+    Ok(matched)
 }
 
 fn verify12(
@@ -2000,8 +2021,11 @@ async fn finish12(
     log.extend_from_slice(&ske);
     let mut done = message12(&mut stream, &mut pending).await?;
     let requested = done[0] == 13;
+    let mut identity = None;
     if requested {
-        check_request12(&done[4..], client.is_some())?;
+        if check_request12(&done[4..], client.map(|(certs, _)| certs.as_slice()))? {
+            identity = client;
+        }
         log.extend_from_slice(&done);
         done = message12(&mut stream, &mut pending).await?;
     }
@@ -2012,7 +2036,7 @@ async fn finish12(
     let start = log.len();
     if requested {
         let mut chain = vec![0; 3];
-        if let Some((certs, _)) = client {
+        if let Some((certs, _)) = identity {
             for c in certs {
                 if c.is_empty() || chain.len() + 3 + c.len() > LIMIT12 {
                     return Err(msg("tls12: invalid client certificate length"));
@@ -2035,7 +2059,7 @@ async fn finish12(
         b"extended master secret",
         hash(&log).as_ref(),
     );
-    if let Some((certs, key)) = client.filter(|_| requested) {
+    if let Some((certs, key)) = identity {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone());
         let cert = rustls::sign::CertifiedKey::from_der(
             certs.iter().cloned().map(Into::into).collect(),
@@ -2337,6 +2361,127 @@ mod server_hello_tests {
 mod u3_tests {
     use super::*;
 
+    // Drive the public entry point from a parsed outbound. Only ephemeral
+    // trust material is filled in after parsing. No network or key files.
+    async fn check_profile(
+        profile: &str,
+        fields: &str,
+        server_max: &str,
+        alpn: &str,
+        mtls: Option<bool>,
+    ) {
+        let cfg = option::parse(&format!(r#"{{"outbounds":[{{"type":"trojan","server":"localhost","server_port":443,
+            "tls":{{"enabled":true,"utls":{{"enabled":true,"fingerprint":"{profile}"}}{fields}}}}}]}}"#)).unwrap();
+        let option::OutboundKind::Trojan {
+            tls: Some(mut tls), ..
+        } = cfg.outbounds.into_iter().next().unwrap().kind
+        else {
+            panic!("missing TLS")
+        };
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut server = common::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            min_version: "1.2".into(),
+            max_version: server_max.into(),
+            ..Default::default()
+        };
+        tls.certificate = server.certificate.clone();
+        if let Some(matching) = mtls {
+            let (root, root_key) = test_ca("root");
+            let key = rcgen::KeyPair::generate().unwrap();
+            let client = rcgen::CertificateParams::new(vec![])
+                .unwrap()
+                .signed_by(&key, &root, &root_key)
+                .unwrap();
+            tls.client_certificate = vec![client.pem()];
+            tls.client_key = vec![key.serialize_pem()];
+            server.client_authentication = if matching {
+                "require-and-verify"
+            } else {
+                "verify-if-given"
+            }
+            .into();
+            server.client_certificate = if matching {
+                vec![server.certificate[0].clone(), root.pem()]
+            } else {
+                server.certificate.clone()
+            };
+        }
+        let config = crate::tls::tls_server_config(&server, &[alpn]).unwrap();
+        let (a, b) = tokio::io::duplex(65536);
+        let (result, peer) = tokio::join!(
+            crate::tls::tls_wrap_alpn(Box::pin(a), &tls, "localhost"),
+            tokio_rustls::TlsAcceptor::from(config).accept(b)
+        );
+        let (mut socket, negotiated) = result.unwrap();
+        let mut peer = peer.unwrap();
+        let session = peer.get_ref().1;
+        let expected = if tls.max_version == "1.2" || server_max == "1.2" {
+            rustls::ProtocolVersion::TLSv1_2
+        } else {
+            rustls::ProtocolVersion::TLSv1_3
+        };
+        assert_eq!(session.protocol_version(), Some(expected));
+        assert!(session.negotiated_cipher_suite().is_some());
+        assert_eq!(session.alpn_protocol(), Some(alpn.as_bytes()));
+        assert_eq!(negotiated.as_deref(), Some(alpn));
+        assert_eq!(
+            session.peer_certificates().is_some_and(|c| !c.is_empty()),
+            mtls == Some(true)
+        );
+        socket.write_all(b"ok").await.unwrap();
+        socket.flush().await.unwrap();
+        let mut reply = [0; 2];
+        peer.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+    }
+
+    #[tokio::test]
+    async fn p1_t01_capped_client_with_dual_server() {
+        check_profile(
+            "firefox",
+            r#","max_version":"1.2","alpn":["h2"]"#,
+            "1.3",
+            "h2",
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn p1_t02_implicit_and_custom_alpn() {
+        for profile in ["firefox", "safari"] {
+            check_profile(profile, "", "1.2", "h2", None).await;
+            check_profile(profile, "", "1.3", "h2", None).await;
+            check_profile(profile, r#","alpn":["test/1"]"#, "1.3", "test/1", None).await;
+            check_profile(profile, r#","alpn":["test/1"]"#, "1.2", "test/1", None).await;
+            check_profile(
+                profile,
+                r#","max_version":"1.2","alpn":["test/1"]"#,
+                "1.2",
+                "test/1",
+                None,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_t03_client_identity_matches_issuer_hints() {
+        for matching in [true, false] {
+            check_profile(
+                "safari",
+                r#","max_version":"1.2","alpn":["h2"]"#,
+                "1.2",
+                "h2",
+                Some(matching),
+            )
+            .await;
+        }
+    }
+
     #[tokio::test]
     async fn batch135_tls12_verified_http() {
         for (name, alpn, max) in [
@@ -2430,11 +2575,60 @@ mod u3_tests {
         assert_eq!(resolve(&t).unwrap().offered_versions, [V12]);
         t.max_version.clear();
         t.alpn.clear();
-        assert_eq!(resolve(&t).unwrap().offered_versions, [V13]);
+        assert_eq!(resolve(&t).unwrap().offered_versions, [V13, V12]);
         t.alpn.push("http/1.1".into());
         for name in ["ios", "android", "360", "random", "randomized"] {
             t.utls.as_mut().unwrap().fingerprint = name.into();
             assert!(!crate::tls_dispatch::handwritten_tls12(&t, false));
+        }
+    }
+
+    fn test_ca(name: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    #[test]
+    fn p1_t03_request_checks_the_whole_list_and_chain() {
+        let (root, key) = test_ca("root");
+        let inter_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "intermediate");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let inter = params.signed_by(&inter_key, &root, &key).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![])
+            .unwrap()
+            .signed_by(&rcgen::KeyPair::generate().unwrap(), &inter, &inter_key)
+            .unwrap();
+        let chain = [leaf.der().to_vec(), inter.der().to_vec()];
+        let mut pool = rustls::RootCertStore::empty();
+        pool.add(root.der().clone()).unwrap();
+        let mut names = Vec::new();
+        for dn in pool.subjects() {
+            names.extend_from_slice(&(dn.as_ref().len() as u16).to_be_bytes());
+            names.extend_from_slice(dn.as_ref());
+        }
+        let request = |names: &[u8]| {
+            let mut req = vec![1, 64, 0, 2, 4, 3];
+            req.extend_from_slice(&(names.len() as u16).to_be_bytes());
+            req.extend_from_slice(names);
+            req
+        };
+        assert!(check_request12(&request(&names), Some(&chain)).unwrap());
+        assert!(!check_request12(&request(&names), Some(&chain[..1])).unwrap());
+        assert!(!check_request12(&request(&names), None).unwrap());
+        for tail in [&[0, 0][..], &[0, 2, 1], &[0]] {
+            let mut bad = names.clone();
+            bad.extend_from_slice(tail);
+            assert!(check_request12(&request(&bad), Some(&chain)).is_err());
+            assert!(check_request12(&request(&bad), None).is_err());
         }
     }
 
@@ -2480,9 +2674,9 @@ mod u3_tests {
         assert!(!check(&[0, 43, 0, 2, 3, 4], None));
         assert!(!check(&[0, 23, 0, 0], None));
         assert!(!check(&[0, 16, 0, 5, 0, 3, 2, b'h', b'2'], None));
-        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0], true).is_ok());
-        assert!(check_request12(&[1, 1, 0, 2, 4, 1, 0, 0], true).is_err());
-        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0, 0], false).is_err());
+        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0], Some(&[])).unwrap());
+        assert!(check_request12(&[1, 1, 0, 2, 4, 1, 0, 0], Some(&[])).is_err());
+        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0, 0], None).is_err());
     }
 
     fn records() -> Records12 {

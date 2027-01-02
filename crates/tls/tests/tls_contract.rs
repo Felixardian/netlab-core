@@ -136,7 +136,7 @@ fn version_matrix_six_cases() {
         assert_eq!(result.is_ok(), tls13_ok, "tls13 {min}/{max}: {result:?}");
         if let Ok(resolved) = result {
             assert_eq!(resolved.backend, TlsBackend::CustomTls13);
-            assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+            assert_eq!(resolved.offered_versions, plain.unwrap().1);
         }
     }
 }
@@ -154,10 +154,10 @@ fn seven_entries_one_contract() {
     assert_eq!(chrome.backend, TlsBackend::CustomTls13);
     assert_eq!(chrome.fork_profile().unwrap().name, "chrome_133");
     assert!(chrome.offered_versions.contains(&TlsVersion::V13));
-    // 3. Other fingerprint -> custom TLS 1.3, offers only 1.3.
+    // 3. Firefox offers both versions without explicit ALPN.
     let firefox = tcp(&utls("firefox")).unwrap();
     assert_eq!(firefox.backend, TlsBackend::CustomTls13);
-    assert_eq!(firefox.offered_versions, [TlsVersion::V13]);
+    assert_eq!(firefox.offered_versions, [TlsVersion::V13, TlsVersion::V12]);
     // 4. REALITY -> custom TLS 1.3 + reality-auth policy;
     //    max=1.2 errors pre-handshake.
     let mut reality = utls("chrome");

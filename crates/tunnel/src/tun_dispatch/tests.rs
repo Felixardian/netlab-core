@@ -1436,3 +1436,152 @@ fn idle_dispatcher_parks_and_pending_log_uses_short_gate() {
     dispatcher.inner.lock().unwrap().exhausted_pending_log = true;
     assert_eq!(dispatcher.next_sweep_delay(), Some(Duration::ZERO));
 }
+
+#[test]
+fn p1_f01_icmp_requires_exact_udp_flow() {
+    // Even when reply filtering admits another port, that port cannot
+    // close a different UDP flow. Test both quote directions.
+    for reply in [false, true] {
+        let (d, _rx) = dispatcher();
+        let sent = udp_packet(CLIENT, 8301, SERVER, 53, b"q");
+        judge(&d, sent.clone(), accept_verdict(None, false));
+        let error = |port, ty, code| {
+            let quoted = if reply {
+                udp_packet(SERVER, port, CLIENT, 8301, b"r")
+            } else {
+                udp_packet(CLIENT, 8301, SERVER, port, b"q")
+            };
+            let mut rest = vec![0; 4];
+            rest.extend_from_slice(&quoted[..28]);
+            icmp_packet(CLIENT, SERVER, ty, code, &rest)
+        };
+        let mut short = vec![0; 4];
+        short.extend_from_slice(&sent[..24]);
+        let _ = d.begin(icmp_packet(CLIENT, SERVER, 3, 3, &short));
+        assert_eq!(d.udp_session_count(), 1);
+        for (port, ty, code) in [(54, 3, 3), (53, 3, 4), (53, 5, 1), (53, 4, 0)] {
+            let _ = d.begin(error(port, ty, code));
+            assert_eq!(
+                d.udp_session_count(),
+                1,
+                "port={port}, type={ty}, code={code}"
+            );
+        }
+        let _ = d.begin(error(53, 3, 3));
+        assert_eq!(d.udp_session_count(), 0);
+        assert!(matches!(d.begin(sent), Begin::Outputs(_)));
+    }
+}
+
+#[test]
+fn p1_f03_bounded_accepted_and_forwarded_udp_peers() {
+    for forwarded in [false, true] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let d = FlowDispatcher::new(
+            DispatcherConfig {
+                udp_mapping: NatBehavior::EndpointIndependent,
+                udp_filtering: NatBehavior::AddressDependent,
+                ..Default::default()
+            },
+            tx,
+        );
+        let port = FakePort::new();
+        let addr = |i: usize| [198, 51, (i >> 8) as u8, i as u8];
+        let mut session = None;
+        let mut send = |i| {
+            let verdict = if forwarded {
+                flow_verdict(&port, None)
+            } else {
+                accept_verdict(None, false)
+            };
+            let out = judge(&d, udp_packet(CLIENT, 8400, addr(i), 53, b"q"), verdict);
+            if let Some(DispatchOutput::Udp { session: id, .. }) = out.first() {
+                session = *id;
+            }
+        };
+        let cap = crate::udp::SENT_PEERS_MAX;
+        for i in 1..=cap {
+            send(i);
+        }
+        send(1); // A cached hit must refresh the peer.
+        send(cap + 1);
+        for (i, accepted) in [(1, true), (2, false), (cap + 1, true)] {
+            let ip = addr(i);
+            if forwarded {
+                let _ = port.deliver_return(&udp_packet(ip, 54, [192, 0, 2, 1], 8400, b"r"));
+            } else {
+                d.udp_reply(
+                    session.unwrap(),
+                    common::UdpAddr::new(Ipv4Addr::from(ip).to_string(), 54),
+                    b"r",
+                );
+            }
+            assert_eq!(
+                rx.try_recv().is_ok(),
+                accepted,
+                "forwarded={forwarded} peer={i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_f01_ipv6_shared_session_survives_other_flow_errors() {
+    let (d, mut rx) = dispatcher();
+    let client: IpAddr = "2001:db8:1::2".parse().unwrap();
+    let server: IpAddr = "2001:db8:2::7".parse().unwrap();
+    let send = |port| common::build_udp_packet(client, 8301, server, port, b"q");
+    let reply = |port| common::build_udp_packet(server, port, client, 8301, b"r");
+    let open = |port| match judge(&d, send(port), accept_verdict(None, false))[0] {
+        DispatchOutput::Udp {
+            session: Some(id), ..
+        } => id,
+        _ => panic!("expected UDP session"),
+    };
+    let id = open(53);
+    assert_eq!(open(123), id);
+    let _ = d.begin(build_icmp_unreachable(&reply(54), true));
+    let _ = d.begin(common::addr::build_icmp_packet_too_big(&reply(53), 1280));
+    assert_eq!(open(53), id);
+    let _ = d.begin(build_icmp_unreachable(&reply(53), true));
+    assert!(
+        matches!(d.begin(send(53)), Begin::Outputs(v) if matches!(v[0], DispatchOutput::Consumed))
+    );
+    assert_eq!(open(123), id);
+    d.udp_reply(id, common::UdpAddr::new(server.to_string(), 123), b"r");
+    assert_eq!(
+        packet_info(&rx.try_recv().unwrap()).unwrap().source.port(),
+        123
+    );
+    let _ = d.begin(build_icmp_unreachable(&reply(123), true));
+    assert_eq!(d.udp_session_count(), 0);
+}
+
+#[test]
+fn p1_f03_filter_modes_use_only_their_own_keys() {
+    use NatBehavior::*;
+    let addr = |port| SocketAddr::new(SERVER.into(), port);
+    for mode in [
+        EndpointIndependent,
+        AddressDependent,
+        AddressAndPortDependent,
+    ] {
+        let mut peers = UdpPeers::default();
+        let cap = crate::udp::SENT_PEERS_MAX;
+        for port in 1..=cap + 1 {
+            peers.record(mode, addr(port as u16));
+        }
+        let expected = match mode {
+            EndpointIndependent => 0,
+            AddressDependent => 1,
+            AddressAndPortDependent => cap,
+        };
+        assert_eq!(peers.0.len(), expected);
+        assert_eq!(peers.allows(mode, addr(1)), mode != AddressAndPortDependent);
+        assert!(peers.allows(mode, addr(2)));
+        assert_eq!(
+            peers.allows(mode, SocketAddr::new(CLIENT.into(), 2)),
+            mode == EndpointIndependent
+        );
+    }
+}

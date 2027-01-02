@@ -44,7 +44,7 @@ use adapter::{
 };
 use common::{build_icmp_echo_reply, build_icmp_info_reply, build_icmp_unreachable};
 use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -260,13 +260,52 @@ struct MappingKey {
     egress_class: u32,
 }
 
+/// Only retain the key used by this filtering mode. Repeated sends
+/// refresh the LRU, including traffic on an already judged flow.
+#[derive(Default)]
+struct UdpPeers(hashlink::LinkedHashSet<SocketAddr>);
+
+impl UdpPeers {
+    fn key(mode: NatBehavior, peer: SocketAddr) -> Option<SocketAddr> {
+        match mode {
+            NatBehavior::EndpointIndependent => None,
+            NatBehavior::AddressDependent => Some(SocketAddr::new(peer.ip(), 0)),
+            NatBehavior::AddressAndPortDependent => Some(peer),
+        }
+    }
+
+    fn new(mode: NatBehavior, peer: SocketAddr) -> Self {
+        let mut peers = Self::default();
+        peers.record(mode, peer);
+        peers
+    }
+
+    fn record(&mut self, mode: NatBehavior, peer: SocketAddr) {
+        if let Some(key) = Self::key(mode, peer) {
+            self.0.insert(key);
+            if self.0.len() > crate::udp::SENT_PEERS_MAX {
+                self.0.pop_front();
+            }
+        }
+    }
+
+    fn heap_estimate(&self) -> usize {
+        // Table buckets and the two links on each LRU node.
+        self.0.capacity() * (std::mem::size_of::<usize>() + 1)
+            + self.0.len() * (std::mem::size_of::<SocketAddr>() + 2 * std::mem::size_of::<usize>())
+    }
+
+    fn allows(&self, mode: NatBehavior, peer: SocketAddr) -> bool {
+        Self::key(mode, peer).is_none_or(|key| self.0.contains(&key))
+    }
+}
+
 struct MappingState {
     selector: u16,
     port_addr: IpAddr,
     anchor: FlowKey,
     refs: usize,
-    contacted_addrs: HashSet<IpAddr>,
-    contacted: HashSet<SocketAddr>,
+    peers: UdpPeers,
 }
 
 struct FlowState {
@@ -311,8 +350,7 @@ struct UdpAcceptSession {
     target_host: String,
     target_port: u16,
     disable_unmapping: bool,
-    contacted_addrs: HashSet<IpAddr>,
-    contacted: HashSet<SocketAddr>,
+    peers: UdpPeers,
     refs: usize,
     last_active: Instant,
     closed: bool,
@@ -988,6 +1026,13 @@ impl FlowDispatcher {
                         finished = true;
                     }
                 }
+                if let Some(mapping) = flow
+                    .mapping_key
+                    .as_ref()
+                    .and_then(|key| inner.mappings.get_mut(key))
+                {
+                    mapping.peers.record(self.config.udp_filtering, flow.server);
+                }
                 entry.idle = self.flow_idle(flow);
                 entry.deadline = now + entry.idle;
                 let outputs = self.forward_to_port(flow, info, &packet);
@@ -1194,8 +1239,9 @@ impl FlowDispatcher {
                 if !session.closed {
                     session.refs += 1;
                     session.last_active = now;
-                    session.contacted_addrs.insert(info.destination.ip());
-                    session.contacted.insert(info.destination);
+                    session
+                        .peers
+                        .record(self.config.udp_filtering, info.destination);
                     return id;
                 }
             }
@@ -1238,8 +1284,7 @@ impl FlowDispatcher {
             target_host: target_host.clone(),
             target_port,
             disable_unmapping: verdict.udp_disable_domain_unmapping,
-            contacted_addrs: HashSet::from([info.destination.ip()]),
-            contacted: HashSet::from([info.destination]),
+            peers: UdpPeers::new(self.config.udp_filtering, info.destination),
             refs: 1,
             last_active: now,
             closed: false,
@@ -1276,8 +1321,9 @@ impl FlowDispatcher {
         if let Some((_, session)) = inner.udp_by_id.get(&id) {
             let mut session = session.lock().unwrap();
             session.last_active = now;
-            session.contacted_addrs.insert(info.destination.ip());
-            session.contacted.insert(info.destination);
+            session
+                .peers
+                .record(self.config.udp_filtering, info.destination);
         }
         StatsInner::bump(&self.stats.udp_accepted);
     }
@@ -1335,24 +1381,19 @@ impl FlowDispatcher {
             // Filtering (sing-tun udp_nat.go allowPeer) applies
             // to the presented source, as upstream where the
             // NAT conn rewrites before the writer filters.
-            let allowed = match self.config.udp_filtering {
-                NatBehavior::EndpointIndependent => true,
-                NatBehavior::AddressDependent => {
-                    reply_ip.is_some_and(|ip| session.contacted_addrs.contains(&ip))
-                }
-                NatBehavior::AddressAndPortDependent => reply_ip
-                    .is_some_and(|ip| session.contacted.contains(&SocketAddr::new(ip, reply_port))),
-            };
-            if !allowed {
-                StatsInner::bump(&self.stats.udp_reply_filtered);
-                return;
-            }
             let Some(reply_ip) = reply_ip else {
                 // Domain reply source with nothing to unmap to:
                 // cannot synthesize a packet.
                 StatsInner::bump(&self.stats.udp_reply_filtered);
                 return;
             };
+            if !session.peers.allows(
+                self.config.udp_filtering,
+                SocketAddr::new(reply_ip, reply_port),
+            ) {
+                StatsInner::bump(&self.stats.udp_reply_filtered);
+                return;
+            }
             session.last_active = now;
             common::build_udp_packet(
                 reply_ip,
@@ -1441,8 +1482,7 @@ impl FlowDispatcher {
             let session = session.lock().unwrap();
             total += std::mem::size_of::<UdpAcceptSession>()
                 + session.target_host.capacity()
-                + session.contacted_addrs.capacity() * (std::mem::size_of::<IpAddr>() + 1)
-                + session.contacted.capacity() * (std::mem::size_of::<SocketAddr>() + 1);
+                + session.peers.heap_estimate();
         }
         total
     }
@@ -1455,8 +1495,7 @@ impl FlowDispatcher {
         let (embedded, embedded_offset) = embedded_info(packet)?;
         let parsed = parse_ip(packet)?;
         let mut inner = self.inner.lock().unwrap();
-        // Forwarded flow, quoted in either direction.
-        for key in [
+        let keys = [
             FlowKey {
                 protocol: embedded.protocol,
                 source: embedded.source,
@@ -1467,7 +1506,9 @@ impl FlowDispatcher {
                 source: embedded.destination,
                 destination: embedded.source,
             },
-        ] {
+        ];
+        // Forwarded flow, quoted in either direction.
+        for key in keys {
             let Some(entry) = inner.entries.get(&key) else {
                 continue;
             };
@@ -1532,55 +1573,45 @@ impl FlowDispatcher {
             }
             return Some(vec![DispatchOutput::Consumed]);
         }
-        // Accepted UDP session: unreachable/time-exceeded
-        // quoting either direction closes the session
-        // (sing-tun deliverError); Packet Too Big is absorbed
-        // (no per-session PMTU state to clamp).
+        // ICMP quotes identify a flow, not a reply-filter key. In
+        // particular an address-only filter must never authorize closing
+        // another port. A shared session outlives any one of its flows.
         if embedded.protocol == PROTO_UDP {
-            let icmp_type = packet[parsed.payload_offset];
-            let icmp_code = packet[parsed.payload_offset + 1];
-            let too_big = (parsed.protocol == PROTO_ICMPV4 && icmp_type == 3 && icmp_code == 4)
-                || (parsed.protocol == PROTO_ICMPV6 && icmp_type == 2);
-            let session_id = inner.udp_by_id.iter().find_map(|(id, (_, session))| {
-                let session = session.lock().unwrap();
-                let quoted_reply = embedded.destination == session.client
-                    && (session.contacted.contains(&embedded.source)
-                        || session.contacted_addrs.contains(&embedded.source.ip()));
-                let quoted_send = embedded.source == session.client
-                    && (session.contacted.contains(&embedded.destination)
-                        || session.contacted_addrs.contains(&embedded.destination.ip()));
-                (quoted_reply || quoted_send).then_some(*id)
-            });
-            if let Some(id) = session_id {
-                if too_big {
-                    StatsInner::bump(&self.stats.icmp_error_translated);
-                    return Some(vec![DispatchOutput::Consumed]);
+            let ty = packet[parsed.payload_offset];
+            let code = packet[parsed.payload_offset + 1];
+            let ptb = matches!(
+                (parsed.protocol, ty, code),
+                (PROTO_ICMPV4, 3, 4) | (PROTO_ICMPV6, 2, _)
+            );
+            if !ptb
+                && !matches!(
+                    (parsed.protocol, ty),
+                    (PROTO_ICMPV4, 3 | 11 | 12) | (PROTO_ICMPV6, 1 | 3 | 4)
+                )
+            {
+                return None;
+            }
+            // A partial UDP header can identify ports for translation
+            // but is insufficient evidence to close a live binding.
+            if packet.len() < embedded_offset + embedded.payload_offset + 8 {
+                return None;
+            }
+            let now = Instant::now();
+            for key in keys {
+                let Some(entry) = inner.entries.get(&key) else {
+                    continue;
+                };
+                let EntryKind::Accept(state) = &entry.kind else {
+                    continue;
+                };
+                if !state
+                    .udp_session
+                    .is_some_and(|id| inner.udp_by_id.contains_key(&id))
+                    || self.entry_expired(&inner, entry, now)
+                {
+                    continue;
                 }
-                if let Some((key, session)) = inner.udp_by_id.remove(&id) {
-                    session.lock().unwrap().closed = true;
-                    inner.udp_sessions.remove(&key);
-                }
-                // Tombstone accept entries bound to the session
-                // so in-flight packets drop instead of
-                // recreating instantly; the next flow after the
-                // tombstone re-judges.
-                let keys: Vec<FlowKey> = inner
-                    .entries
-                    .iter()
-                    .filter(|(_, entry)| {
-                        matches!(&entry.kind, EntryKind::Accept(state) if state.udp_session == Some(id))
-                    })
-                    .map(|(key, _)| *key)
-                    .collect();
-                let now = Instant::now();
-                for key in keys {
-                    // Session already removed; clear the binding
-                    // so tombstone does not double-detach.
-                    if let Some(entry) = inner.entries.get_mut(&key) {
-                        if let EntryKind::Accept(state) = &mut entry.kind {
-                            state.udp_session = None;
-                        }
-                    }
+                if !ptb {
                     self.tombstone(&mut inner, key, now);
                 }
                 StatsInner::bump(&self.stats.icmp_error_translated);
@@ -1872,8 +1903,7 @@ impl FlowDispatcher {
         let selector = if let Some(mapping_key) = &mapping_key {
             if let Some(mapping) = inner.mappings.get_mut(mapping_key) {
                 mapping.refs += 1;
-                mapping.contacted_addrs.insert(server.ip());
-                mapping.contacted.insert(server);
+                mapping.peers.record(self.config.udp_filtering, server);
                 Some(mapping.selector)
             } else {
                 None
@@ -1929,8 +1959,7 @@ impl FlowDispatcher {
                     port_addr,
                     anchor: key,
                     refs: 1,
-                    contacted_addrs: HashSet::from([server.ip()]),
-                    contacted: HashSet::from([server]),
+                    peers: UdpPeers::new(self.config.udp_filtering, server),
                 });
         }
         let reverse_key = ReverseKey {
@@ -2190,14 +2219,7 @@ impl FlowDispatcher {
             {
                 continue;
             }
-            let allowed = match self.config.udp_filtering {
-                NatBehavior::EndpointIndependent => true,
-                NatBehavior::AddressDependent => {
-                    mapping.contacted_addrs.contains(&info.source.ip())
-                }
-                NatBehavior::AddressAndPortDependent => mapping.contacted.contains(&info.source),
-            };
-            if allowed {
+            if mapping.peers.allows(self.config.udp_filtering, info.source) {
                 return Some(mapping.anchor);
             }
         }

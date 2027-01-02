@@ -494,18 +494,22 @@ mod tests {
     fn trust_anchors_cached_by_pool_content() {
         // C2 residual: anchors are derived once per pool,
         // not per handshake; a different pool re-derives.
+        // Parallel handshakes with other roots can evict the global
+        // entry between our two lookups. Exercise the same cache in isolation.
+        let cache = Default::default();
+        let lookup = |roots: &[Vec<u8>]| crate::tls13::cached_anchors(roots, &cache);
         let mozilla = CertificateStore::new(options("mozilla"), None).unwrap();
         let roots = mozilla.roots().unwrap();
-        let first = crate::tls13::anchors_for_roots(&roots);
+        let first = lookup(&roots);
         assert_eq!(first.len(), 173);
-        let second = crate::tls13::anchors_for_roots(&roots);
+        let second = lookup(&roots);
         assert!(std::sync::Arc::ptr_eq(&first, &second));
         let chrome = CertificateStore::new(options("chrome"), None).unwrap();
-        let other = crate::tls13::anchors_for_roots(&chrome.roots().unwrap());
+        let other = lookup(&chrome.roots().unwrap());
         assert_eq!(other.len(), 107);
         assert!(!std::sync::Arc::ptr_eq(&first, &other));
         // Empty pool (store: none) derives no anchors.
-        assert!(crate::tls13::anchors_for_roots(&[]).is_empty());
+        assert!(lookup(&[]).is_empty());
     }
 
     #[test]

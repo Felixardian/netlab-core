@@ -140,6 +140,12 @@ oom-killer memory-pressure callback) and
   tuple), filtering on the presented (post-unmapping)
   source, `udp_nat_max` cap with least-recently-active
   eviction, reply activity extends the accept entry.
+  Accepted sessions and forwarding mappings retain up to
+  1024 filter keys each (SENT_PEERS_MAX), refreshed by sends.
+  Address filtering stores IPs, address-and-port filtering
+  stores full peers, and independent filtering stores none.
+  This local LRU differs from sing-tun's shared filter cache.
+  Exact reverse flows retain their own lookup.
   Egress-interface classification is longest-prefix match
   over global-unicast prefixes of up/broadcast/non-loopback/
   non-point-to-point interfaces (`crates/common/src/egress.rs`,
@@ -167,10 +173,13 @@ oom-killer memory-pressure callback) and
   generated. Ingress ICMP errors: quoted flow packets
   translate into the flow port (embedded tuple rewritten
   to the NAT/server view, checksums fixed); errors quoting
-  an accepted UDP session close it and tombstone its
-  entries (Packet Too Big absorbed, no per-session PMTU
-  state); other errors go to the stack (accepted-TCP
-  PMTU). Return-path translation covers all error types
+  an accepted UDP flow require the full UDP header and an
+  exact active tuple in either direction. Unreachable,
+  time-exceeded and parameter-problem tombstone that flow.
+  The session closes on its last binding. Packet Too Big
+  is absorbed and redirects do not close sessions. Other
+  errors go to the stack (accepted-TCP PMTU). Return-path
+  translation covers all error types
   incl. ICMPv6 Packet Too Big, with a UDP mapping
   fallback for errors quoting a non-first peer.
   Unsolicited echo replies and link-local control

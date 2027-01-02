@@ -53,7 +53,7 @@ pub(super) fn parse_tcp(packet: &[u8], parsed: &crate::stack::ParsedPacket) -> O
     }
     let ecn = match parsed.src {
         IpAddr::V4(_) => packet[1] & 0x03,
-        IpAddr::V6(_) => ((packet[1] & 0x0f) << 2 | packet[2] >> 6) & 0x03,
+        IpAddr::V6(_) => (packet[1] >> 4) & 0x03,
     };
     let mut out = Segment {
         src: (parsed.src, u16::from_be_bytes([seg[0], seg[1]])),

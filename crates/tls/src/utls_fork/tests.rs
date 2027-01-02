@@ -251,7 +251,10 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
         let tls = options(fp);
         let r = resolved(&tls);
         assert_eq!(r.backend, TlsBackend::CustomTls13);
-        assert!(r.fork_profile().is_some());
+        assert_eq!(
+            r.fork_profile().is_some(),
+            !matches!(fp, "firefox" | "safari")
+        );
         if let Some(p) = r.fork_profile() {
             assert_eq!(Some(p.name), r.parrot);
         }
@@ -272,7 +275,10 @@ fn rollout_is_by_resolved_profile_and_excludes_special_transports() {
         assert!(resolve(&options(fp), "example.com", &ResolveContext::tcp(false)).is_err());
     }
     assert!(resolved(&options("randomized")).fork_profile().is_none());
-    let mut r = resolved(&options("firefox"));
+    let mut only13 = options("firefox");
+    only13.min_version = "1.3".into();
+    let mut r = resolved(&only13);
+    assert!(r.fork_profile().is_some());
     for i in 0..5 {
         let mut gated = r.clone();
         match i {
@@ -477,6 +483,7 @@ async fn fork_keeps_verification_even_without_sni_and_rejects_wrong_pins() {
     .unwrap();
     for mode in ["valid", "wrong-name", "wrong-pin"] {
         let mut tls = options("firefox");
+        tls.min_version = "1.3".into();
         tls.disable_sni = true;
         tls.insecure = mode == "wrong-pin";
         if tls.insecure {

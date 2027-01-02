@@ -480,8 +480,7 @@ pub(crate) fn client_sni(tls: &TlsOptions, server: &str) -> Option<String> {
 }
 
 /// Limited TLS 1.2 full handshake on the existing handwritten TCP path.
-/// Preserve default hook selection on unconstrained profiles. An explicit
-/// TLS 1.2 cap, or explicit HTTP ALPN, selects the dual-capable implementation.
+/// ALPN controls the protocol offer, independently of TLS version eligibility.
 pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
     tls.utls
         .as_ref()
@@ -491,11 +490,6 @@ pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
         && !tls.kernel_rx
         && !tls.reality.as_ref().is_some_and(|r| r.enabled)
         && !tls.ech.as_ref().is_some_and(|e| e.enabled)
-        && (tls.max_version == "1.2" || !tls.alpn.is_empty())
-        && tls
-            .alpn
-            .iter()
-            .all(|s| matches!(s.as_str(), "http/1.1" | "h2"))
         && matches!(tls.min_version.as_str(), "" | "1.2")
         && matches!(tls.max_version.as_str(), "" | "1.2" | "1.3")
 }
@@ -1114,7 +1108,11 @@ mod tests {
                     let resolved = resolve_tcp(&tls).unwrap();
                     assert_eq!(resolved.backend, backend, "{name}");
                     assert_eq!(resolved.verify_policy, policy);
-                    assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+                    let mut versions = vec![TlsVersion::V13];
+                    if matches!(name, "firefox" | "safari") {
+                        versions.push(TlsVersion::V12);
+                    }
+                    assert_eq!(resolved.offered_versions, versions);
                     let mut only12 = tls.clone();
                     only12.max_version = "1.2".into();
                     if matches!(name, "firefox" | "safari") {
@@ -1181,7 +1179,17 @@ mod tests {
             assert_eq!(resolved.fingerprint.as_deref(), Some(fingerprint));
             assert_eq!(resolved.parrot, Some(parrot), "{fingerprint}");
             let expected = TlsBackend::CustomTls13;
-            assert_eq!(resolved.fork_profile().unwrap().name, parrot);
+            if matches!(fingerprint, "firefox" | "safari") {
+                assert!(resolved.fork_profile().is_none());
+                let mut only13 = utls(fingerprint);
+                only13.min_version = "1.3".into();
+                assert_eq!(
+                    resolve_tcp(&only13).unwrap().fork_profile().unwrap().name,
+                    parrot
+                );
+            } else {
+                assert_eq!(resolved.fork_profile().unwrap().name, parrot);
+            }
             assert_eq!(resolved.backend, expected, "{fingerprint}");
             assert_eq!(resolved.alpn, ["h2", "http/1.1"], "{fingerprint}");
         }
@@ -1649,9 +1657,12 @@ mod tests {
             options.max_version = max.into();
             resolve_tcp(&options)
         };
-        // 1.2/1.3 allow, negotiate 1.3.
+        // 1.2/1.3 offers both versions, in preference order.
         let resolved = case("1.2", "1.3").unwrap();
-        assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+        assert_eq!(
+            resolved.offered_versions,
+            [TlsVersion::V13, TlsVersion::V12]
+        );
         // 1.3/1.3 allow.
         assert!(case("1.3", "1.3").is_ok());
         // A TLS 1.2 cap excludes 1.3 on both paths.
@@ -1777,7 +1788,7 @@ mod tests {
                 options: utls("firefox"),
                 vision: false,
                 backend: Some(TlsBackend::CustomTls13),
-                offered: &[TlsVersion::V13],
+                offered: &[TlsVersion::V13, TlsVersion::V12],
             },
             Row {
                 name: "utls max1.2",
