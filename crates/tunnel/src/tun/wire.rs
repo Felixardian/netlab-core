@@ -501,7 +501,11 @@ impl FragmentCache {
                 on_expiry(first);
             }
             if self.sets.len() >= self.max_sets {
-                return Err(());
+                // Every deadline is created + FRAG_TIMEOUT. Reuse the
+                // earliest slot without reporting a timeout or quoting it.
+                if let Some((&oldest, _)) = self.sets.iter().min_by_key(|(_, set)| set.created) {
+                    self.sets.remove(&oldest);
+                }
             }
         }
         let end = offset + data.len();

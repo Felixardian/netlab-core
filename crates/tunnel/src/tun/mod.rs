@@ -170,7 +170,8 @@ use common::{
 use net::packet_io::{flow_hash, SlabPool};
 use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use netstack::tcp_engine::{
-    BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig, TcpReadChunk,
+    BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig, TcpReadChunk, TcpState,
+    FLAG_ACK, FLAG_SYN,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -445,6 +446,8 @@ impl TunHandle {
 /// backpressure) instead of growing a shared inbound queue
 /// without bound or stalling other flows.
 enum FlowMsg {
+    /// Upstream ready. Resume the pump only after the client's final ACK.
+    Dialed(tokio::sync::oneshot::Sender<()>),
     Data(Vec<u8>),
     /// Upstream EOF: half-close towards the client (FIN).
     Eof,
@@ -558,7 +561,9 @@ struct Flow {
     bridge_eof: bool,
     notified_eof: bool,
     /// Own-engine connection id.
-    conn: Option<ConnId>,
+    conn: ConnId,
+    client_isn: u32,
+    resume: Option<tokio::sync::oneshot::Sender<()>>,
     /// Device queue / engine index owning this flow
     /// (multi-queue flow hashing, batch 4).
     queue: usize,
@@ -567,6 +572,44 @@ struct Flow {
     /// Handshake completed; half-open flows expire after the
     /// transitory timeout.
     established: bool,
+}
+
+/// TCP sniff stops judge_flow_inner with a pre-matched target and no
+/// leaf. It may need a client read first. Local DNS also consumes the
+/// client stream directly. Bypass fallback and plain unjudged targets
+/// still go through dial_accepted, even without a leaf.
+fn client_first(verdict: &FlowVerdict) -> bool {
+    verdict.hijack_dns
+        || (verdict.leaf.is_none()
+            && !verdict.bypass
+            && verdict
+                .target
+                .as_ref()
+                .is_some_and(|target| target.meta.pre_match))
+}
+
+/// A replacement SYN needs its own bridge as well as its own TCP id.
+/// Dropping the old channels cancels a pending dial or ACK wait. This
+/// also covers two SYNs held in one batch during asynchronous judging.
+fn retire_replaced_syn(
+    key: FlowKey,
+    isn: u32,
+    tcp_engines: &mut [Option<TcpEngine>],
+    flows: &mut HashMap<FlowKey, Flow>,
+    index: &mut HashMap<FlowKey, usize>,
+) {
+    let Some(flow) = flows.get(&key) else { return };
+    if flow.client_isn == isn || flow.established {
+        return;
+    }
+    let Some(tcp) = tcp_engines[flow.queue].as_mut() else {
+        return;
+    };
+    if tcp.state(flow.conn) == Some(TcpState::SynReceived) {
+        tcp.forget(flow.conn);
+        flows.remove(&key);
+        index.remove(&key);
+    }
 }
 
 /// Half-open (transitory) flow lifetime: sing-tun
@@ -1009,12 +1052,28 @@ async fn bridge_flow(
     space_wanted: Arc<AtomicBool>,
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
+    defer_syn: bool,
 ) {
-    let Some(upstream) = dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await else {
+    let upstream = tokio::select! {
+        biased;
+        _ = to_stack.closed() => return,
+        result = dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict) => result,
+    };
+    let Some(upstream) = upstream else {
         let _ = to_stack.send(FlowMsg::Abort).await;
         wake.notify_one();
         return;
     };
+    if defer_syn {
+        let (resume, established) = tokio::sync::oneshot::channel();
+        if to_stack.send(FlowMsg::Dialed(resume)).await.is_err() {
+            return;
+        }
+        wake.notify_one();
+        if established.await.is_err() {
+            return;
+        }
+    }
     bridge_pump(upstream, from_stack, to_stack, wake, space_wanted).await;
 }
 
@@ -1525,7 +1584,7 @@ async fn run_stack(
                 let Some(engine_tcp) = tcp_engines[flow.queue].as_mut() else {
                     continue;
                 };
-                let Some(conn) = flow.conn else { continue };
+                let conn = flow.conn;
                 let mut abort = !flow.notified_eof && flow.to_bridge.is_closed();
                 // Backpressure: do not drain the bridge channel
                 // into an unbounded inbound queue while the
@@ -1535,6 +1594,10 @@ async fn run_stack(
                         break;
                     }
                     match flow.from_bridge.try_recv() {
+                        Ok(FlowMsg::Dialed(resume)) => {
+                            engine_tcp.confirm_syn(conn, now_ms);
+                            flow.resume = Some(resume);
+                        }
                         Ok(FlowMsg::Data(data)) => {
                             budget.charge(data.len());
                             flow.inbound_len += data.len();
@@ -1549,14 +1612,24 @@ async fn run_stack(
                     }
                 }
                 if abort {
-                    engine_tcp.abort(conn, now_ms);
+                    if engine_tcp.is_reset(conn) {
+                        engine_tcp.forget(conn);
+                    } else {
+                        engine_tcp.abort(conn, now_ms);
+                    }
                     if let Some(flow) = own_flows.remove(&key) {
                         flow_index.remove(&(flow.src, flow.dst));
                     }
                     continue;
                 }
-                if engine_tcp.is_established(conn) {
+                if !flow.established && engine_tcp.is_established(conn) {
                     flow.established = true;
+                    if let Some(resume) = flow.resume.take() {
+                        let _ = resume.send(());
+                    }
+                }
+                if !flow.established && engine_tcp.state(conn) == Some(TcpState::SynReceived) {
+                    continue;
                 }
                 // Give full bridge chunks to retransmit storage. Retain
                 // a partial head until enough transmit space opens.
@@ -1623,8 +1696,7 @@ async fn run_stack(
                 }
                 let dead = engine_tcp.state(conn).is_none()
                     || engine_tcp.is_reset(conn)
-                    || (engine_tcp.state(conn) == Some(netstack::tcp_engine::TcpState::Closed)
-                        && flow.notified_eof);
+                    || (engine_tcp.state(conn) == Some(TcpState::Closed) && flow.notified_eof);
                 if dead {
                     engine_tcp.forget(conn);
                     if let Some(flow) = own_flows.remove(&key) {
@@ -1652,10 +1724,8 @@ async fn run_stack(
                     .collect();
                 for key in expired {
                     if let Some(flow) = own_flows.remove(&key) {
-                        if let Some(conn) = flow.conn {
-                            if let Some(engine_tcp) = tcp_engines[flow.queue].as_mut() {
-                                engine_tcp.abort(conn, now_ms);
-                            }
+                        if let Some(engine_tcp) = tcp_engines[flow.queue].as_mut() {
+                            engine_tcp.abort(flow.conn, now_ms);
                         }
                         flow_index.remove(&(flow.src, flow.dst));
                         stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
@@ -1757,7 +1827,7 @@ async fn run_stack(
         let mut transitory = false;
         for flow in own_flows.values() {
             transitory |= !flow.established;
-            let Some(conn) = flow.conn else { continue };
+            let conn = flow.conn;
             let Some(tcp) = tcp_engines[flow.queue].as_ref() else {
                 continue;
             };
@@ -1765,13 +1835,15 @@ async fn run_stack(
             // phase. Reap it before parking on a distant dispatch deadline.
             pending |= tcp.state(conn).is_none()
                 || tcp.is_reset(conn)
-                || (flow.notified_eof
-                    && tcp.state(conn) == Some(netstack::tcp_engine::TcpState::Closed));
-            pending |= flow.inbound_len > 0 && tcp.write_space(conn) > 0;
+                || (flow.notified_eof && tcp.state(conn) == Some(TcpState::Closed));
+            pending |= flow.established && flow.inbound_len > 0 && tcp.write_space(conn) > 0;
             // The 256 KiB cap may have delayed an EOF/Abort whose
             // notification was already consumed before this drain.
             pending |= flow.inbound_len < 256 * 1024 && !flow.from_bridge.is_empty();
-            if !flow.notified_eof && (tcp.read_ready_len(conn) > 0 || tcp.peer_eof(conn)) {
+            if flow.established
+                && !flow.notified_eof
+                && (tcp.read_ready_len(conn) > 0 || tcp.peer_eof(conn))
+            {
                 pending |= upload_ready(&flow.to_bridge, &space_wanted);
             }
         }
@@ -2027,7 +2099,12 @@ async fn handle_packet(
         // dispatcher only sees new flows (sing-tun go engine
         // handles known conns before dispatch). System/mixed
         // flows rewrite through the NAT instead.
-        if let Some(&queue) = flow_index.get(&((parsed.src, src_port), (parsed.dst, dst_port))) {
+        let key = ((parsed.src, src_port), (parsed.dst, dst_port));
+        if payload[13] & (FLAG_SYN | FLAG_ACK) == FLAG_SYN {
+            let isn = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            retire_replaced_syn(key, isn, tcp_engines, own_flows, flow_index);
+        }
+        if let Some(&queue) = flow_index.get(&key) {
             if stack_runtime.system.is_some() {
                 stack_runtime.system_forward(packet, &parsed, None, false, host_txs, stats);
             } else if let Some(tcp) = tcp_engines[queue].as_mut() {
@@ -2248,10 +2325,17 @@ fn execute_outputs(
                     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                     let key = ((parsed.src, src_port), (parsed.dst, dst_port));
+                    let client_isn = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                    retire_replaced_syn(key, client_isn, tcp_engines, own_flows, flow_index);
                     if !flow_index.contains_key(&key) {
-                        let conn = tcp_engines[queue]
-                            .as_mut()
-                            .and_then(|engine_tcp| engine_tcp.accept_syn(&packet, now_ms));
+                        let defer_syn = !verdict.as_ref().is_some_and(client_first);
+                        let conn = tcp_engines[queue].as_mut().and_then(|tcp| {
+                            if defer_syn {
+                                tcp.reserve_syn(&packet, now_ms)
+                            } else {
+                                tcp.accept_syn(&packet, now_ms)
+                            }
+                        });
                         drain_engine(&mut tcp_engines[queue], &host_txs[queue], stats);
                         let Some(conn) = conn else {
                             // Capacity: SYN dropped silently
@@ -2273,7 +2357,9 @@ fn execute_outputs(
                                 inbound_off: 0,
                                 bridge_eof: false,
                                 notified_eof: false,
-                                conn: Some(conn),
+                                conn,
+                                client_isn,
+                                resume: None,
                                 queue,
                                 close_write_sent: false,
                                 created: Instant::now(),
@@ -2293,6 +2379,7 @@ fn execute_outputs(
                             space_wanted.clone(),
                             hijack,
                             verdict,
+                            defer_syn,
                         ));
                         continue;
                     }
@@ -2710,8 +2797,8 @@ mod dns_hijack_tests {
         let field = ((more as u16) << 13) | ((offset_bytes / 8) as u16);
         packet.extend_from_slice(&field.to_be_bytes());
         packet.extend_from_slice(&[64, 17, 0, 0]);
-        packet.extend_from_slice(&[10, 0, 0, 2]);
-        packet.extend_from_slice(&[10, 0, 0, 3]);
+        packet.extend_from_slice(&[192, 0, 2, 2]);
+        packet.extend_from_slice(&[192, 0, 2, 3]);
         let sum = super::packet_checksum(&packet);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
@@ -2730,11 +2817,14 @@ mod dns_hijack_tests {
         assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
         assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
         let other = ipv4_fragment(22, 0, true, &[3; 16]);
-        assert!(cache.ingest(&other, |_| unreachable!()).is_err());
         let mut bad_tail = tail.clone();
         bad_tail[10] ^= 1;
         assert!(cache.ingest(&bad_tail, |_| unreachable!()).is_err());
         assert!(cache.ingest(&tail, |_| unreachable!()).unwrap().is_some());
+        assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
+        assert_eq!(cache.ingest(&other, |_| unreachable!()), Ok(None));
+        assert_eq!(cache.sets.len(), 1);
+        assert_eq!(cache.sets.keys().next().unwrap().2, 22);
         assert_eq!(cache.expired, 0);
         assert_eq!(cache.ingest(&head, |_| unreachable!()), Ok(None));
         cache.sets.values_mut().next().unwrap().created -= super::FRAG_TIMEOUT;
@@ -2841,6 +2931,41 @@ mod dns_hijack_tests {
     }
 
     #[test]
+    fn p2_f10_ninth_fragment_replaces_earliest_deadline() {
+        let mut cache = FragmentCache::default();
+        let head = |id| ipv4_fragment(id, 0, true, &[id as u8; 16]);
+        for id in 1..=8 {
+            assert_eq!(cache.ingest(&head(id), |_| unreachable!()), Ok(None));
+        }
+        // Make the earliest deadline independent of key and hash iteration order.
+        for (key, set) in &mut cache.sets {
+            if key.2 == 5 {
+                set.created -= std::time::Duration::from_secs(1);
+            }
+        }
+        let ids = |c: &FragmentCache| {
+            let mut ids: Vec<_> = c.sets.keys().map(|k| k.2).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let oversized = ipv4_fragment(9, 65528, false, &[0; 8]);
+        assert!(cache.ingest(&oversized, |_| unreachable!()).is_err());
+        assert_eq!(cache.ingest(&head(1), |_| unreachable!()), Ok(None));
+        assert_eq!(ids(&cache), [1, 2, 3, 4, 5, 6, 7, 8]);
+        let accepted = cache.ingest(&head(9), |_| unreachable!());
+        assert_eq!(
+            (accepted, ids(&cache)),
+            (Ok(None), vec![1, 2, 3, 4, 6, 7, 8, 9])
+        );
+        assert_eq!(cache.expired, 0);
+        for id in [9, 1] {
+            let whole = cache.push(&ipv4_fragment(id, 16, false, &[42; 8])).unwrap();
+            assert_eq!(&whole[20..36], &[id as u8; 16]);
+            assert_eq!(&whole[36..], &[42; 8]);
+        }
+    }
+
+    #[test]
     fn fragment_cache_entry_cap_and_timeout() {
         // Official sing-tun sizing: 8 entries, 3s expiry.
         assert_eq!(super::FRAG_TIMEOUT, std::time::Duration::from_secs(3));
@@ -2849,7 +2974,8 @@ mod dns_hijack_tests {
         for id in 0..12u16 {
             assert!(cache.push(&ipv4_fragment(id, 0, true, &piece)).is_none());
         }
-        assert_eq!(cache.sets.len(), 8, "entries beyond the cap drop");
+        assert_eq!(cache.sets.len(), 8);
+        assert!(cache.sets.keys().any(|key| key.2 == 11));
         // A set past the timeout does not merge with a new
         // datagram reusing the identification: the tail
         // alone cannot complete it.
@@ -2858,7 +2984,7 @@ mod dns_hijack_tests {
                 std::time::Instant::now() - super::FRAG_TIMEOUT - std::time::Duration::from_secs(1);
         }
         assert!(cache
-            .push(&ipv4_fragment(0, 16, false, &piece[..8]))
+            .push(&ipv4_fragment(11, 16, false, &piece[..8]))
             .is_none());
         assert_eq!(cache.sets.len(), 8);
     }
@@ -3074,6 +3200,9 @@ mod dns_hijack_tests {
         assert!(!looks_like_dns_query(&response));
     }
 }
+
+#[cfg(test)]
+mod handshake_tests;
 
 #[cfg(test)]
 mod bridge_pump_tests {
