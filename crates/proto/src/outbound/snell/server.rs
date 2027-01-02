@@ -349,7 +349,10 @@ pub async fn handle_snell_server(
                             continue;
                         };
                         let mut guard = reply_writer.lock().await;
-                        let encoded = guard.0.encode_packet(&record);
+                        let Ok(encoded) = guard.0.encode_packet(&record) else {
+                            // A reply that cannot fit must never reach the peer as a prefix.
+                            continue;
+                        };
                         if guard.1.write_all(&encoded).await.is_err() {
                             break;
                         }

@@ -372,16 +372,32 @@ impl RecordWriter {
         out
     }
 
-    /// One record per packet (snellv6 shaped.go
-    /// WritePacketBuffer: chunk state advances, the datagram
-    /// is never split). Other kinds keep encode().
-    pub(super) fn encode_packet(&mut self, payload: &[u8]) -> Vec<u8> {
-        if self.kind == RecordKind::V6Shaped {
-            self.shaped_payload_limit();
-            self.shaped_record(payload)
-        } else {
-            self.encode(payload)
+    /// UDP has one record per datagram. Stream growth windows do not
+    /// limit a datagram, but the record format still limits its full size.
+    pub(super) fn encode_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, CoreError> {
+        if payload.len() > self.kind.max_payload() {
+            return Err(msg("snell: payload length exceeds maximum"));
         }
+        Ok(match self.kind {
+            RecordKind::V4 => {
+                // snellv4/record.go and snellv5/record.go WritePacketBuffer.
+                let padding = if self.salt_sent || payload.is_empty() {
+                    0
+                } else {
+                    self.initial_padding_len
+                };
+                self.next_payload_limit();
+                let mut out = Vec::new();
+                self.init(&mut out);
+                self.seal_record(&mut out, payload, padding);
+                out
+            }
+            RecordKind::V6Shaped => {
+                self.shaped_payload_limit();
+                self.shaped_record(payload)
+            }
+            _ => self.encode(payload),
+        })
     }
 
     /// Encode one write (may split into records). Empty payload
@@ -649,4 +665,27 @@ pub(super) fn parse_header(header: &[u8]) -> Result<(usize, usize), CoreError> {
         u16::from_be_bytes([header[3], header[4]]) as usize,
         u16::from_be_bytes([header[5], header[6]]) as usize,
     ))
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+
+    #[test]
+    fn v4_datagrams_ignore_growth_window_but_respect_record_limit() {
+        let mut writer = RecordWriter::new(RecordKind::V4, &random_bytes(16));
+        writer.encode(&[0]); // tunnel request or reply
+        let limit = writer.payload_limit;
+        assert!(limit < 4096);
+        let max = vec![0; MAX_PAYLOAD_V4];
+        // Exactly one sealed header and body, even after a rejected packet.
+        assert!(writer.encode_packet(&vec![0; max.len() + 1]).is_err());
+        assert_eq!(
+            writer.encode_packet(&max).unwrap().len(),
+            max.len() + 7 + 16 + 16
+        );
+        let mut stream = RecordWriter::new(RecordKind::V4, &random_bytes(16));
+        stream.encode(&[0]);
+        assert!(stream.encode(&max).len() > max.len() + 7 + 16 + 16);
+    }
 }

@@ -69,7 +69,7 @@ impl Engine {
         if let Some(version) = uot_version {
             let magic = proto_udp::uot_magic_target(version, inbound);
             let stream = Box::pin(self.dial_leaf(tag, &magic, depth + 1)).await?;
-            return Ok(proto_udp::uot_packet_conn(stream, dst));
+            return Ok(proto_udp::uot_packet_conn_version(stream, dst, version));
         }
         let ctx: Arc<dyn DialContext> = self.clone();
         if !matches!(
@@ -330,7 +330,7 @@ impl Engine {
                         protocol::vless_packet_request(
                             &mut stream,
                             &uuid,
-                            "sp.packet-addr.v2fly.arpa",
+                            proto_udp::PACKETADDR_MAGIC,
                             0,
                         )
                         .await?;
@@ -554,7 +554,7 @@ impl Engine {
                             return Err(msg("packetaddr: domain destination is not supported"));
                         }
                         let magic = Target {
-                            host: "sp.packet-addr.v2fly.arpa".into(),
+                            host: proto_udp::PACKETADDR_MAGIC.into(),
                             port: 0,
                             network: "udp".into(),
                             inbound: inbound.to_string(),
@@ -810,7 +810,7 @@ impl Engine {
                     )
                     .await?;
                     return Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
-                        proto_udp::uot_packet_conn(stream, dst),
+                        proto_udp::uot_packet_conn_version(stream, dst, udp_over_tcp_version),
                     )));
                 }
                 let client = {

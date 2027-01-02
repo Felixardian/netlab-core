@@ -464,7 +464,9 @@ impl QuicUdpSession {
     ) -> Result<(), CoreError> {
         let header = self.header_size(dst);
         let mtu = max_packet_size.saturating_sub(header).max(1);
-        let chunks: Vec<&[u8]> = if payload.len() <= mtu {
+        // sing-quic/tuic/packet.go: only QUIC datagrams need an MTU.
+        // A uni stream carries the whole packet, including an empty one.
+        let chunks: Vec<&[u8]> = if self.udp_stream || payload.len() <= mtu {
             vec![payload]
         } else {
             payload.chunks(mtu).collect()

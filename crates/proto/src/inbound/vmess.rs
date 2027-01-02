@@ -189,7 +189,7 @@ pub async fn handle_vmess_with_mode(
 }
 
 fn is_packetaddr(command: u8, host: &str) -> bool {
-    command == COMMAND_UDP && host == "sp.packet-addr.v2fly.arpa"
+    command == COMMAND_UDP && host == crate::outbound::udp::PACKETADDR_MAGIC
 }
 
 // MUX is a byte stream. A VMess chunk can split a frame anywhere or

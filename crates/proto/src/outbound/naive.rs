@@ -438,7 +438,11 @@ impl NaiveClient {
     {
         let magic = crate::outbound::udp::uot_magic_target(self.params.udp_over_tcp_version, "");
         let stream = self.dial(&magic, connect).await?;
-        Ok(crate::outbound::udp::uot_packet_conn(stream, dst))
+        Ok(crate::outbound::udp::uot_packet_conn_version(
+            stream,
+            dst,
+            self.params.udp_over_tcp_version,
+        ))
     }
 }
 

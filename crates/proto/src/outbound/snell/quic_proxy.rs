@@ -155,7 +155,10 @@ impl adapter::PacketConnection for SnellQuicProxyPacket {
             // Official lazy conn blocks reads until first write
             // initializes; poll for initialization.
             loop {
-                if let Some(conn) = self.inner.lock().await.clone() {
+                // End the guard's lifetime before awaiting I/O. An if-let
+                // scrutinee would keep it alive and block ensure() on send.
+                let conn = self.inner.lock().await.clone();
+                if let Some(conn) = conn {
                     return Box::pin(conn.recv_from()).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

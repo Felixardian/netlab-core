@@ -5,6 +5,23 @@ use super::*;
 
 // ---- tuic server ----
 
+use crate::outbound::quic::{tuic_udp_unpack, QuicUdpMessage, UdpReassembly};
+
+// After version and command: 8 fixed bytes, a maximum-length domain
+// address (family, length, name, port), and a u16-sized payload.
+const MAX_UNI_BODY: usize = 8 + 259 + u16::MAX as usize;
+
+// A peer can send each fragment on a different uni stream. Keep the
+// bounded table local to this connection and separate from datagrams.
+fn unpack_uni_packet(
+    fragments: &std::sync::Mutex<UdpReassembly>,
+    packet: &[u8],
+) -> Result<Option<(u16, QuicUdpMessage)>, CoreError> {
+    let (session, message) = tuic_udp_unpack(packet)?;
+    let message = fragments.lock().unwrap().feed(u32::from(session), message);
+    Ok(message.map(|m| (session, m)))
+}
+
 pub struct TuicServerParams {
     pub users: Vec<common::NamedUser>,
     pub udp_timeout: std::time::Duration,
@@ -154,7 +171,7 @@ pub(super) async fn tuic_connection(
         });
     }
     // Uni streams: authenticate [5,0,uuid,token] and packet
-    // relay [5,2,...] (udp_relay_mode quic / udp_over_stream).
+    // Packet relay on uni streams (udp_relay_mode=quic).
     {
         let engine = engine.clone();
         let conn = conn.clone();
@@ -163,7 +180,9 @@ pub(super) async fn tuic_connection(
         let users = params.users.clone();
         let udp_timeout = params.udp_timeout;
         runtime::spawn_scoped(async move {
+            let fragments = Arc::new(std::sync::Mutex::new(UdpReassembly::default()));
             while let Ok(mut recv) = conn.accept_uni().await {
+                let fragments = fragments.clone();
                 let engine = engine.clone();
                 let conn = conn.clone();
                 let tag = tag.clone();
@@ -187,7 +206,7 @@ pub(super) async fn tuic_connection(
                             }
                         }
                         2 | 3 => {
-                            let Ok(body) = recv.read_to_end(65536).await else {
+                            let Ok(body) = recv.read_to_end(MAX_UNI_BODY).await else {
                                 close_tuic(&conn);
                                 return;
                             };
@@ -238,12 +257,10 @@ pub(super) async fn tuic_connection(
                             let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
                                 return;
                             };
-                            if let Ok((session_id, message)) =
-                                crate::outbound::quic::tuic_udp_unpack(&buf)
-                            {
-                                if message.fragment_total > 1 {
+                            if let Ok(packet) = unpack_uni_packet(&fragments, &buf) {
+                                let Some((session_id, message)) = packet else {
                                     return;
-                                }
+                                };
                                 let (reply_tx, mut reply_rx) =
                                     tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                                 {
@@ -374,5 +391,33 @@ async fn wait_for_auth(
     tokio::select! {
         result = auth.wait_for(Option::is_some) => result.ok()?.clone(),
         _ = conn.closed() => None,
+    }
+}
+
+#[cfg(test)]
+mod uni_tests {
+    use super::*;
+    use crate::outbound::quic::tuic_udp_pack;
+
+    #[test]
+    fn uni_reassembles_by_session_out_of_order_and_only_once() {
+        let table = std::sync::Mutex::new(UdpReassembly::default());
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        let part = |session, index, data: &[u8]| {
+            let wire = tuic_udp_pack(session, 7, 2, index, (index == 0).then_some(&dst), data);
+            unpack_uni_packet(&table, &wire).unwrap()
+        };
+        assert!(part(1, 1, b"b").is_none());
+        assert!(part(1, 1, b"duplicate").is_none());
+        assert!(part(2, 0, b"x").is_none());
+        let (session, msg) = part(1, 0, &vec![1; 1180]).unwrap();
+        assert_eq!(session, 1);
+        assert_eq!(msg.destination, dst);
+        assert_eq!(msg.data.len(), 1181);
+        assert!(msg.data[..1180].iter().all(|&x| x == 1));
+        assert_eq!(msg.data[1180], b'b');
+        assert_eq!(part(2, 1, b"y").unwrap().1.data, b"xy");
+        assert!(part(1, 1, b"late").is_none());
+        assert!(unpack_uni_packet(&table, &[5, 2]).is_err());
     }
 }

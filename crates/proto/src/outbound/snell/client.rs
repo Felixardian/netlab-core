@@ -246,15 +246,17 @@ impl SnellClient {
             None => return Err(msg("snell: server closed before udp reply")),
         }
         Ok(Arc::new(SnellPacket {
-            session: tokio::sync::Mutex::new(session),
-            max_payload: record_kind(&self.params)?.max_payload(),
+            read: tokio::sync::Mutex::new((session.reader, session.read)),
+            write: tokio::sync::Mutex::new((session.writer, session.write)),
         }))
     }
 }
 
 pub(super) struct SnellPacket {
-    pub(super) session: tokio::sync::Mutex<Session>,
-    pub(super) max_payload: usize,
+    // A pending read must leave the opposite direction available.
+    // Serialize each record codec with its own half of the stream.
+    read: tokio::sync::Mutex<(RecordReader, tokio::io::ReadHalf<BoxStream>)>,
+    write: tokio::sync::Mutex<(RecordWriter, tokio::io::WriteHalf<BoxStream>)>,
 }
 
 /// sing-snell address.go WriteUDPRequestAddress.
@@ -320,20 +322,18 @@ impl adapter::PacketConnection for SnellPacket {
         Box::pin(async move {
             let mut packet = udp_request_address(dst)?;
             packet.extend_from_slice(payload);
-            if packet.len() > self.max_payload {
-                return Err(msg("snell: payload length exceeds maximum"));
-            }
-            let mut session = self.session.lock().await;
-            let encoded = session.writer.encode_packet(&packet);
-            session.write.write_all(&encoded).await?;
+            let mut guard = self.write.lock().await;
+            let (writer, write) = &mut *guard;
+            let encoded = writer.encode_packet(&packet)?;
+            write.write_all(&encoded).await?;
             Ok(())
         })
     }
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
         Box::pin(async move {
-            let mut session = self.session.lock().await;
+            let mut guard = self.read.lock().await;
+            let (reader, read) = &mut *guard;
             loop {
-                let Session { read, reader, .. } = &mut *session;
                 match reader.read_record(read).await? {
                     Some(record) => {
                         if record.len() < 8 {

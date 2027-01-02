@@ -507,12 +507,8 @@ async fn handle_mux_stream_inner(
     }
 }
 
-/// UoT server session (sing common/uot server.go + conn.go):
-/// request header `[isConnect u8][destination socksaddr]`,
-/// then v2 non-connect frames `[AddrParser address][u16
-/// length][payload]`, connect/v1 frames `[u16 length]
-/// [payload]` bound to the request destination. Replies
-/// mirror the frame shape.
+/// UoT v1 starts with per-packet addresses. Only v2 has a request
+/// header, and only its connect mode omits addresses in both directions.
 pub async fn handle_uot_server(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
@@ -521,9 +517,14 @@ pub async fn handle_uot_server(
     version: i64,
     user: Option<String>,
 ) -> Result<(), CoreError> {
-    let is_connect = read_exact_vec(&mut stream, 1).await?[0] != 0;
-    let destination = read_socksaddr(&mut stream).await?;
-    let bound = is_connect || version == 1;
+    let destination = if version == 1 {
+        None
+    } else {
+        let is_connect = read_exact_vec(&mut stream, 1).await?[0] != 0;
+        let dst = read_socksaddr(&mut stream).await?;
+        is_connect.then_some(dst)
+    };
+    let bound = destination.is_some();
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) =
         tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
@@ -578,7 +579,7 @@ pub async fn handle_uot_server(
         // it resizes the buffer.
         let mut payload_buf: Vec<u8> = Vec::new();
         loop {
-            let dst = if bound {
+            let dst = if let Some(destination) = &destination {
                 let mut len = [0u8; 2];
                 if stream.read_exact(&mut len).await.is_err() {
                     break Ok(());
