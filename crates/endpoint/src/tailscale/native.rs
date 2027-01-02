@@ -192,6 +192,9 @@ fn preflight(
         Vec::new()
     };
     let mut errors = capability_problems(options);
+    if options.control_url.trim().starts_with("http://") && options.detour.is_some() {
+        errors.push("loopback HTTP control requires a direct connection".into());
+    }
     errors.extend(dialer_problems(dialer));
     relay::validate(options, &mut errors);
     transport::validate(options, &mut errors);
@@ -280,7 +283,7 @@ fn preflight(
 
 pub(super) struct Native {
     pub tag: String,
-    node: Arc<Node>,
+    pub(super) node: Arc<Node>,
     certificates: cert::Manager,
     engine: Weak<dyn DialContext>,
     listeners: Arc<udp::Listeners>,
@@ -293,6 +296,7 @@ pub(super) struct Native {
     idle: Option<Duration>,
     // Closing this sender also works if the endpoint drops outside a Tokio context.
     _stop: oneshot::Sender<()>,
+    stopped: tokio::sync::watch::Receiver<bool>,
     #[cfg(unix)]
     services: services::Owner,
 }
@@ -455,6 +459,7 @@ impl Native {
             Some(setup)
         };
         let (drop_tx, rx) = oneshot::channel();
+        let (complete, stopped) = tokio::sync::watch::channel(false);
         let session = node.clone();
         let shutdown = stop.clone();
         let log_engine = engine_ref.clone();
@@ -493,6 +498,7 @@ impl Native {
             if close {
                 session.close().await;
             }
+            complete.send_replace(true);
         });
         // Interactive login: surface the wait in the log when
         // the URL first appears (it may arrive after start
@@ -542,6 +548,7 @@ impl Native {
             tag,
             node,
             _stop: drop_tx,
+            stopped,
             engine: engine_ref,
             listeners,
             ingress,
@@ -554,6 +561,37 @@ impl Native {
             dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
             idle,
         })
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(super) async fn end_session(&self, logout: bool) -> Result<(), CoreError> {
+        let _lease = self.lease().await?;
+        if logout && matches!(self.node.auth_status(), AuthStatus::Ready) {
+            timeout(self.dial_timeout, self.node.expire_registration())
+                .await
+                .map_err(|_| msg("logout timeout"))?
+                .map_err(msg)?;
+        }
+        self.stop.cancel();
+        let mut done = self.stopped.clone();
+        timeout(Duration::from_secs(15), done.wait_for(|v| *v))
+            .await
+            .map_err(|_| msg("node shutdown timeout"))?
+            .map_err(|_| msg("node shutdown failed"))?;
+        self.node.finish_session(logout).map_err(msg)
+    }
+
+    pub(super) async fn select_exit(&self, id: &str) -> Result<(), CoreError> {
+        let _lease = self.lease().await?;
+        self.node.select_exit(id).await.map_err(msg)
+    }
+    pub(super) async fn ping(&self, peer: IpAddr) -> Result<Duration, CoreError> {
+        let _lease = self.lease().await?;
+        self.node.ping(peer).await.map_err(msg)
     }
 
     pub fn rebind(&self) -> Result<(), CoreError> {
@@ -605,6 +643,56 @@ impl Native {
             ..Default::default()
         }
     }
+    pub(super) fn management_status(&self, key_auth: bool) -> adapter::service::ManagementStatus {
+        use adapter::service::{ManagementPeer, ManagementStatus};
+
+        let Some(view) = self.node.snapshot() else {
+            let auth = self.node.auth_status();
+            return ManagementStatus {
+                state: auth.state_name().into(),
+                login: auth.auth_url().into(),
+                key_auth,
+                ..Default::default()
+            };
+        };
+        let suspended = self.node.suspended();
+        let project = |p: Peer| ManagementPeer {
+            hostname: p.hostname,
+            name: p.name,
+            os: p.services.os,
+            addresses: p.ips.to_vec(),
+            online: p.online && !suspended,
+            selected: view.exit.as_ref() == Some(&p.id),
+            offers_exit: p.offers_exit,
+            active: p.active,
+            rx: p.rx_bytes,
+            tx: p.tx_bytes,
+            expiry: p.key_expiry,
+            id: p.id,
+            expired: p.expired,
+            host_keys: p.services.keys,
+            shared: p.services.sharee_node,
+            seen: p.services.last_seen,
+            can_receive: p.services.send_to,
+            user: p.services.user,
+            account: p.services.login,
+            display: p.services.display_name,
+            avatar: p.services.profile_pic_url,
+        };
+        let mut peers: Vec<_> = view.peers.into_iter().map(project).collect();
+        peers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+        ManagementStatus {
+            state: self.state().into(),
+            suffix: view.suffix.trim_end_matches('.').to_ascii_lowercase(),
+            domains: view.cert_domains,
+            can_share: view.me.services.file_sharing && view.me.services.valid,
+            local: Some(project(view.me)),
+            peers,
+            key_auth,
+            ..Default::default()
+        }
+    }
+
     pub fn peers(&self) -> Result<TailscalePeers, CoreError> {
         let Some(view) = self.node.snapshot() else {
             // Not authorized yet: an empty peer list with the
@@ -686,10 +774,17 @@ impl Native {
         Ok(lease)
     }
     pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
+        self.managed_certificate(domain, Duration::ZERO).await
+    }
+    pub(super) async fn managed_certificate(
+        &self,
+        domain: &str,
+        minimum: Duration,
+    ) -> Result<(String, String), CoreError> {
         let _lease = self.lease().await?;
         tokio::select! {
             _=self.stop.cancelled()=>Err(msg("Tailscale endpoint closed")),
-            result=timeout(Duration::from_secs(180),self.certificates.get(&self.node,domain))=>result.map_err(|_|msg("Tailscale certificate timeout"))?,
+            result=timeout(Duration::from_secs(180),self.certificates.get(&self.node,domain,minimum))=>result.map_err(|_|msg("Tailscale certificate timeout"))?,
         }
     }
     pub async fn dial_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
@@ -1006,6 +1101,19 @@ mod tests {
         };
         (**ts).clone()
     }
+    #[test]
+    fn loopback_control_cannot_use_a_detour() {
+        let opts = TailscaleOptions {
+            control_url: "http://localhost:8040".into(),
+            detour: Some("proxy".into()),
+            ..Default::default()
+        };
+        assert!(preflight(&opts, &Default::default(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("direct connection"));
+    }
+
     #[test]
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     fn native_services_pass_preflight() {

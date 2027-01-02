@@ -47,6 +47,15 @@ pub type TailscaleSession = (TailscaleSessionReader, TailscaleSessionWriter);
 /// the node call, preserving the request contents and
 /// error strings.
 pub trait TailscaleServiceNode: Send + Sync {
+    fn management_status(&self) -> BoxFuture<'_, Result<ManagementStatus, CoreError>>;
+    fn select_exit<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), CoreError>>;
+    fn change_login(&self, logout: bool) -> BoxFuture<'_, Result<(), CoreError>>;
+    fn ping(&self, ip: std::net::IpAddr) -> BoxFuture<'_, Result<std::time::Duration, CoreError>>;
+    fn managed_certificate<'a>(
+        &'a self,
+        domain: &'a str,
+        minimum: std::time::Duration,
+    ) -> BoxFuture<'a, Result<(String, String), CoreError>>;
     fn status<'a>(&'a self) -> BoxFuture<'a, Result<TailscaleServiceStatus, CoreError>>;
     fn cert_pair<'a>(
         &'a self,
@@ -61,4 +70,42 @@ pub trait TailscaleServiceNode: Send + Sync {
         &'a self,
         request_json: String,
     ) -> BoxFuture<'a, Result<TailscaleSession, CoreError>>;
+}
+
+/// Runtime-only projection for the authenticated management stream.
+#[derive(Default)]
+pub struct ManagementStatus {
+    pub key_auth: bool,
+    pub state: String,
+    pub login: String,
+    pub suffix: String,
+    pub domains: Vec<String>,
+    pub can_share: bool,
+    pub local: Option<ManagementPeer>,
+    pub peers: Vec<ManagementPeer>,
+}
+
+#[derive(Default)]
+pub struct ManagementPeer {
+    pub hostname: String,
+    pub name: String,
+    pub os: String,
+    pub addresses: Vec<std::net::IpAddr>,
+    pub online: bool,
+    pub selected: bool,
+    pub offers_exit: bool,
+    pub active: bool,
+    pub rx: u64,
+    pub tx: u64,
+    pub expiry: i64,
+    pub id: String,
+    pub expired: bool,
+    pub host_keys: Vec<String>,
+    pub shared: bool,
+    pub seen: i64,
+    pub can_receive: bool,
+    pub user: i64,
+    pub account: String,
+    pub display: String,
+    pub avatar: String,
 }

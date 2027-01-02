@@ -130,7 +130,8 @@ impl Prepared {
                         || url.password().is_some()
                         || url.query().is_some()
                         || url.fragment().is_some()
-                        || (url.scheme() == "http" && url.host_str() != Some("localhost"))
+                        || (url.scheme() == "http"
+                            && !url.host_str().is_some_and(endpoint::is_loopback_host))
                     {
                         errors.push(problem(
                             "control",

@@ -273,6 +273,33 @@ impl Identity {
         Ok(())
     }
 
+    pub(crate) fn logout_state(&self) -> Result<tailscale::keys::NodeState> {
+        Ok(tailscale::keys::NodeState::from(self.current()?.0))
+    }
+
+    // Called only after the old device has stopped. Never turn a revoked or
+    // expired record into a new identity implicitly.
+    pub(crate) fn finish_session(&mut self, logout: bool) -> Result<()> {
+        let (keys, _) = self.current()?;
+        let next = if logout {
+            PersistState::default()
+        } else {
+            PersistState {
+                machine_key: keys.machine_key.clone(),
+                network_lock_key: keys.network_lock_key.clone(),
+                ..PersistState::default()
+            }
+        };
+        self.phase = Phase::Offline;
+        self.commit(Record::Current {
+            keys: next,
+            expiry: None,
+        })?;
+        self.record = None;
+        self.store = None;
+        Ok(())
+    }
+
     /// Only for joining. A config is not proof of authorization.
     pub fn begin(&mut self) -> Result<Config> {
         self.check_time(Timestamp::now())?;

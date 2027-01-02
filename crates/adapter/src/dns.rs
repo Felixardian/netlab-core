@@ -126,9 +126,12 @@ pub trait DnsContext: Send + Sync {
         &'a self,
         tag: &'a str,
     ) -> BoxFuture<'a, Result<Arc<dyn Endpoint>, CoreError>>;
-    /// Tailscale endpoint node by tag, with the endpoint
-    /// type checks and error strings of the former engine
-    /// lookup.
+    /// Consult only a live DNS view. Rule evaluation must never dial or start a node.
+    fn tailscale_preferred(&self, _tag: &str, _domain: &str, _search: bool) -> bool {
+        false
+    }
+
+    /// Tailscale endpoint node by tag, with the usual type checks.
     fn tailscale_node<'a>(
         &'a self,
         tag: &'a str,

@@ -172,6 +172,8 @@ pub(super) struct Policy {
     accept_routes: bool,
     advertised: Vec<ipnet::IpNet>,
     exit: ExitConfig,
+    selected: RwLock<Option<exit::ExitMode>>,
+    pub(super) echo: super::management::Echo,
     tables: Arc<RwLock<Tables>>,
 }
 
@@ -249,6 +251,8 @@ impl Policy {
                 })
                 .collect(),
             accept_dns: config.accept_dns,
+            selected: Default::default(),
+            echo: Default::default(),
             exit: ExitConfig {
                 mode,
                 allow_lan_access: config.exit_node_allow_lan_access,
@@ -269,6 +273,45 @@ impl Policy {
         }
         *self.lan.write().map_err(|_| "LAN state unavailable")? = lan;
         Ok(())
+    }
+
+    fn mode(&self) -> exit::ExitMode {
+        self.selected
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.exit.mode.clone())
+    }
+
+    pub(super) fn select_exit(&self, id: &str) -> crate::Result<Option<exit::ExitMode>> {
+        let view = self.tables.read().unwrap();
+        if view.exit.is_none() {
+            return Err("no active map");
+        }
+        let mode = if id.is_empty() {
+            exit::ExitMode::Off
+        } else {
+            if self.advertised.iter().any(|p| p.prefix_len() == 0) {
+                return Err("cannot use and advertise an exit together");
+            }
+            let peer = view
+                .peers
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("exit peer not found")?;
+            if !peer.offers_exit
+                || !peer.online
+                || !self.services.read().unwrap().permits_exit(peer)
+            {
+                return Err("exit unavailable");
+            }
+            exit::ExitMode::Specific(id.into())
+        };
+        Ok(self.selected.write().unwrap().replace(mode))
+    }
+
+    pub(super) fn restore_exit(&self, old: Option<exit::ExitMode>) {
+        *self.selected.write().unwrap() = old;
     }
 
     pub(super) fn clear_rtt(&self) {
@@ -351,6 +394,87 @@ impl Policy {
         self.magic(name).map(|a| a.ips).filter(|v| !v.is_empty())
     }
 
+    // Like sing-tailscale DNS.Preferred: a local zone owns even negative
+    // answers. Expanding a short name, however, requires a positive address
+    // or a split resolver. A default resolver alone is never a preference.
+    pub(super) fn preferred_domain(&self, name: &str, search: bool) -> bool {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if !self.accept_dns || name.is_empty() || name.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        let view = self.tables.read().unwrap();
+        let Some(local) = &view.local else {
+            return false;
+        };
+        if view.exit.is_none() || local.expiry.is_some_and(|t| t <= jiff::Timestamp::now()) {
+            return false;
+        }
+        let config = self.dns.read().unwrap();
+        let magic = config.as_ref().is_none_or(|c| c.magic);
+        let matches = |q: &str, expanded: bool| {
+            let exact = |s: &str| q.eq_ignore_ascii_case(s.trim_end_matches('.'));
+            let suffix = |s: &str| {
+                let s = s.trim_end_matches('.');
+                s.is_empty()
+                    || exact(s)
+                    || q.strip_suffix(s)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            };
+            if magic
+                && (exact(&local.me.name)
+                    || view.names.records.contains_key(q)
+                    || (!expanded && view.reverse.contains_key(q)))
+            {
+                return true;
+            }
+            if let Some(c) = &*config
+                && (c.extra.iter().any(|(owner, _)| exact(owner))
+                    || (!expanded && c.records.iter().any(|(owner, _, _)| exact(owner))))
+            {
+                return true;
+            }
+            if magic && !local.suffix.is_empty() && suffix(&local.suffix) {
+                return !expanded;
+            }
+            let mut forward = false;
+            if let Some(c) = &*config {
+                for (zone, servers) in &c.routes {
+                    if suffix(zone) {
+                        if servers.is_empty() {
+                            return !expanded;
+                        }
+                        forward = true;
+                    }
+                }
+            }
+            forward
+        };
+        if matches(&name, false) {
+            return true;
+        }
+        if !search || name.contains('.') {
+            return false;
+        }
+        let domains = config
+            .as_ref()
+            .map_or(std::slice::from_ref(&local.suffix), |c| c.search.as_slice());
+        domains.iter().any(|d| {
+            let d = d.trim_end_matches('.');
+            !d.is_empty() && matches(&format!("{name}.{}", d.to_ascii_lowercase()), true)
+        })
+    }
+
+    pub(super) fn preferred_address(&self, ip: IpAddr) -> bool {
+        let view = self.tables.read().unwrap();
+        let Some(local) = &view.local else {
+            return false;
+        };
+        local.expiry.is_none_or(|t| t > jiff::Timestamp::now())
+            && !local.ips.contains(&ip)
+            && subnet::lookup_route(&view.routes, ip).is_some_and(|r| r.prefix.prefix_len > 0)
+            && view.route(ip).is_some_and(|id| id != local.id)
+    }
+
     pub(super) fn magic(&self, name: &str) -> Option<MagicAnswer> {
         let t = self.tables.read().ok()?;
         let local = t.local.as_ref()?;
@@ -406,7 +530,7 @@ impl Policy {
     /// reason to bypass the overlay, even if route() currently returns None.
     pub(super) fn public_resolver(&self, ip: IpAddr) -> bool {
         if !self.accept_dns
-            || !matches!(self.exit.mode, exit::ExitMode::Off)
+            || !matches!(self.mode(), exit::ExitMode::Off)
             || !self.authorized()
             || tail_ranges().iter().any(|p| p.contains(ip))
         {
@@ -686,7 +810,11 @@ impl Policy {
         }
         let current = previous.exit.as_ref().and_then(|e| e.active.as_deref());
         let mut config = self.exit.clone();
-        if let exit::ExitMode::Specific(wanted) = &self.exit.mode {
+        let selected = self.selected.read().unwrap().clone();
+        if let Some(mode) = selected {
+            // RPC selections are stable IDs only. Do not retarget a withdrawn ID by alias.
+            config.mode = mode;
+        } else if let exit::ExitMode::Specific(wanted) = &self.exit.mode {
             // Exact stable IDs take precedence. Ambiguous aliases fail closed.
             let mut matches = next.peers.iter().filter(|p| {
                 p.hostname.eq_ignore_ascii_case(wanted)
@@ -794,6 +922,7 @@ impl Policy {
 
 impl NodePolicy for Policy {
     fn overlay_ready(&self, output: super::OverlayOutput) {
+        self.echo.bind(output.clone());
         if let Some(i) = &self.local.ingress {
             i.ready(output);
         }
@@ -825,6 +954,9 @@ impl NodePolicy for Policy {
         host.peer_relay = self.local.relay.is_some();
     }
     fn intercept(&self, packet: &[u8], output: &super::OverlayOutput) -> bool {
+        if self.echo.receive(packet) {
+            return true;
+        }
         self.local
             .ingress
             .as_ref()
@@ -870,7 +1002,7 @@ impl NodePolicy for Policy {
         }
     }
     fn probe_exits(&self) -> bool {
-        matches!(self.exit.mode, exit::ExitMode::Auto)
+        matches!(self.mode(), exit::ExitMode::Auto)
     }
     fn rtt(&self, peer: &Node, sample: Option<std::time::Duration>) -> bool {
         let Ok(mut t) = self.tables.write() else {

@@ -126,7 +126,16 @@ impl Pair {
     fn export(&self) -> (String, String) {
         (self.chain.clone(), self.key.clone())
     }
+    #[cfg(test)]
     fn check(&self, domain: &str, roots: RootCertStore) -> Result<bool, CoreError> {
+        self.check_for(domain, roots, Duration::ZERO)
+    }
+    fn check_for(
+        &self,
+        domain: &str,
+        roots: RootCertStore,
+        minimum: Duration,
+    ) -> Result<bool, CoreError> {
         use rustls::client::danger::ServerCertVerifier;
         let invalid = || msg("invalid native certificate chain, name, validity or key");
         let chain = CertificateDer::pem_slice_iter(self.chain.as_bytes())
@@ -168,7 +177,8 @@ impl Pair {
                 now,
             )
             .map_err(|_| invalid())?;
-        Ok((now.as_secs() as i64) < end - (end - start) / 3)
+        let remaining = end.saturating_sub(now.as_secs() as i64);
+        Ok(remaining > (end - start) / 3 && remaining.max(0) as u64 >= minimum.as_secs())
     }
 }
 
@@ -280,6 +290,7 @@ impl Manager {
         &self,
         node: &Node,
         input: &str,
+        minimum: Duration,
     ) -> Result<(String, String), CoreError> {
         let mut cache = self.state.lock().await;
         let grant = || {
@@ -297,7 +308,9 @@ impl Manager {
             }
         }
         if let Some(pair) = cache.pairs.get(&domain) {
-            if pair.check(&domain, roots()).unwrap_or(false) && grant()?.contains(&domain) {
+            if pair.check_for(&domain, roots(), minimum).unwrap_or(false)
+                && grant()?.contains(&domain)
+            {
                 return Ok(pair.export());
             }
         }
@@ -313,7 +326,7 @@ impl Manager {
             async move { node.set_challenge(domain, &txt).await.map_err(msg) }
         })
         .await?;
-        if !pair.check(&domain, roots())? || !grant()?.contains(&domain) {
+        if !pair.check_for(&domain, roots(), minimum)? || !grant()?.contains(&domain) {
             return Err(msg("certificate renewal invalid or grant withdrawn"));
         }
         self.store(&name, &pair)?;
@@ -486,6 +499,12 @@ mod tests {
         .await
         .unwrap();
         assert!(pair.check(DOMAIN, trust.clone()).unwrap());
+        assert!(pair
+            .check_for(DOMAIN, trust.clone(), Duration::from_secs(1))
+            .unwrap());
+        assert!(!pair
+            .check_for(DOMAIN, trust.clone(), Duration::MAX)
+            .unwrap());
         assert!(pair.check("other.invalid", trust.clone()).is_err());
         assert!(pair.check(DOMAIN, roots()).is_err());
         let (cert, key) = pair.export();

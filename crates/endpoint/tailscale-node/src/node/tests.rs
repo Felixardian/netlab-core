@@ -1430,3 +1430,75 @@ async fn resolver_underlay_never_overrides_a_peer_or_configured_exit() {
         lab.stop().await;
     }
 }
+
+#[tokio::test]
+async fn preferred_domain_uses_the_current_map_and_respects_search() {
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    assert!(!lab.policy.preferred_domain("n1.lab.test", true));
+    let mut frame = full(vec![node(2, &[])]);
+    frame["DNSConfig"] = json!({"Proxied":true,"Domains":["lab.test."],
+      "Routes":{"lab.test.":null,"private.test.":[{"Addr":"192.0.2.1"}]},
+      "Resolvers":[{"Addr":"192.0.2.2"}],
+      "ExtraRecords":[{"Name":"special.test.","Type":"A","Value":"192.0.2.3"}]});
+    lab.apply(frame).await;
+    for name in [
+        "N1.LAB.TEST.",
+        "n2.lab.test",
+        "missing.lab.test",
+        "special.test",
+        "x.private.test",
+        "2.0.64.100.in-addr.arpa",
+    ] {
+        assert!(lab.policy.preferred_domain(name, false), "{name}");
+    }
+    for name in [
+        "",
+        "miss",
+        "outside.test",
+        "badlab.test",
+        "a.special.test",
+        "192.0.2.1",
+    ] {
+        assert!(!lab.policy.preferred_domain(name, true), "{name}");
+    }
+    assert!(!lab.policy.preferred_domain("n2", false));
+    assert!(lab.policy.preferred_domain("N2", true));
+    assert!(lab.policy.preferred_address(ip("100.64.0.2")));
+    assert!(!lab.policy.preferred_address(ip("100.64.0.1")));
+    lab.apply(json!({"PeersRemoved":[2],"DNSConfig":{}})).await;
+    assert!(!lab.policy.preferred_domain("n2", true));
+    assert!(!lab.policy.preferred_domain("special.test", true));
+    assert!(!lab.policy.preferred_address(ip("100.64.0.2")));
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn exit_management_rebuilds_actual_routes_and_rejects_invalid_ids() {
+    let mut lab = Lab::new(BASE, LocalPolicy::default()).await;
+    assert!(lab.policy.select_exit("").is_err());
+    let peers = || vec![node(2, &["0.0.0.0/0", "::/0"]), node(3, &[])];
+    // A route alone is not enough. The raw service map must also match.
+    lab.apply(full(peers())).await;
+    assert!(lab.policy.select_exit("p2").is_err());
+    observed(&mut lab, full(peers()), true).await;
+    for bad in ["n2.lab.test", "p3", "absent"] {
+        assert!(lab.policy.select_exit(bad).is_err());
+    }
+    lab.policy.select_exit("p2").unwrap();
+    let plane = observed(&mut lab, full(peers()), true).await;
+    {
+        let dp = plane.inner().await;
+        let peer = routed(&dp, "100.64.0.2").unwrap();
+        assert_eq!(routed(&dp, "203.0.113.5"), Some(peer));
+        assert_eq!(lab.policy.exit().active.as_deref(), Some("p2"));
+        assert!(!lab.policy.preferred_address(ip("203.0.113.5")));
+    }
+    lab.policy.select_exit("").unwrap();
+    let plane = observed(&mut lab, full(peers()), true).await;
+    {
+        let dp = plane.inner().await;
+        assert!(routed(&dp, "203.0.113.5").is_none());
+        assert!(routed(&dp, "100.64.0.2").is_some());
+    }
+    lab.stop().await;
+}

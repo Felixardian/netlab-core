@@ -359,3 +359,25 @@ fn sigkill_recovers_interrupted_writes_and_releases_the_lease() {
 
 #[path = "storage_tests.rs"]
 mod storage_tests;
+
+#[test]
+fn explicit_login_and_logout_rotate_only_the_intended_identity() {
+    let f = Fixture::new();
+    let mut id = f.create();
+    let first = join(&mut id, None);
+    id.finish_session(false).unwrap();
+    assert!(id.logout_state().is_err());
+    let mut next = f.resume();
+    assert_eq!(next.access(), Err(Error::NeedsAuthorization));
+    let second = join(&mut next, None);
+    compare(&first, &second, false);
+    next.finish_session(true).unwrap();
+    let mut fresh = f.resume();
+    assert_eq!(fresh.access(), Err(Error::NeedsAuthorization));
+    let third = join(&mut fresh, None);
+    assert!(second.machine_keys.public != third.machine_keys.public);
+    assert!(second.node_keys.public != third.node_keys.public);
+    fresh.revoke().unwrap();
+    assert_eq!(fresh.finish_session(false), Err(Error::Revoked));
+    assert_eq!(fresh.finish_session(true), Err(Error::Revoked));
+}

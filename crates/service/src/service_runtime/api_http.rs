@@ -135,7 +135,14 @@ pub(crate) async fn handle_api(
                 return;
             }
             let _ = stream.flush().await;
-            while let Some(message) = rx.recv().await {
+            // A status subscription can stay unchanged indefinitely. After its
+            // initial frame, notice disconnects even without a subsequent write.
+            let mut watch_disconnect = false;
+            while let Some(message) = tokio::select! {
+                next = rx.recv() => next,
+                _ = stream.read_u8(), if watch_disconnect => None,
+            } {
+                watch_disconnect = method == "SubscribeTailscaleStatus";
                 if !write_grpc_web_chunk(&mut stream, grpc_web_frame(&message, false), text_mode)
                     .await
                 {

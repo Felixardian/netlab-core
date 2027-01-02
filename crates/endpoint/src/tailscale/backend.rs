@@ -8,7 +8,19 @@ pub const BACKEND_ENV: &str = "SING_BOX_TAILSCALE_BACKEND";
 pub struct TailscaleEndpoint {
     tag: String,
     #[cfg(feature = "with_tailscale")]
-    native: Box<native::Native>,
+    native: std::sync::RwLock<Arc<native::Native>>,
+    #[cfg(feature = "with_tailscale")]
+    management: tokio::sync::Mutex<()>,
+    #[cfg(feature = "with_tailscale")]
+    restart: Restart,
+}
+
+#[cfg(feature = "with_tailscale")]
+struct Restart {
+    key_auth: bool,
+    engine: std::sync::Weak<dyn DialContext>,
+    options: TailscaleOptions,
+    dialer: common::DialerOptions,
 }
 
 fn check_backend(value: Option<&std::ffi::OsStr>) -> Result<(), CoreError> {
@@ -39,10 +51,21 @@ pub async fn start_endpoint(
     check_backend(std::env::var_os(BACKEND_ENV).as_deref())?;
     #[cfg(feature = "with_tailscale")]
     {
+        let mut options = options;
+        let credential = std::mem::take(&mut options.auth_key);
+        let restart = Restart {
+            key_auth: !credential.is_empty(),
+            engine: Arc::downgrade(&engine),
+            options: options.clone(),
+            dialer: dialer.clone(),
+        };
+        options.auth_key = credential;
         let native = native::Native::start(engine, tag.clone(), options, dialer).await?;
         Ok(Arc::new(TailscaleEndpoint {
             tag,
-            native: Box::new(native),
+            native: std::sync::RwLock::new(Arc::new(native)),
+            management: Default::default(),
+            restart,
         }))
     }
     #[cfg(not(feature = "with_tailscale"))]
@@ -60,31 +83,138 @@ fn unavailable<T>() -> Result<T, CoreError> {
 }
 
 impl TailscaleEndpoint {
+    #[cfg(feature = "with_tailscale")]
+    fn current(&self) -> Arc<native::Native> {
+        self.native.read().unwrap().clone()
+    }
+
+    pub async fn select_exit(&self, id: &str) -> Result<(), CoreError> {
+        #[cfg(feature = "with_tailscale")]
+        {
+            let _guard = self.management.lock().await;
+            self.current().select_exit(id).await
+        }
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = id;
+            unavailable()
+        }
+    }
+
+    pub async fn ping(&self, peer: IpAddr) -> Result<Duration, CoreError> {
+        #[cfg(feature = "with_tailscale")]
+        return self.current().ping(peer).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = peer;
+            unavailable()
+        }
+    }
+
+    pub async fn change_login(&self, logout: bool) -> Result<(), CoreError> {
+        #[cfg(all(feature = "with_tailscale", any(unix, windows)))]
+        {
+            let _guard = self.management.lock().await;
+            let old = self.current();
+            let engine = self
+                .restart
+                .engine
+                .upgrade()
+                .ok_or_else(|| msg("endpoint closed"))?;
+            let options = self.restart.options.clone();
+            if options.ephemeral && !logout {
+                return Err(msg("interactive login requires persistent storage"));
+            }
+            if !old.is_closed() {
+                old.end_session(logout).await?;
+            }
+            if options.ephemeral {
+                return Ok(());
+            }
+            // An explicit login uses fresh interactive enrollment, never the
+            // configured bootstrap credential. Keep the registry handle stable.
+            let next = native::Native::start(
+                engine,
+                self.tag.clone(),
+                options,
+                self.restart.dialer.clone(),
+            )
+            .await?;
+            *self.native.write().unwrap() = Arc::new(next);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "with_tailscale", any(unix, windows))))]
+        {
+            let _ = logout;
+            Err(msg("Tailscale login unavailable on this platform"))
+        }
+    }
+
+    pub async fn managed_certificate(
+        &self,
+        domain: &str,
+        minimum: Duration,
+    ) -> Result<(String, String), CoreError> {
+        #[cfg(feature = "with_tailscale")]
+        return self.current().managed_certificate(domain, minimum).await;
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = (domain, minimum);
+            unavailable()
+        }
+    }
+
     pub fn tag(&self) -> &str {
         &self.tag
     }
+    pub fn prefers_name(&self, name: &str, search: bool) -> bool {
+        #[cfg(feature = "with_tailscale")]
+        return self.current().node.prefers_name(name, search);
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = (name, search);
+            false
+        }
+    }
+    pub(super) fn prefers_ip(&self, ip: IpAddr) -> bool {
+        #[cfg(feature = "with_tailscale")]
+        return self.current().node.prefers_address(ip);
+        #[cfg(not(feature = "with_tailscale"))]
+        {
+            let _ = ip;
+            false
+        }
+    }
+
     pub fn interface_updated(&self) -> Result<(), CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.rebind();
+        return self.current().rebind();
         #[cfg(not(feature = "with_tailscale"))]
         unavailable()
     }
+    pub fn management_status(&self) -> Result<adapter::service::ManagementStatus, CoreError> {
+        #[cfg(feature = "with_tailscale")]
+        return Ok(self.current().management_status(self.restart.key_auth));
+        #[cfg(not(feature = "with_tailscale"))]
+        unavailable()
+    }
+
     pub fn cached_status(&self) -> TailscaleStatus {
         #[cfg(feature = "with_tailscale")]
-        return self.native.status();
+        return self.current().status();
         #[cfg(not(feature = "with_tailscale"))]
         TailscaleStatus::default()
     }
     pub async fn status(&self) -> Result<TailscaleStatus, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return Ok(self.native.status());
+        return Ok(self.current().status());
         #[cfg(not(feature = "with_tailscale"))]
         unavailable()
     }
     /// Only used by the encrypted netmap DNS transport.
     pub async fn dial_dns_resolver(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.dial_resolver(dst).await;
+        return self.current().dial_resolver(dst).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = dst;
@@ -100,7 +230,7 @@ impl TailscaleEndpoint {
         exit: Option<&str>,
     ) -> Result<BoxStream, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.dial(dst, exit).await;
+        return self.current().dial(dst, exit).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = (dst, exit);
@@ -112,7 +242,7 @@ impl TailscaleEndpoint {
     }
     pub async fn listen_packet_exit(&self, exit: Option<&str>) -> Result<PacketConn, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.packet(exit).await;
+        return self.current().packet(exit).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = exit;
@@ -121,7 +251,7 @@ impl TailscaleEndpoint {
     }
     pub async fn listen_udp(&self, address: &str) -> Result<i64, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.listen_udp(address).await;
+        return self.current().listen_udp(address).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = address;
@@ -130,7 +260,7 @@ impl TailscaleEndpoint {
     }
     pub async fn close_listener(&self, id: i64) -> Result<(), CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.close_listener(id).await;
+        return self.current().close_listener(id).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = id;
@@ -145,7 +275,7 @@ impl TailscaleEndpoint {
         #[cfg(feature = "with_tailscale")]
         {
             let _ = timeout;
-            self.native.magic(query)
+            self.current().magic(query)
         }
         #[cfg(not(feature = "with_tailscale"))]
         {
@@ -155,7 +285,7 @@ impl TailscaleEndpoint {
     }
     pub async fn cert_pair(&self, domain: &str) -> Result<(String, String), CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.cert_pair(domain).await;
+        return self.current().cert_pair(domain).await;
         #[cfg(not(feature = "with_tailscale"))]
         {
             let _ = domain;
@@ -164,25 +294,25 @@ impl TailscaleEndpoint {
     }
     pub fn set_keep_idle_connections(&self, keep: bool) {
         #[cfg(feature = "with_tailscale")]
-        self.native.on_demand.set_keep_idle_connections(keep);
+        self.current().on_demand.set_keep_idle_connections(keep);
         #[cfg(not(feature = "with_tailscale"))]
         let _ = keep;
     }
     pub async fn peers(&self) -> Result<TailscalePeers, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.peers();
+        return self.current().peers();
         #[cfg(not(feature = "with_tailscale"))]
         unavailable()
     }
     pub async fn node_keys(&self) -> Result<Vec<[u8; 32]>, CoreError> {
         #[cfg(feature = "with_tailscale")]
-        return self.native.keys();
+        return self.current().keys();
         #[cfg(not(feature = "with_tailscale"))]
         unavailable()
     }
     pub async fn ssh_session(&self, request: Value) -> Result<SidecarSession, CoreError> {
         #[cfg(all(feature = "with_tailscale", unix))]
-        return self.native.ssh_session(request).await;
+        return self.current().ssh_session(request).await;
         #[cfg(all(feature = "with_tailscale", not(unix)))]
         {
             let _ = request;
@@ -196,7 +326,7 @@ impl TailscaleEndpoint {
     }
     pub async fn taildrop_send(&self, request: Value) -> Result<SidecarSession, CoreError> {
         #[cfg(all(feature = "with_tailscale", unix))]
-        return self.native.taildrop_send(request).await;
+        return self.current().taildrop_send(request).await;
         #[cfg(all(feature = "with_tailscale", not(unix)))]
         {
             let _ = request;
