@@ -253,7 +253,7 @@ impl FlowPort for DeviceBridgePort {
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
         let mut writer = self.writer.lock().unwrap();
         for packet in packets {
-            if packet.is_empty() || packet.len() > 65535 {
+            if packet.is_empty() || packet.len() > 65575 {
                 continue;
             }
             writer(packet)?;

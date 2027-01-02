@@ -508,25 +508,18 @@ pub(crate) fn verdict_for(
     output_mark: u32,
     reset_mark: u32,
 ) -> (u32, Option<u32>) {
-    // nftables mode: ACCEPT with the mark instead of
-    // NF_REPEAT for flow/bypass. The output prematch chain
-    // is a route hook; REPEAT re-enters it after the mark
-    // change reroutes the packet into the tun, delivering
-    // the first packet twice (VM: ping seq=1 DUP, later
-    // ct-marked packets single). ACCEPT continues through
-    // the NAT/mark chains, whose exclude rules set the ct
-    // mark from the packet mark, and the mark chain
-    // reroutes once. iptables mode keeps REPEAT (its
-    // chains need the re-entry to apply marks).
-    let marked = |mark: u32| {
-        if repeat_on_accept {
-            (NF_REPEAT, Some(mark))
-        } else {
-            (NF_ACCEPT, Some(mark))
-        }
-    };
+    // Upstream applyVerdict (sing-tun nfqueue_linux.go):
+    // Bypass/Reject/Flow/HijackDns always NF_REPEAT with
+    // the mark, in both nftables and iptables modes; only
+    // the default Accept path differs (acceptVerdict:
+    // nftables ACCEPT unmarked, iptables non-TCP / TCPv6
+    // REPEAT input mark, TCPv4 ACCEPT). An earlier change
+    // ACCEPTed marked packets in nftables mode, which let
+    // the first packet continue on its original route as
+    // well as into the tun (VM ping seq=1 DUP ttl64+ttl128,
+    // DNS hijack never took effect).
     match action {
-        Some(FlowAction::Bypass) => marked(output_mark),
+        Some(FlowAction::Bypass) => (NF_REPEAT, Some(output_mark)),
         Some(FlowAction::Reject {
             method: common::RejectMethod::Drop,
             ..
@@ -535,11 +528,11 @@ pub(crate) fn verdict_for(
             if packet.protocol == 6 {
                 (NF_REPEAT, Some(reset_mark))
             } else {
-                marked(input_mark)
+                (NF_REPEAT, Some(input_mark))
             }
         }
         Some(FlowAction::Drop) => (NF_DROP, None),
-        Some(FlowAction::Flow) | Some(FlowAction::HijackDns) => marked(input_mark),
+        Some(FlowAction::Flow) | Some(FlowAction::HijackDns) => (NF_REPEAT, Some(input_mark)),
         // Accept (and judge failure, fail-open into the
         // stack/redirect path).
         _ => {

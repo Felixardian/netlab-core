@@ -466,7 +466,7 @@ mod linux {
         let closed = port.closed.clone();
         std::thread::spawn(move || {
             let mut read_file = read_file;
-            let mut buf = vec![0u8; 65535];
+            let mut buf = vec![0u8; 65575]; // 40 + 65535 max IPv6 packet
             loop {
                 if closed.load(Ordering::Relaxed) {
                     break;
@@ -1183,7 +1183,7 @@ mod linux {
         fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
             let mut file = self.write_file.lock().unwrap();
             for packet in packets {
-                if packet.is_empty() || packet.len() > 65535 {
+                if packet.is_empty() || packet.len() > 65575 {
                     continue;
                 }
                 match file.write_all(packet) {

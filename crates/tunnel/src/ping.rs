@@ -110,7 +110,7 @@ fn open_ping_socket(_v6: bool) -> Result<std::net::UdpSocket, CoreError> {
 /// pending requests by (source, wire sequence) and deliver a
 /// complete IP reply packet addressed to the tun client.
 async fn receive_loop(v6: bool, socket: std::sync::Arc<tokio::net::UdpSocket>) {
-    let mut buf = vec![0u8; 65535];
+    let mut buf = vec![0u8; 65575]; // 40 + 65535 max IPv6 packet
     loop {
         let (n, peer) = match socket.recv_from(&mut buf).await {
             Ok(value) => value,

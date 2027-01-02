@@ -37,12 +37,13 @@ fn verdict_mapping() {
         destination: "10.99.0.2:80".parse().unwrap(),
         first_payload: Vec::new(),
     };
-    // nftables mode: ACCEPT+mark (NF_REPEAT on the route
-    // output hook duplicated the first packet into the
-    // tun); iptables mode keeps REPEAT.
+    // Upstream applyVerdict: Bypass/Flow always NF_REPEAT
+    // with the mark in both modes (sing-tun
+    // nfqueue_linux.go); ACCEPT+mark leaked the first
+    // packet on its original route (VM ping DUP).
     assert_eq!(
         verdict_for(Some(&FlowAction::Bypass), &packet, false, 1, 2, 3),
-        (NF_ACCEPT, Some(2))
+        (NF_REPEAT, Some(2))
     );
     assert_eq!(
         verdict_for(Some(&FlowAction::Bypass), &packet, true, 1, 2, 3),
@@ -50,7 +51,7 @@ fn verdict_mapping() {
     );
     assert_eq!(
         verdict_for(Some(&FlowAction::Flow), &packet, false, 1, 2, 3),
-        (NF_ACCEPT, Some(1))
+        (NF_REPEAT, Some(1))
     );
     assert_eq!(
         verdict_for(Some(&FlowAction::Flow), &packet, true, 1, 2, 3),
