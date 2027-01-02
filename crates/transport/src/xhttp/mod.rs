@@ -124,10 +124,10 @@ pub(crate) use server::{
     cookie_get, deliver_packet, extract_padding, extract_session_seq, h2_respond_download,
     h2_respond_status, h3_respond_download, h3_respond_status, header_get, lookup_session,
     max_each_post_bytes, placed_uplink_data, pump_body, pump_body_h2, pump_body_h3, query_get,
-    read_request_head, reap_expired_sessions, register_session, remove_session, server_base,
-    session_key, stream_up_interval, stream_up_padding, validate_server_request,
-    xhttp_handle_h2_request, xhttp_handle_h3_request, xhttp_serve_h1, xhttp_serve_h2,
-    xhttp_sessions, H3ServerRecv, H3ServerSend, XHttpSession, SESSION_IDLE_TTL,
+    read_request_head, register_session, remove_session, server_base, session_key,
+    stream_up_interval, stream_up_padding, validate_server_request, xhttp_handle_h2_request,
+    xhttp_handle_h3_request, xhttp_serve_h1, xhttp_serve_h2, xhttp_sessions, H3ServerRecv,
+    H3ServerSend, XHttpSession, SESSION_IDLE_TTL,
 };
 pub use server::{xhttp_serve, xhttp_serve_h3};
 

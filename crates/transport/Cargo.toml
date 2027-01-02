@@ -21,6 +21,7 @@ quinn = { workspace = true }
 getrandom = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+hashlink = "0.12"
 h2 = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }

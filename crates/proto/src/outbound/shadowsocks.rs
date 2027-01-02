@@ -584,17 +584,21 @@ async fn shadowsocks_dial_inner(
         frame: Vec::new(),
     };
     runtime::spawn_scoped(async move {
-        let Ok((mut wr, frame, written, mut queue, recycle)) = wait.await else {
+        let Ok((mut wr, frame, written, address_only, mut queue, recycle)) = wait.await else {
             return;
         };
         // The first frame may already have a committed prefix. Drain the
         // suffix exactly once before consuming any of the queued frames.
-        if wr.write_all(&frame[written..]).await.is_err() {
+        if wr.write_all(&frame[written..]).await.is_err()
+            || (address_only && wr.flush().await.is_err())
+        {
             return;
         }
         drop(frame);
         while let Some(mut next) = queue.recv().await {
-            if wr.write_all(&next).await.is_err() {
+            if wr.write_all(&next).await.is_err()
+                || (address_only && queue.is_empty() && wr.flush().await.is_err())
+            {
                 return;
             }
             next.clear();
@@ -695,6 +699,7 @@ async fn shadowsocks_dial_inner(
     Ok(failure.wrap(ClassicClient {
         app,
         send,
+        read_wait: None,
         wire: Some((start, wr)),
         queue: None,
     }))
@@ -787,6 +792,7 @@ type WireHandoff = (
     tokio::io::WriteHalf<BoxStream>,
     Vec<u8>,
     usize,
+    bool,
     tokio::sync::mpsc::Receiver<Vec<u8>>,
     tokio::sync::mpsc::Sender<Vec<u8>>,
 );
@@ -804,6 +810,7 @@ struct FrameQueue {
 struct ClassicClient {
     app: tokio::io::DuplexStream,
     send: ClassicSend,
+    read_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     wire: Option<DirectWriter>,
     queue: Option<FrameQueue>,
 }
@@ -811,7 +818,9 @@ struct ClassicClient {
 impl ClassicClient {
     fn handoff(&mut self, written: usize) {
         if let Some((start, wr)) = self.wire.take() {
-            if self.send.first.is_some() {
+            self.read_wait = None;
+            let address_only = self.send.first.is_some();
+            if address_only {
                 self.send.prepare(&[]);
             }
             // Both queues share four slots. Each frame is in exactly one of
@@ -824,7 +833,10 @@ impl ClassicClient {
                 let _ = recycle.try_send(Vec::new());
             }
             let frame = std::mem::take(&mut self.send.frame);
-            if start.send((wr, frame, written, queue, recycle)).is_ok() {
+            if start
+                .send((wr, frame, written, address_only, queue, recycle))
+                .is_ok()
+            {
                 self.queue = Some(FrameQueue { ready, free });
             }
         }
@@ -843,7 +855,25 @@ impl tokio::io::AsyncRead for ClassicClient {
         cx: &mut std::task::Context<'_>,
         dst: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.app).poll_read(cx, dst)
+        use std::future::Future;
+        let result = std::pin::Pin::new(&mut self.app).poll_read(cx, dst);
+        if result.is_pending()
+            && dst.remaining() != 0
+            && self.send.first.is_some()
+            && self.wire.is_some()
+        {
+            // Leave room for a client-first payload. A waiting reader must also
+            // make progress when the destination speaks first (route/conn.go).
+            let wait = self.read_wait.get_or_insert_with(|| {
+                Box::pin(tokio::time::sleep(std::time::Duration::from_millis(300)))
+            });
+            if wait.as_mut().poll(cx).is_ready() {
+                // Reuse the short-write path: it owns the header and drains it
+                // before any later application data, even under backpressure.
+                self.handoff(0);
+            }
+        }
+        result
     }
 }
 
@@ -867,6 +897,7 @@ impl tokio::io::AsyncWrite for ClassicClient {
                 this.wire = None;
                 return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
             }
+            this.read_wait = None;
             this.send.prepare(data);
             match Pin::new(wr).poll_write(cx, &this.send.frame) {
                 Poll::Ready(Ok(n)) if n == this.send.frame.len() => this.send.frame.clear(),
@@ -1626,6 +1657,88 @@ mod classic_client_tests {
             .await
             .unwrap();
         (app, peer, master, socksaddr(&target.host, target.port))
+    }
+
+    #[tokio::test]
+    async fn server_first_greeting_and_followup() {
+        use tokio::time::{timeout, Duration};
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        for method in [
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+            "2022-blake3-aes-128-gcm",
+            "2022-blake3-aes-256-gcm",
+            "2022-blake3-chacha20-poly1305",
+        ] {
+            let password =
+                transport::stream::base64_encode(&random_bytes(if method.contains("128") {
+                    16
+                } else {
+                    32
+                }));
+            let (wire, peer) = tokio::io::duplex(2048);
+            // A buffered transport must flush both the initial address and
+            // the first queued application write after a server-first read.
+            let wire: BoxStream = if method == "aes-128-gcm" {
+                Box::pin(tokio::io::BufWriter::new(wire))
+            } else {
+                Box::pin(wire)
+            };
+            let mut client = shadowsocks_dial(wire, method, &password, &target)
+                .await
+                .unwrap();
+            let server = async {
+                let (mut stream, addr, _) = shadowsocks_accept(Box::pin(peer), method, &[password])
+                    .await
+                    .unwrap();
+                assert_eq!(addr, common::UdpAddr::new("127.0.0.1", 8080));
+                stream.write_all(b"hello").await.unwrap();
+                let mut ack = [0; 3];
+                stream.read_exact(&mut ack).await.unwrap();
+                assert_eq!(&ack, b"ack");
+            };
+            let app = async {
+                let mut greeting = [0; 5];
+                client.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(&greeting, b"hello");
+                client.write_all(b"ack").await.unwrap();
+            };
+            timeout(Duration::from_secs(3), async { tokio::join!(server, app) })
+                .await
+                .expect(method);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_write_is_inert_and_early_payload_still_coalesces() {
+        use tokio::time::{timeout, Duration};
+        let (mut app, mut peer, _, addr) = request_pair("aes-128-gcm", 4096).await;
+        peer.read_exact(&mut [0; 16]).await.unwrap();
+        assert_eq!(app.write(&[]).await.unwrap(), 0);
+        assert!(timeout(Duration::from_millis(20), app.read_u8())
+            .await
+            .is_err());
+        assert!(timeout(Duration::from_millis(20), peer.read_u8())
+            .await
+            .is_err());
+        app.write_all(b"first").await.unwrap();
+        let mut frame = vec![0; addr.len() + 34 + 5];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert!(timeout(Duration::from_millis(350), app.read_u8())
+            .await
+            .is_err());
+        assert!(timeout(Duration::from_millis(20), peer.read_u8())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 use super::*;
 
 /// Bound packet conn over message channels (vmess CommandUDP:
-/// one chunk = one packet, destination fixed at dial).
+/// one received chunk = one packet, destination fixed at dial).
 pub struct BoundChannel {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -124,8 +124,8 @@ impl PacketConnKind {
                 uot_send(&uot.write, &uot.pending_header, &uot.scratch, payload, dst).await
             }
             PacketConnKind::BoundChannel(bound) => {
-                if payload.len() > 15000 {
-                    return Err(msg("vmess udp: packet too large (chunk size 15000)"));
+                if payload.len() > u16::MAX as usize {
+                    return Err(msg("vmess udp: encoded packet exceeds 65535 bytes"));
                 }
                 bound
                     .tx

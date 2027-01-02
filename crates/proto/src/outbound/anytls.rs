@@ -28,8 +28,7 @@
 //! peer. Data parked under the quotas is delivered in order,
 //! and FIN/session-close EOF follows the parked prefix.
 //!
-//! Deviations (explicit): idle cleanup is lazy (on dial/release)
-//! instead of a background timer; a pooled v>=2 session idle
+//! Idle expiry shares the heartbeat timer. A pooled v>=2 session idle
 //! over 2s is heartbeat-probed before reuse and redialed fresh
 //! when silent (pool-liveness principle as in Concord's anytls
 //! client, own implementation; waiting for SYNACK is unusable
@@ -297,28 +296,48 @@ impl AnyTlsClient {
         out
     }
 
+    // Both expiry and checkout claim entries under the pool lock. Only
+    // genuinely idle sessions count towards the minimum, newest first.
+    fn reap_idle(&self, idle: &mut Vec<(Instant, Arc<Session>)>) {
+        idle.retain(|(_, session)| !session.is_closed());
+        let minimum = self.params.min_idle_session.max(0) as usize;
+        let mut excess = idle
+            .iter()
+            .filter(|(_, s)| !s.has_streams())
+            .count()
+            .saturating_sub(minimum);
+        idle.retain(|(since, session)| {
+            if excess == 0 || since.elapsed() < self.params.idle_timeout || session.has_streams() {
+                return true;
+            }
+            excess -= 1;
+            session.close();
+            false
+        });
+    }
+
+    fn heartbeat_allowed(&self, session: &Arc<Session>) -> bool {
+        let mut idle = self.idle.lock().unwrap();
+        let Some((since, _)) = idle.iter().find(|(_, s)| Arc::ptr_eq(s, session)) else {
+            return false;
+        };
+        if since.elapsed() >= self.params.idle_timeout {
+            if idle.len() > self.params.min_idle_session.max(0) as usize {
+                self.reap_idle(&mut idle);
+            }
+            // An expired session kept for min_idle_session stays available
+            // for an on-demand liveness check, without periodic traffic.
+            return false;
+        }
+        true
+    }
+
     fn take_idle(&self) -> Option<(Arc<Session>, Duration)> {
         if self.params.disable_reuse {
             return None;
         }
         let mut idle = self.idle.lock().unwrap();
-        // Lazy cleanupIdleSessions: expire beyond min_idle_session.
-        // Expire oldest-first across the whole pool, keeping
-        // min_idle_session most recent (official
-        // cleanupIdleSessions); checking only the tail let
-        // expired sessions sit under a fresh one forever.
-        let deadline = Instant::now() - self.params.idle_timeout;
-        let mut excess = (idle.len() as i64 - self.params.min_idle_session).max(0) as usize;
-        let mut kept = Vec::with_capacity(idle.len());
-        for (since, session) in idle.drain(..) {
-            if excess > 0 && since < deadline && !session.has_streams() {
-                excess -= 1;
-                session.close();
-            } else {
-                kept.push((since, session));
-            }
-        }
-        *idle = kept;
+        self.reap_idle(&mut idle);
         while let Some((since, session)) = idle.pop() {
             if session.is_dead() || !session.ever_received.load(Ordering::SeqCst) {
                 // Closed, or heartbeat overdue: tear the
@@ -351,17 +370,9 @@ impl AnyTlsClient {
         }
         let cap = MAX_IDLE_SESSIONS.max(self.params.min_idle_session.max(0) as usize);
         let mut idle = self.idle.lock().unwrap();
-        if idle.iter().any(|(_, s)| Arc::ptr_eq(s, &session)) {
-            // Already pooled (release runs per stream end):
-            // refresh its idle timestamp instead of keeping
-            // the first release time, which made a busy
-            // session look idle-expired.
-            for entry in idle.iter_mut() {
-                if Arc::ptr_eq(&entry.1, &session) {
-                    entry.0 = Instant::now();
-                }
-            }
-            return;
+        if let Some(index) = idle.iter().position(|(_, s)| Arc::ptr_eq(s, &session)) {
+            // A later stream end refreshes both age and eviction order.
+            idle.remove(index);
         }
         if idle.len() >= cap {
             // Evict the oldest session that carries no
@@ -1461,6 +1472,9 @@ impl Session {
                 last_probe = Instant::now();
                 continue;
             }
+            if !self.client.heartbeat_allowed(&self) {
+                continue;
+            }
             if self.is_dead() {
                 self.close();
                 return;
@@ -1699,6 +1713,60 @@ mod tests {
         server_side.write_all(&frame).await.unwrap();
         wait_until(|| session.peer_version.load(Ordering::SeqCst) == 2).await;
         session.close();
+    }
+
+    #[tokio::test]
+    async fn expired_idle_closes_without_checkout_or_heartbeat() {
+        let client = client();
+        let (wire, mut peer) = tokio::io::duplex(4096);
+        let s = client.new_session(Box::pin(wire));
+        s.ever_received.store(true, Ordering::SeqCst);
+        s.heart_interval_ms.store(1, Ordering::SeqCst);
+        client.release(s.clone());
+        client.idle.lock().unwrap()[0].0 = Instant::now() - client.params.idle_timeout;
+        let mut data = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(data.is_empty());
+        assert!(s.is_closed());
+        assert!(client.idle.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_preserves_newest_minimum_and_busy_stream() {
+        let mut client = client();
+        Arc::get_mut(&mut client).unwrap().params.min_idle_session = 1;
+        let mut sessions = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (wire, peer) = tokio::io::duplex(65536);
+            let session = client.new_session(Box::pin(wire));
+            session.ever_received.store(true, Ordering::SeqCst);
+            session.heart_interval_ms.store(1, Ordering::SeqCst);
+            client.release(session.clone());
+            sessions.push(session);
+            peers.push(peer);
+        }
+        let mut dst = target();
+        dst.host = "127.0.0.1".into();
+        let (mut active, _) = sessions[1].open_stream(&dst).await.unwrap();
+        for (since, _) in client.idle.lock().unwrap().iter_mut() {
+            *since = Instant::now() - client.params.idle_timeout;
+        }
+        wait_until(|| sessions[0].is_closed()).await;
+        assert!(!sessions[1].is_closed());
+        active.write_all(b"live").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(220), peers[2].read_u8())
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&client.take_idle().unwrap().0, &sessions[2]));
+        for s in sessions {
+            s.close();
+        }
     }
 
     #[tokio::test]

@@ -96,7 +96,7 @@
 //!   flow is silently ignored upstream on those paths, mirrored
 //!   here. VMess plain UDP is bound to the first
 //!   destination (official clientPacketConn ignores per-packet
-//!   destination); packets over the 15000 chunk size error.
+//!   destination); VMess record boundaries are applied by the writer.
 //! - SS2022 chacha packet nonce is fresh getrandom per packet
 //!   (upstream derives it from a blake3 XOF stream; wire format
 //!   identical).
