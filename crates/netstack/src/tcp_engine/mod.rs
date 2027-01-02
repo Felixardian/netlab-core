@@ -134,6 +134,10 @@ impl std::ops::Deref for TcpReadChunk {
 // sing-tun stack_go_tcp_input.go: flush each ingress turn during startup.
 const ACK_RAMP_BYTES: i64 = 256 * 1024;
 
+// Allow one short send before the earliest TLP (50 ms) if the peer
+// cannot open a full MSS. ACKs can release a full segment sooner.
+const SMALL_SEGMENT_WAIT_MS: u64 = 40;
+
 /// Ordered retransmit storage, inspired by sing-tun goTransmitStore.
 /// A bridge read can become an owned run. Small borrowed writes coalesce
 /// into bounded chunks, so byte-sized writes cannot create a descriptor
@@ -287,6 +291,24 @@ impl Conn {
             }
         }
         window
+    }
+
+    // Check the actual send allowance even with a full TX queue. The PSH
+    // automatically set on every data packet is not a caller's push.
+    fn hold_small_segment(&mut self, len: usize, now_ms: u64) -> bool {
+        if !self.nagle || len >= self.mss || self.flight() == 0 {
+            return false;
+        }
+        let sent = self.tx_base + self.tx_sent;
+        if sent < self.push_until && self.push_until <= sent + len {
+            return false;
+        }
+        // Keep the first deadline across partial ACKs. Test before pacing:
+        // a token refill cannot open the peer window or cwnd.
+        let due = self
+            .small_segment_deadline_ms
+            .get_or_insert_with(|| now_ms.saturating_add(SMALL_SEGMENT_WAIT_MS));
+        now_ms < *due
     }
 
     /// True requests an immediate ACK. Otherwise keep the earliest timer.
@@ -623,6 +645,8 @@ impl TcpEngine {
             undo: None,
             min_rtt_ms: None,
             pacing_deadline_ms: None,
+            small_segment_deadline_ms: None,
+            push_until: 0,
             last_send_ms: now_ms,
             last_ack_advance_ms: now_ms,
             tlp_armed: false,
@@ -2067,7 +2091,8 @@ impl TcpEngine {
     /// FIN when queued and drained.
     fn emit(&mut self, id: ConnId, now_ms: u64) {
         loop {
-            let Some(conn) = self.conns.get(&id) else {
+            let output_full = self.out_bytes >= self.output_capacity_bytes();
+            let Some(conn) = self.conns.get_mut(&id) else {
                 return;
             };
             if !matches!(
@@ -2081,14 +2106,13 @@ impl TcpEngine {
                 return;
             }
             let unsent = conn.tx.len() - conn.tx_sent;
-            if self.out_bytes >= self.output_capacity_bytes() {
+            if output_full {
                 self.retry_emit |= unsent > 0 || (conn.fin_queued && !conn.fin_sent);
                 return;
             }
+            conn.pacing_deadline_ms = None;
             if unsent == 0 {
-                if conn.pacing_deadline_ms.is_some() {
-                    self.conns.get_mut(&id).unwrap().pacing_deadline_ms = None;
-                }
+                conn.small_segment_deadline_ms = None;
                 break;
             }
             let flight = conn.flight().saturating_sub(conn.sacked_bytes()) as f64;
@@ -2100,6 +2124,16 @@ impl TcpEngine {
             // window. Waiting for a full MSS here used to rearm a 1 ms
             // timer forever when a positive window was smaller than MSS.
             let len = unsent.min(conn.mss).min(cwnd_room).min(wnd_room);
+            if len == 0 {
+                conn.small_segment_deadline_ms = None;
+                if wnd_room == 0 && conn.persist_deadline_ms.is_none() {
+                    conn.persist_deadline_ms = Some(now_ms + conn.persist_backoff_ms);
+                }
+                break;
+            }
+            if conn.hold_small_segment(len, now_ms) {
+                break;
+            }
             // Pacing (all congestion controls): BBR at
             // bw x gain, cubic/reno at cwnd/srtt. Token
             // bucket, burst cap max(10 MSS, half a window of
@@ -2121,7 +2155,6 @@ impl TcpEngine {
                     .map(|srtt| PACING_GAIN * conn.cong.cwnd / srtt),
             };
             if let Some(rate) = pacing_rate {
-                let conn = self.conns.get_mut(&id).unwrap();
                 // Multiple ACK turns can occur in a single millisecond.
                 // Only use a sample from this exact tick. As before, one
                 // timestamp cannot replenish the same tokens twice.
@@ -2150,20 +2183,6 @@ impl TcpEngine {
                     conn.pacing_deadline_ms = Some(now_ms + wait_ms);
                     break;
                 }
-                conn.pacing_deadline_ms = None;
-            }
-            if len == 0 {
-                // Zero window: arm persist probe.
-                let conn = self.conns.get_mut(&id).unwrap();
-                if wnd_room == 0 && conn.persist_deadline_ms.is_none() {
-                    conn.persist_deadline_ms = Some(now_ms + conn.persist_backoff_ms);
-                }
-                break;
-            }
-            let conn = self.conns.get(&id).unwrap();
-            // Nagle: hold a small tail while data is unacked.
-            if conn.nagle && len < conn.mss && conn.flight() > 0 && unsent < conn.mss {
-                break;
             }
             let start = conn.tx_sent;
             if !self.emit_segment(id, start, len, now_ms, false) {
@@ -2172,6 +2191,7 @@ impl TcpEngine {
             }
             let conn = self.conns.get_mut(&id).unwrap();
             conn.tx_sent += len;
+            conn.small_segment_deadline_ms = None;
             if pacing_rate.is_some() {
                 conn.cong.pacing_tokens -= len as f64;
             }
@@ -2439,12 +2459,21 @@ impl TcpEngine {
         self.read_chunks(id, max_bytes, now_ms).concat()
     }
 
+    /// Push the current write boundary as soon as window and pacing allow.
+    /// Later writes retain normal small-segment suppression.
+    pub fn flush(&mut self, id: ConnId, now_ms: u64) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.push_until = conn.tx_base + conn.tx.len();
+        }
+        self.emit(id, now_ms);
+    }
+
     /// Half-close: FIN after queued data drains.
     pub fn close_write(&mut self, id: ConnId, now_ms: u64) {
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.fin_queued = true;
         }
-        self.emit(id, now_ms);
+        self.flush(id, now_ms);
     }
 
     /// Abort with RST and drop the flow.
@@ -2560,9 +2589,11 @@ impl TcpEngine {
                     c.persist_deadline_ms.filter(|_| c.tx.len() > c.tx_sent),
                     c.keepalive_deadline_ms,
                     c.rack_deadline_ms,
-                    // A full output queue is woken by its consumer.
-                    // A past pacing deadline cannot create space.
+                    // Pacing takes over after release. Even a non-full
+                    // queue can reject a packet. In that case retry_emit
+                    // wakes us on drain instead of spinning on an expired hold.
                     c.pacing_deadline_ms
+                        .or(c.small_segment_deadline_ms.filter(|_| !self.retry_emit))
                         .filter(|_| self.out_bytes < self.output_capacity_bytes()),
                     Self::tlp_deadline_ms(c),
                 ]
@@ -2800,6 +2831,7 @@ impl TcpEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod small_segments;
     use std::net::Ipv4Addr;
 
     const CLIENT: (IpAddr, u16) = (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 40000);

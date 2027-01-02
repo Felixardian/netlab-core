@@ -149,6 +149,9 @@ pub(crate) struct Conn {
     pub(crate) undo: Option<UndoState>,
     pub(crate) min_rtt_ms: Option<f64>,
     pub(crate) pacing_deadline_ms: Option<u64>,
+    pub(crate) small_segment_deadline_ms: Option<u64>,
+    /// Absolute stream offset of the last explicit push (survives TX retirement).
+    pub(crate) push_until: usize,
     pub(crate) last_send_ms: u64,
     pub(crate) last_ack_advance_ms: u64,
     pub(crate) tlp_armed: bool,
