@@ -77,7 +77,7 @@ jobs:
         run: cargo zigbuild --release --target ${{ matrix.target }} --bin sing-box
       - name: Package
         run: |
-          cp target/${{ matrix.target }}/release/sing-box ${{ matrix.artifact }}
+          cp target/$(echo ${{ matrix.target }} | cut -d. -f1)/release/sing-box ${{ matrix.artifact }}
           zig objcopy --strip-all ${{ matrix.artifact }} || true
           file ${{ matrix.artifact }}; sha256sum ${{ matrix.artifact }}; ls -la ${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4
