@@ -278,6 +278,7 @@ impl StreamMux {
                     writer_inner.fail_all(format!("dns: pooled connection write: {e}"));
                     return;
                 }
+                common::power::DNS_STREAM.inc();
             }
             let _ = writer.shutdown().await;
         });
@@ -456,7 +457,7 @@ impl UdpMux {
             }
         };
         match tokio::time::timeout_at(deadline, send).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => common::power::DNS_UDP.inc(),
             Ok(Err(e)) => {
                 let message = format!("dns: pooled udp send: {e}");
                 self.inner.fail_all(message.clone());

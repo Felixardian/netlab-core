@@ -2762,6 +2762,7 @@ impl TcpEngine {
                         let packet =
                             self.build_packet(conn, seq, ack, FLAG_ACK, &[], &[], 0, now_ms);
                         if !packet.is_empty() {
+                            common::power::TCP_KEEPALIVE.inc();
                             self.push_out(packet);
                         }
                         let conn = self.conns.get_mut(&id).unwrap();

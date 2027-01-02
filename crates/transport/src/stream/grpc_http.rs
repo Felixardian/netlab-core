@@ -325,18 +325,19 @@ pub(crate) async fn h2_client_with_timeout(
             };
             loop {
                 tokio::select! {
-                    result = &mut connection => {
-                        let _ = result;
-                        break;
-                    }
-                    _ = tokio::time::sleep(idle) => {
-                        let ping = h2::Ping::opaque();
-                        match tokio::time::timeout(ping_timeout, ping_pong.ping(ping)).await {
-                            Ok(Ok(_)) => continue,
-                            _ => break,
-                        }
-                    }
-                }
+                                    result = &mut connection => {
+                                        let _ = result;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(idle) => {
+                                        let ping = h2::Ping::opaque();
+                common::power::GRPC_PING.inc();
+                                        match tokio::time::timeout(ping_timeout, ping_pong.ping(ping)).await {
+                                            Ok(Ok(_)) => continue,
+                                            _ => break,
+                                        }
+                                    }
+                                }
             }
         });
     } else {
@@ -704,6 +705,7 @@ pub(crate) fn spawn_h2_server_keepalive(
             if !permit_without_stream && active.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 continue;
             }
+            common::power::GRPC_PING.inc();
             match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque())).await {
                 Ok(Ok(_)) => continue,
                 _ => {

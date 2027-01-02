@@ -249,14 +249,23 @@ fn load_manager_servers(
             let DbusValue::Struct(fields) = item else {
                 return Err(msg(format!("parse resolved property {name}Ex")));
             };
-            // DNSEx is a(iayqs): interface, address, port,
-            // name (family is implicit in the address).
+            // Manager DNSEx/FallbackDNSEx is a(iiayqs):
+            // interface, family, address, port, name
+            // (org.freedesktop.resolve1(5); the a(iayqs)
+            // shape is SetLinkDNSEx/Link, not Manager).
             let (
                 Some(DbusValue::Int32(index)),
+                Some(DbusValue::Int32(_family)),
                 Some(address),
                 Some(DbusValue::Uint16(port)),
                 Some(DbusValue::Str(server_name)),
-            ) = (fields.first(), fields.get(1), fields.get(2), fields.get(3))
+            ) = (
+                fields.first(),
+                fields.get(1),
+                fields.get(2),
+                fields.get(3),
+                fields.get(4),
+            )
             else {
                 return Err(msg(format!("parse resolved property {name}Ex")));
             };

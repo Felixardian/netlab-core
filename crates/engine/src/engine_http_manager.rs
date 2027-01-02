@@ -36,6 +36,8 @@ impl Engine {
     /// Tor clients and VLESS encryption/decryption state
     /// are not network-pinned sockets and stay.
     pub fn reset_network(&self) {
+        self.dial_gate.clear();
+        self.group.reset_probe_backoff();
         self.invalidate_owner_cache();
         self.log_tagged(
             common::LogLevel::Info,

@@ -1479,6 +1479,21 @@ impl GroupManager {
         if Instant::now() >= deadline {
             return Err(msg("dial: urltest probe timeout"));
         }
+        let permit = self.probe_gate.enter(leaf, &parsed.host, parsed.port)?;
+        permit
+            .run(Box::pin(
+                self.probe_attempt(leaf, parsed, deadline, attempt),
+            ))
+            .await
+    }
+
+    async fn probe_attempt(
+        self: &Arc<Self>,
+        leaf: &str,
+        parsed: &ProbeUrl,
+        deadline: Instant,
+        attempt: &str,
+    ) -> Result<u16, CoreError> {
         let target = Target {
             host: parsed.host.clone(),
             port: parsed.port,
@@ -1490,6 +1505,7 @@ impl GroupManager {
         // HEAD on the same connection, delay counts only the
         // second leg.
         let unified = self.urltest_unified_delay;
+        common::power::PROBE.inc();
         let attempt_start = Instant::now();
         let phase = Arc::new(Mutex::new("dial"));
         let probe_phase = phase.clone();
@@ -1571,6 +1587,7 @@ impl GroupManager {
                     // Explicit flush: write_all into a duplex
                     // bridge only buffers; Go's Transport
                     // flushes the request before reading.
+                    common::power::PROBE_HEAD.inc();
                     stream
                         .flush()
                         .await
@@ -1677,6 +1694,10 @@ impl GroupManager {
                     let mut m = marks.lock().unwrap();
                     m.cancelled = true;
                     m.terminal_phase = Some(*phase.lock().unwrap());
+                }
+                // The probe's outer deadline can win against the inner TLS timer.
+                if *phase.lock().unwrap() == "tls" {
+                    common::power::tls_failed(true);
                 }
                 let summary = format!("phase={} class=timeout", phase.lock().unwrap());
                 self.log_probe_vision_diag(leaf, attempt, &summary, &capture, &marks);

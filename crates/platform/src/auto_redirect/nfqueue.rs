@@ -508,8 +508,25 @@ pub(crate) fn verdict_for(
     output_mark: u32,
     reset_mark: u32,
 ) -> (u32, Option<u32>) {
+    // nftables mode: ACCEPT with the mark instead of
+    // NF_REPEAT for flow/bypass. The output prematch chain
+    // is a route hook; REPEAT re-enters it after the mark
+    // change reroutes the packet into the tun, delivering
+    // the first packet twice (VM: ping seq=1 DUP, later
+    // ct-marked packets single). ACCEPT continues through
+    // the NAT/mark chains, whose exclude rules set the ct
+    // mark from the packet mark, and the mark chain
+    // reroutes once. iptables mode keeps REPEAT (its
+    // chains need the re-entry to apply marks).
+    let marked = |mark: u32| {
+        if repeat_on_accept {
+            (NF_REPEAT, Some(mark))
+        } else {
+            (NF_ACCEPT, Some(mark))
+        }
+    };
     match action {
-        Some(FlowAction::Bypass) => (NF_REPEAT, Some(output_mark)),
+        Some(FlowAction::Bypass) => marked(output_mark),
         Some(FlowAction::Reject {
             method: common::RejectMethod::Drop,
             ..
@@ -518,11 +535,11 @@ pub(crate) fn verdict_for(
             if packet.protocol == 6 {
                 (NF_REPEAT, Some(reset_mark))
             } else {
-                (NF_REPEAT, Some(input_mark))
+                marked(input_mark)
             }
         }
         Some(FlowAction::Drop) => (NF_DROP, None),
-        Some(FlowAction::Flow) | Some(FlowAction::HijackDns) => (NF_REPEAT, Some(input_mark)),
+        Some(FlowAction::Flow) | Some(FlowAction::HijackDns) => marked(input_mark),
         // Accept (and judge failure, fail-open into the
         // stack/redirect path).
         _ => {

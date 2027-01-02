@@ -7,6 +7,7 @@ pub mod buffer_profile;
 pub mod cert_options;
 pub mod config_options;
 
+pub mod dial_gate;
 pub mod dialer;
 pub mod dns_cache_key;
 pub mod dns_message;
@@ -26,6 +27,7 @@ pub mod log;
 pub mod memory_trim;
 pub mod netns_options;
 pub mod packet;
+pub mod power;
 pub mod proto_options;
 pub mod route_types;
 pub mod rule_options;

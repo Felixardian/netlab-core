@@ -504,6 +504,7 @@ impl FrameSession {
                         keepalive_session.close();
                         return;
                     }
+                    common::power::YAMUX_PING.inc();
                 }
             });
         }

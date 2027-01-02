@@ -243,6 +243,7 @@ pub fn packet_channel_from_fd_batched(
                 };
                 if rc > 0 {
                     bytes += rc as usize;
+                    common::power::tun_packet(&slot[..rc as usize], true);
                     batch.push(slot[..rc as usize].to_vec());
                     continue;
                 }
@@ -310,9 +311,22 @@ pub fn packet_channel_from_fd_batched(
             }
             for _ in 0..2 {
                 match write_half.write(packet) {
-                    Ok(_) => return true,
-                    Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => return true,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                    Ok(n) => {
+                        if n == packet.len() {
+                            common::power::tun_packet(packet, false);
+                        } else {
+                            common::power::TUN_WRITE_DROPPED.inc();
+                        }
+                        return true;
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                        common::power::TUN_WRITE_DROPPED.inc();
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        common::power::TUN_WRITE_DROPPED.inc();
+                        return true;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return false,
                 }

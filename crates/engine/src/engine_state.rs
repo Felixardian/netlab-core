@@ -22,6 +22,7 @@ pub struct Engine {
     pub(crate) dynamic_nodes: DynamicNodeRegistryState,
     pub(crate) route: Arc<route::RouteManager>,
     pub(crate) tunnel: Arc<tunnel::TunnelManager>,
+    pub(crate) dial_gate: common::dial_gate::DialGate,
     pub(crate) proto_cache: ProtoCacheState,
     pub(crate) http_client: http_client::HttpClientState<protocol::HttpClient>,
     pub(crate) service: Arc<service::ServiceManager>,
