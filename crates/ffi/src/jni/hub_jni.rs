@@ -26,6 +26,7 @@ impl Receiver for JniReceiver {
             eprintln!("sing-box jni: hub receiver attach failed");
             return false;
         };
+        restore_thread_name();
         let result = (|| {
             let text = env.new_string(&text).ok()?;
             env.call_method(

@@ -920,9 +920,13 @@ pub async fn start_endpoint(
     let transport_log_tag = common::instance_log_tag("endpoint", "wireguard", &tag);
     let scope = engine.engine_scope().or_else(runtime::current_engine_scope);
     std::thread::spawn(move || {
+        let worker_seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
-            .thread_name("wireguard-worker")
+            .thread_name_fn(move || {
+                let n = worker_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("sb-wg{n}")
+            })
             .enable_all()
             .build()
             .expect("wireguard runtime");

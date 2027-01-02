@@ -29,6 +29,7 @@ impl JniCallbacks {
                 return None;
             }
         };
+        restore_thread_name();
         let result = body(&mut env, self.object.as_obj());
         if env.exception_check().unwrap_or(false) {
             // Never silently clear: log the exception (class +

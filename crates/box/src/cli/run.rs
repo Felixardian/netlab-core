@@ -18,6 +18,11 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
     // Debug frames are especially large. Match the 32-hop depth probe
     // without changing the environment or thread count for other runs.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let worker_seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    builder.thread_name_fn(move || {
+        let n = worker_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("sb-w{n}")
+    });
     if options.outbounds.iter().any(|o| o.kind.detour().is_some()) {
         builder.thread_stack_size(if cfg!(debug_assertions) {
             32 * 1024 * 1024
