@@ -18,9 +18,8 @@
 //! dialRaw option bits: none+UDP gets chunk-stream length framing).
 //! Deviations (explicit): multiplex unimplemented (config layer
 //! errors); header padding bytes are zero (official leaves buffer
-//! contents); chunk write size 15000 as official WriteChunkSize
-//! (TCP/XUDP stream data is split into 15000-byte chunks; a single
-//! plain UDP packet over 15000 bytes errors instead of splitting);
+//! contents); see WriteRecords for the UDP record boundary and
+//! PacketAddr tail handling;
 //! the response header must arrive within 30s of dial (official
 //! early-conn reads it on first Read under the caller's ctx only),
 //! so a blackholed server fails instead of hanging the reader.
@@ -354,9 +353,43 @@ async fn vmess_dial_inner(
     Ok(failure.wrap(app))
 }
 
-/// Open a vmess session: each message sent is one data-plane chunk
-/// (one UDP packet for CommandUDP), each message received is one
-/// decrypted chunk. Header is written immediately (official early
+const WRITE_CHUNK_SIZE: usize = 15_000;
+
+/// sing-vmess protocol.go CreateWriter: encrypted writes are chunked,
+/// security none/zero uses one length-prefixed UDP record. PacketAddr
+/// encodes the address *before* chunking. Only its first record carries
+/// an address: discard the tail instead of parsing payload as a new peer.
+enum WriteRecords {
+    Single,
+    Split,
+    PacketAddr,
+}
+
+impl WriteRecords {
+    fn udp(sec: u8, host: &str) -> Self {
+        if sec == SEC_NONE {
+            Self::Single
+        } else if host == crate::outbound::udp::PACKETADDR_MAGIC {
+            Self::PacketAddr
+        } else {
+            Self::Split
+        }
+    }
+
+    fn pieces<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let (first, rest) = data.split_at(data.len().min(WRITE_CHUNK_SIZE));
+        let (first, rest) = match self {
+            Self::Single => (data, &[][..]),
+            Self::Split => (first, rest),
+            Self::PacketAddr => (first, &[][..]),
+        };
+        std::iter::once(first).chain(rest.chunks(WRITE_CHUNK_SIZE))
+    }
+}
+
+/// Send one datagram per CommandUDP message. The selected writer sets
+/// record boundaries. Each received message is one decrypted record.
+/// The header is written immediately (official early
 /// conn writes on first use; wire format identical).
 pub async fn vmess_open(
     stream: BoxStream,
@@ -565,7 +598,11 @@ async fn open_channels(
     let flush_idle = command == COMMAND_TCP
         && (sec == SEC_AES
             || (sec == SEC_CHACHA && params.global_padding && !params.authenticated_length));
-    // Writer task: one message = one chunk.
+    let records = if command == COMMAND_UDP {
+        WriteRecords::udp(sec, &target.host)
+    } else {
+        WriteRecords::Split
+    };
     runtime::spawn_scoped(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&request_nonce))
@@ -576,18 +613,14 @@ async fn open_channels(
         let mut counter: u16 = 0;
         let mut length_counter: u16 = 0;
         while let Some(data) = out_rx.recv().await {
-            // Official chunk writer splits stream data at
-            // WriteChunkSize (15000); plain UDP keeps one packet
-            // per chunk (oversize rejected by the caller). Without
-            // splitting, an XUDP frame near 64KiB overflowed the
-            // u16 chunk length and desynced the whole session.
-            let pieces: Vec<&[u8]> = if command == COMMAND_UDP {
-                vec![&data[..]]
-            } else {
-                data.chunks(15000).collect()
-            };
+            if command == COMMAND_UDP && data.len() > u16::MAX as usize {
+                continue; // Raw channel users bypass BoundChannel::send_to.
+            }
+            if command != COMMAND_UDP && data.is_empty() {
+                continue;
+            }
             let mut write_failed = false;
-            for data in pieces {
+            for data in records.pieces(&data) {
                 let frame: Vec<u8> = match sec {
                     SEC_NONE => {
                         if option & OPT_CHUNK_STREAM != 0 {
@@ -1365,7 +1398,6 @@ async fn vmess_server_open(
     CoreError,
 > {
     let sec = header.sec;
-    let option = header.option;
     let request_key = header.request_key;
     let request_nonce = header.request_nonce;
     let (resp_key, resp_nonce): ([u8; 16], [u8; 16]) = if alter {
@@ -1398,8 +1430,11 @@ async fn vmess_server_open(
         .unwrap();
     wr.write_all(&len_ct).await?;
     wr.write_all(&head_ct).await?;
-    let _ = (sec, option);
-    vmess_server_tasks(rd, wr, header, mode, None, resp_key, resp_nonce)
+    // With an AEAD header there is no header cipher to continue. Legacy
+    // UDP still needs a fresh CFB state for its length-prefixed replies.
+    let resp_cfb = (header.command == COMMAND_UDP && sec == SEC_LEGACY)
+        .then(|| AesCfb::new(&resp_key, &resp_nonce, true));
+    vmess_server_tasks(rd, wr, header, mode, resp_cfb, resp_key, resp_nonce)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1424,6 +1459,13 @@ fn vmess_server_tasks(
     let request_nonce = header.request_nonce;
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    // TCP and MUX replies already arrive in bounded stream pieces.
+    let udp = header.command == COMMAND_UDP;
+    let records = if udp {
+        WriteRecords::udp(sec, &header.dst.host)
+    } else {
+        WriteRecords::Single
+    };
     // Writer: response chunks.
     let flush_idle = sec == SEC_AES && header.command == COMMAND_TCP;
     runtime::spawn_scoped(async move {
@@ -1440,50 +1482,58 @@ fn vmess_server_tasks(
         let mut cfb = resp_cfb;
         let mut counter: u16 = 0;
         let mut length_counter: u16 = 0;
-        while let Some(data) = out_rx.recv().await {
-            let frame: Vec<u8> = match sec {
-                SEC_NONE => {
-                    if option & OPT_CHUNK_STREAM != 0 {
-                        let mut framed = (data.len() as u16).to_be_bytes().to_vec();
-                        framed.extend_from_slice(&data);
-                        framed
-                    } else {
-                        data
+        'write: while let Some(data) = out_rx.recv().await {
+            if udp && data.len() > u16::MAX as usize {
+                adapter::record_vmess_udp_reply_encode_failed();
+                continue;
+            }
+            for data in records.pieces(&data) {
+                let frame: Vec<u8> = match sec {
+                    SEC_NONE if option & OPT_CHUNK_STREAM == 0 => {
+                        if wr.write_all(data).await.is_err() {
+                            break 'write;
+                        }
+                        continue;
                     }
+                    SEC_NONE => {
+                        let mut framed = (data.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(data);
+                        framed
+                    }
+                    SEC_LEGACY => {
+                        let state = cfb.as_mut().unwrap();
+                        let mut inner = fnv1a(data).to_be_bytes().to_vec();
+                        inner.extend_from_slice(data);
+                        let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&inner);
+                        state.apply(&mut framed);
+                        framed
+                    }
+                    SEC_AES | SEC_CHACHA => {
+                        let kind = if sec == SEC_AES {
+                            AeadKind::Aes
+                        } else {
+                            AeadKind::ChaCha
+                        };
+                        let ct = aead_encrypt(&kind, &resp_key, &resp_nonce, counter, data);
+                        counter = counter.wrapping_add(1);
+                        frame_chunk(
+                            &kind,
+                            length_key,
+                            length_nonce,
+                            option,
+                            &mut shake,
+                            &mut length_counter,
+                            ct,
+                        )
+                    }
+                    // validate_vmess_fields rejects other securities
+                    // before any task is created.
+                    _ => unreachable!("vmess security validated in parse_vmess_header"),
+                };
+                if wr.write_all(&frame).await.is_err() {
+                    break 'write;
                 }
-                SEC_LEGACY => {
-                    let state = cfb.as_mut().unwrap();
-                    let mut inner = fnv1a(&data).to_be_bytes().to_vec();
-                    inner.extend_from_slice(&data);
-                    let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
-                    framed.extend_from_slice(&inner);
-                    state.apply(&mut framed);
-                    framed
-                }
-                SEC_AES | SEC_CHACHA => {
-                    let kind = if sec == SEC_AES {
-                        AeadKind::Aes
-                    } else {
-                        AeadKind::ChaCha
-                    };
-                    let ct = aead_encrypt(&kind, &resp_key, &resp_nonce, counter, &data);
-                    counter = counter.wrapping_add(1);
-                    frame_chunk(
-                        &kind,
-                        length_key,
-                        length_nonce,
-                        option,
-                        &mut shake,
-                        &mut length_counter,
-                        ct,
-                    )
-                }
-                // validate_vmess_fields rejects other securities
-                // before any task is created.
-                _ => unreachable!("vmess security validated in parse_vmess_header"),
-            };
-            if wr.write_all(&frame).await.is_err() {
-                break;
             }
             // A client waiting for the tail may never issue a second request.
             if flush_idle && out_rx.is_empty() && wr.flush().await.is_err() {
@@ -1600,6 +1650,134 @@ fn vmess_server_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_boundaries_in_both_directions() {
+        use crate::outbound::udp::{
+            packetaddr_decode, packetaddr_encode, BoundChannel, PacketConnKind, PACKETADDR_MAGIC,
+        };
+        use common::UdpAddr;
+        use tokio::time::{timeout, Duration};
+
+        for security in [
+            "aes-128-gcm",
+            "chacha20-poly1305",
+            "aes-128-cfb",
+            "none",
+            "zero",
+        ] {
+            for (host, overhead) in [("127.0.0.1", 0), ("127.0.0.1", 7), ("::1", 19)] {
+                let dst = UdpAddr::new(host, 8000);
+                let pa = overhead != 0;
+                let target = Target {
+                    host: if pa {
+                        PACKETADDR_MAGIC.into()
+                    } else {
+                        dst.host.clone()
+                    },
+                    port: if pa { 0 } else { dst.port },
+                    network: "udp".into(),
+                    inbound: String::new(),
+                    meta: Default::default(),
+                };
+                let params = VmessParams {
+                    uuid: format!(
+                        "{:032x}",
+                        u128::from_be_bytes(random_bytes(16).try_into().unwrap())
+                    ),
+                    security: security.into(),
+                    alter_id: 0,
+                    global_padding: false,
+                    authenticated_length: false,
+                    tls_enabled: false,
+                };
+                let user = common::NamedUser {
+                    uuid: params.uuid.clone(),
+                    ..Default::default()
+                };
+                let (wire, peer) = tokio::io::duplex(131072);
+                let (tx, rx) = vmess_open(Box::pin(wire), &params, &target, COMMAND_UDP)
+                    .await
+                    .unwrap();
+                let VmessAccepted::Udp {
+                    tx: replies,
+                    rx: mut incoming,
+                    ..
+                } = vmess_accept(Box::pin(peer), &[user]).await.unwrap()
+                else {
+                    panic!("expected UDP")
+                };
+                let inner = PacketConnKind::BoundChannel(Box::new(BoundChannel {
+                    tx,
+                    rx: tokio::sync::Mutex::new(rx),
+                    destination: dst.clone(),
+                }));
+                let client = if pa {
+                    PacketConnKind::PacketAddr {
+                        inner: Box::new(inner),
+                    }
+                } else {
+                    inner
+                };
+                let limit = 15000 - overhead;
+                for n in [
+                    limit - 1,
+                    limit,
+                    limit + 1,
+                    15001,
+                    30001,
+                    65535 - overhead,
+                    65536 - overhead,
+                    1,
+                ] {
+                    let data: Vec<u8> = (0..n).map(|i| i as u8).collect();
+                    let encoded = if pa {
+                        packetaddr_encode(&dst, &data).unwrap()
+                    } else {
+                        data.clone()
+                    };
+                    let sent = client.send_to(&data, &dst).await;
+                    replies.send(encoded).await.unwrap();
+                    if n + overhead > 65535 {
+                        assert!(sent.is_err());
+                        continue;
+                    }
+                    sent.unwrap();
+                    let pieces: Vec<_> = if matches!(security, "none" | "zero") {
+                        vec![&data[..]]
+                    } else if pa {
+                        vec![&data[..n.min(limit)]]
+                    } else {
+                        data.chunks(15000).collect()
+                    };
+                    for expected in pieces {
+                        let frame = timeout(Duration::from_secs(2), incoming.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let up = if pa {
+                            packetaddr_decode(&frame).unwrap()
+                        } else {
+                            (dst.clone(), frame)
+                        };
+                        let down = timeout(Duration::from_secs(2), client.recv_from())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        for (peer, payload) in [up, down] {
+                            assert_eq!(peer, dst);
+                            assert_eq!(
+                                payload.len(),
+                                expected.len(),
+                                "{security} {host} {overhead} {n}"
+                            );
+                            assert!(payload == expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn response_length_mode_selects_one_pair() {

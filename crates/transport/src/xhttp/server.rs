@@ -113,22 +113,28 @@ pub(crate) fn session_key(scope: &str, base: &str, session_id: &str) -> String {
     format!("{scope}\0{base}\0{session_id}")
 }
 
-pub(crate) fn reap_expired_sessions(
-    sessions: &mut std::collections::HashMap<String, std::sync::Arc<XHttpSession>>,
-) {
-    sessions.retain(|_, session| !session.expired());
+type Sessions = hashlink::LinkedHashMap<String, std::sync::Arc<XHttpSession>>;
+
+pub(crate) fn xhttp_sessions() -> &'static std::sync::Mutex<Sessions> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<Sessions>> = std::sync::OnceLock::new();
+    SESSIONS.get_or_init(Default::default)
+}
+
+// Activity order puts the earliest deadline at the front. Always check
+// the requested key itself, even behind a backlog of expired entries.
+// Retire at most one entry per operation and drop its queues after unlock.
+fn remove_expired(sessions: &mut Sessions, key: &str) -> Option<std::sync::Arc<XHttpSession>> {
+    if sessions.get(key).is_some_and(|s| s.expired()) {
+        return sessions.remove(key);
+    }
+    if sessions.front().is_some_and(|(_, s)| s.expired()) {
+        return sessions.pop_front().map(|(_, s)| s);
+    }
+    None
 }
 
 pub(crate) fn remove_session(key: &str) {
-    xhttp_sessions().lock().unwrap().remove(key);
-}
-
-pub(crate) fn xhttp_sessions(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<XHttpSession>>> {
-    static SESSIONS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<XHttpSession>>>,
-    > = std::sync::OnceLock::new();
-    SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    let _removed = xhttp_sessions().lock().unwrap().remove(key);
 }
 
 pub(crate) fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -449,30 +455,34 @@ pub(crate) fn register_session(
     options: &XHttpOptions,
     handler: &crate::stream::H2StreamHandler,
 ) -> Option<tokio::io::ReadHalf<tokio::io::DuplexStream>> {
-    {
+    let retired;
+    let (app, bridge_rd, bridge_wr, upload_rx) = {
         let mut sessions = xhttp_sessions().lock().unwrap();
-        reap_expired_sessions(&mut sessions);
+        retired = remove_expired(&mut sessions, key);
         if sessions.contains_key(key) {
             return None;
         }
-    }
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (bridge_rd, bridge_wr) = tokio::io::split(bridge);
-    let (upload_tx, upload_rx) = upload_channel();
+        // Duplicate check and insertion must share one critical section.
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (bridge_rd, bridge_wr) = tokio::io::split(bridge);
+        let (upload_tx, upload_rx) = upload_channel();
+        sessions.insert(
+            key.to_string(),
+            std::sync::Arc::new(XHttpSession {
+                upload_tx,
+                seq: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
+                max_buffered_posts: if options.sc_max_buffered_posts > 0 {
+                    options.sc_max_buffered_posts as usize
+                } else {
+                    30
+                },
+                last_activity: std::sync::Mutex::new(std::time::Instant::now()),
+            }),
+        );
+        (app, bridge_rd, bridge_wr, upload_rx)
+    };
+    drop(retired);
     spawn_upload_drain(upload_rx, bridge_wr);
-    xhttp_sessions().lock().unwrap().insert(
-        key.to_string(),
-        std::sync::Arc::new(XHttpSession {
-            upload_tx,
-            seq: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
-            max_buffered_posts: if options.sc_max_buffered_posts > 0 {
-                options.sc_max_buffered_posts as usize
-            } else {
-                30
-            },
-            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
-        }),
-    );
     let handler = handler.clone();
     runtime::spawn_scoped(async move {
         handler(Box::pin(app), None).await;
@@ -481,9 +491,10 @@ pub(crate) fn register_session(
 }
 
 pub(crate) fn lookup_session(key: &str) -> Option<std::sync::Arc<XHttpSession>> {
+    let _retired;
     let mut sessions = xhttp_sessions().lock().unwrap();
-    reap_expired_sessions(&mut sessions);
-    let session = sessions.get(key).cloned()?;
+    _retired = remove_expired(&mut sessions, key);
+    let session = sessions.to_back(key)?.clone();
     session.touch();
     Some(session)
 }
@@ -1598,6 +1609,56 @@ pub(crate) async fn xhttp_handle_h3_request(
 #[cfg(test)]
 mod backpressure_tests {
     use super::*;
+
+    fn session(max_buffered_posts: usize) -> (std::sync::Arc<XHttpSession>, UploadRx) {
+        let (upload_tx, rx) = upload_channel();
+        (
+            std::sync::Arc::new(XHttpSession {
+                upload_tx,
+                seq: Default::default(),
+                max_buffered_posts,
+                last_activity: std::sync::Mutex::new(std::time::Instant::now()),
+            }),
+            rx,
+        )
+    }
+
+    #[test]
+    fn expiry_budget_and_direct_key_check() {
+        let mut table = Sessions::new();
+        for key in ["oldest", "next", "requested", "live"] {
+            let (s, _) = session(1);
+            if key != "live" {
+                *s.last_activity.lock().unwrap() -=
+                    SESSION_IDLE_TTL + std::time::Duration::from_secs(1);
+            }
+            table.insert(key.to_owned(), s);
+        }
+        assert!(remove_expired(&mut table, "requested").is_some());
+        assert!(!table.contains_key("requested"));
+        assert_eq!(table.len(), 3);
+        assert!(remove_expired(&mut table, "live").is_some());
+        assert!(!table.contains_key("oldest"));
+        assert_eq!(table.len(), 2);
+        assert!(remove_expired(&mut table, "absent").is_some());
+        assert!(remove_expired(&mut table, "live").is_none());
+        assert!(table.contains_key("live"));
+    }
+
+    #[tokio::test]
+    async fn packet_reordering_and_pending_limit() {
+        let (s, mut rx) = session(2);
+        deliver_packet(&s, 2, vec![2]).await.unwrap();
+        deliver_packet(&s, 1, vec![1]).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        deliver_packet(&s, 0, vec![0]).await.unwrap();
+        for i in 0..3 {
+            assert_eq!(rx.try_recv().unwrap().0, vec![i]);
+        }
+        deliver_packet(&s, 4, vec![]).await.unwrap();
+        deliver_packet(&s, 5, vec![]).await.unwrap();
+        assert!(deliver_packet(&s, 6, vec![]).await.is_err());
+    }
 
     /// Byte budget: two 600 KiB chunks cannot both queue
     /// behind a stalled bridge (budget 1 MiB); the second
