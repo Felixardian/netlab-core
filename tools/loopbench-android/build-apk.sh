@@ -20,7 +20,7 @@ echo "android.jar=$ANDROID_JAR"
 
 # --- Rust cdylib (kernel's aes-gcm crate, ARM crypto features on) ---
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
-export RUSTFLAGS="-C target-feature=+aes,+sha2"
+export RUSTFLAGS="-C target-feature=+aes,+sha2 --cfg aes_armv8 --cfg polyval_armv8"
 cargo build --release --lib --target aarch64-linux-android
 SO="target/aarch64-linux-android/release/libloopbench.so"
 ls -l "$SO"
