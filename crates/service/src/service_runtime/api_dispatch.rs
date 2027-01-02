@@ -144,34 +144,15 @@ pub(crate) async fn api_dispatch(
         "SetTailscaleExitNode"
         | "TailscaleLogout"
         | "TailscaleReauthenticate"
-        | "GetTailscaleCertificate"
-        | "MarkTaildropInboxRead"
-        | "DeleteTaildropFile"
-        | "CancelTaildropReceiving" => {
+        | "GetTailscaleCertificate" => api_tailscale_manage(engine, method, request).await,
+        "MarkTaildropInboxRead" | "DeleteTaildropFile" | "CancelTaildropReceiving" => {
             let tag = api_request_endpoint_tag(request);
-            let resolved = if matches!(
-                method,
-                "MarkTaildropInboxRead" | "DeleteTaildropFile" | "CancelTaildropReceiving"
-            ) {
-                api_resolve_tailscale_provider(engine, &tag)
-            } else {
-                api_resolve_endpoint(engine, &tag, "tailscale", "Tailscale")
-            };
-            match resolved {
+            match api_resolve_tailscale_provider(engine, &tag) {
                 Err((code, message)) => (code, message, Vec::new()),
-                // protocol/tailscale/taildrop.go: this api surface has
-                // no inbox hook yet. Marking and cancelling are
-                // idempotent and a named file cannot exist here.
-                Ok(()) if matches!(method,"MarkTaildropInboxRead"|"CancelTaildropReceiving") => (GRPC_OK,String::new(),Vec::new()),
-                Ok(()) if method=="DeleteTaildropFile" => (GRPC_NOT_FOUND,"file does not exist".into(),Vec::new()),
-                Ok(()) => (
-                    GRPC_UNIMPLEMENTED,
-                    format!(
-                        "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs on the Rust node, but this api surface is not wired to it"
-                    ),
-                    Vec::new(),
-                ),
+                Ok(()) if method == "DeleteTaildropFile" => {
+                    (GRPC_NOT_FOUND, "file does not exist".into(), Vec::new())
+                }
+                Ok(()) => (GRPC_OK, String::new(), Vec::new()),
             }
         }
         _ => (

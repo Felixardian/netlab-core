@@ -64,6 +64,12 @@ pub async fn write_session_frame(
 }
 
 impl adapter::Endpoint for TailscaleEndpoint {
+    fn preferred_domain(&self, domain: &str) -> bool {
+        self.prefers_name(domain, !domain.contains('.'))
+    }
+    fn preferred_address(&self, _network: &str, address: IpAddr) -> bool {
+        self.prefers_ip(address)
+    }
     fn dial_tcp<'a>(
         &'a self,
         dst: SocketAddr,

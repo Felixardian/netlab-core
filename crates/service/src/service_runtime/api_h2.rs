@@ -193,7 +193,11 @@ pub(crate) async fn handle_api_h2_request(
         let Ok(mut send) = respond.send_response(http_response, false) else {
             return;
         };
-        while let Some(message) = rx.recv().await {
+        // A reset must also release a subscription with no new snapshots.
+        while let Some(message) = tokio::select! {
+            next = rx.recv() => next,
+            _ = std::future::poll_fn(|cx| send.poll_reset(cx)), if method == "SubscribeTailscaleStatus" => None,
+        } {
             // Capacity-waiting send (http_h2::h2_send_data):
             // a slow gRPC client backpressures the producer
             // channel instead of h2-internal queues.

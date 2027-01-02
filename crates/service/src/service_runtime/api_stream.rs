@@ -312,27 +312,7 @@ pub(crate) async fn api_stream_produce(
             tx.closed().await;
             (GRPC_OK, String::new())
         }
-        "SubscribeTailscaleStatus" => {
-            let configured = engine
-                .options
-                .endpoints
-                .iter()
-                .any(|e| e.type_name() == "tailscale");
-            if configured {
-                return (
-                    GRPC_UNIMPLEMENTED,
-                    format!(
-                        "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs on the Rust node, but this api surface is not wired to it"
-                    ),
-                );
-            }
-            // Official taildrop nil provider: one empty update,
-            // then block.
-            send!(Vec::new());
-            api_sleep_or_closed(&tx, Duration::from_secs(3600)).await;
-            (GRPC_OK, String::new())
-        }
+        "SubscribeTailscaleStatus" => api_tailscale_status(&engine, &tx).await,
         "ProvideUSBDevices" => {
             // Reached via gRPC-Web (single request message);
             // native h2 and the websocket bridge feed the bidi
@@ -346,18 +326,11 @@ pub(crate) async fn api_stream_produce(
         }
         "StartSTUNTest" => return api_stun_test(&engine, &request, &tx).await,
         "StartNetworkQualityTest" => return api_network_quality_test(&engine, &request, &tx).await,
-        "StartTailscalePing" | "DownloadTaildropFile" => {
-            let tag = api_request_endpoint_tag(&request);
-            match api_resolve_tailscale_provider(&engine, &tag) {
-                Err((code, message)) => (code, message),
-                Ok(()) if method=="DownloadTaildropFile" => (GRPC_NOT_FOUND,"file does not exist".into()),
-                Ok(()) => (
-                    GRPC_UNIMPLEMENTED,
-                    format!(
-                        "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs on the Rust node, but this api surface is not wired to it"
-                    ),
-                ),
+        "StartTailscalePing" => api_tailscale_ping(&engine, &request, &tx).await,
+        "DownloadTaildropFile" => {
+            match api_resolve_tailscale_provider(&engine, &api_request_endpoint_tag(&request)) {
+                Err(error) => error,
+                Ok(()) => (GRPC_NOT_FOUND, "file does not exist".into()),
             }
         }
         "StartTailscaleSSHSession" | "SendTaildropFiles" => {

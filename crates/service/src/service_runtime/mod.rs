@@ -12,9 +12,9 @@
 //!   websocket; gRPC-Web carries a single message).
 //!   Tailscale SSH session and taildrop send bidi streams
 //!   run through the Rust Tailscale node (api_tailscale.rs);
-//!   remaining tailscale/taildrop unary/subscribe methods
-//!   resolve the endpoint with the official errors, then
-//!   return Unimplemented. Deviations: SubscribeServiceStatus only reports
+//!   Tailscale status, ping and management use the same endpoint
+//!   (api_tailscale_management.rs). Taildrop inbox is not connected.
+//!   Deviations: SubscribeServiceStatus only reports
 //!   STARTED, network-quality is a simplified single-flow
 //!   measurement reporting Low accuracy.
 //! - resolved (`service/resolved`): DNS listener (UDP+TCP)
@@ -95,6 +95,8 @@ mod api_proto;
 mod api_stream;
 mod api_stun;
 mod api_tailscale;
+mod api_tailscale_management;
+use api_tailscale_management::*;
 mod api_ws;
 mod ccm_ocm;
 mod ccm_ocm_relay;

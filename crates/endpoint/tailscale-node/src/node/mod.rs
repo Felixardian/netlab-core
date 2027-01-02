@@ -4,6 +4,7 @@ mod config;
 mod derp;
 pub use derp::{DerpPolicy, DerpServer};
 pub use slice_underlay::{DerpDial, DerpTarget, PeerBinding, PeerIo, PeerTunnel, PeerUdp};
+mod management;
 mod map;
 mod services;
 pub use services::{Advertisement, ServicePeer};
@@ -308,6 +309,7 @@ fn open_identity(
 }
 
 pub struct Node {
+    control: ts_control::Config,
     device: Device,
     network: Underlay,
     transitions: std::sync::Mutex<()>,
@@ -449,6 +451,7 @@ impl Node {
         .map_err(|_| StartError::Device)?
         .map_err(|_| StartError::Device)?;
         let node = Self {
+            control: (&cfg).into(),
             network,
             transitions: Default::default(),
             #[cfg(any(unix, windows))]
@@ -819,7 +822,16 @@ impl Node {
         self.policy.resolve(name)
     }
 
-    /// Local-only data, gated by the same identity and DNS policy as address lookup.
+    /// Read the current DNS preference without starting a node or doing I/O.
+    pub fn prefers_name(&self, name: &str, search: bool) -> bool {
+        self.ready() && self.policy.preferred_domain(name, search)
+    }
+
+    /// Exclude the local node and default routes from endpoint preference.
+    pub fn prefers_address(&self, ip: IpAddr) -> bool {
+        self.ready() && self.policy.preferred_address(ip)
+    }
+
     pub fn magic(&self, name: &str) -> Option<MagicAnswer> {
         self.ready().then(|| self.policy.magic(name)).flatten()
     }

@@ -397,6 +397,17 @@ impl adapter::DnsContext for Engine {
         })
     }
 
+    fn tailscale_preferred(&self, tag: &str, domain: &str, search: bool) -> bool {
+        let node = self
+            .proto_cache
+            .tailscale_nodes
+            .lock()
+            .unwrap()
+            .get(tag)
+            .cloned();
+        node.is_some_and(|node| node.prefers_name(domain, search))
+    }
+
     fn tailscale_node<'a>(
         &'a self,
         tag: &'a str,

@@ -193,6 +193,15 @@ fn validate_hostname(hostname: &str, errors: &mut Vec<ConfigError>) {
     }
 }
 
+/// The raw authority and the parsed control URL must agree on loopback.
+pub fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || host == "[::1]"
+}
+
 fn normalize_control_url(raw: Option<String>, errors: &mut Vec<ConfigError>) -> Option<String> {
     let value = raw.unwrap_or_default();
     let value = value.trim();
@@ -207,26 +216,23 @@ fn normalize_control_url(raw: Option<String>, errors: &mut Vec<ConfigError>) -> 
         }
     }
 
-    if let Some(authority) = value.strip_prefix("http://") {
-        let authority = authority.split('/').next().unwrap_or_default();
-        let authority = authority.rsplit('@').next().unwrap_or_default();
-        let host = if authority.starts_with('[') {
-            authority
-                .split(']')
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches('[')
-        } else {
-            authority.split(':').next().unwrap_or_default()
-        };
-        if host.eq_ignore_ascii_case("localhost") {
-            return Some(value.to_owned());
+    if let Some(rest) = value.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if !authority.contains('@') && !value.contains(['?', '#', '\\']) {
+            let host = match authority.rsplit_once(':') {
+                Some((host, port)) if !authority.ends_with(']') && port.parse::<u16>().is_ok() => {
+                    host
+                }
+                _ => authority,
+            };
+            if is_loopback_host(host) {
+                return Some(value.to_owned());
+            }
         }
     }
-
     errors.push(ConfigError {
         field: "control_url".to_owned(),
-        message: "must start with https://, with http:// allowed only for localhost".to_owned(),
+        message: "must start with https://, with http:// allowed only for loopback".to_owned(),
     });
     None
 }
@@ -325,6 +331,28 @@ mod tests {
         assert!(normalized.advertise_tags.is_empty());
         assert_eq!(normalized.listen_port, 0);
         assert_eq!(normalized.exit_mode, ExitMode::Off);
+    }
+
+    #[test]
+    fn http_is_loopback_only() {
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "[::1]"] {
+            let url = format!("http://{host}:8040/control");
+            assert_eq!(
+                normalize_control_url(Some(url.clone()), &mut vec![]),
+                Some(url)
+            );
+        }
+        for host in [
+            "localhost.example",
+            "0.0.0.0",
+            "192.0.2.1",
+            "[::]",
+            "example.test@localhost",
+            "127.1",
+            "127.0.0.1.example",
+        ] {
+            assert!(normalize_control_url(Some(format!("http://{host}/")), &mut vec![]).is_none());
+        }
     }
 
     #[test]

@@ -417,6 +417,31 @@ impl Engine {
 struct TailscaleServiceNodeAdapter(Arc<endpoint::tailscale::TailscaleEndpoint>);
 
 impl adapter::TailscaleServiceNode for TailscaleServiceNodeAdapter {
+    fn management_status(
+        &self,
+    ) -> adapter::BoxFuture<'_, Result<adapter::service::ManagementStatus, CoreError>> {
+        Box::pin(async move { self.0.management_status() })
+    }
+    fn select_exit<'a>(&'a self, id: &'a str) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(self.0.select_exit(id))
+    }
+    fn change_login(&self, logout: bool) -> adapter::BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(self.0.change_login(logout))
+    }
+    fn ping(
+        &self,
+        ip: std::net::IpAddr,
+    ) -> adapter::BoxFuture<'_, Result<std::time::Duration, CoreError>> {
+        Box::pin(self.0.ping(ip))
+    }
+    fn managed_certificate<'a>(
+        &'a self,
+        domain: &'a str,
+        minimum: std::time::Duration,
+    ) -> adapter::BoxFuture<'a, Result<(String, String), CoreError>> {
+        Box::pin(self.0.managed_certificate(domain, minimum))
+    }
+
     fn status<'a>(
         &'a self,
     ) -> adapter::BoxFuture<'a, Result<adapter::TailscaleServiceStatus, CoreError>> {
