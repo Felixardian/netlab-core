@@ -517,6 +517,7 @@ async fn handle_socks5_udp_associate(
                                 let packet = socks_udp_encode(&dst, &response);
                                 let _ = socket.send_to(&packet, client).await;
                             }
+                            Err(error) if error.is_dns_no_reply() => {}
                             Err(error) => {
                                 adapter::record_dns_hijack_failed();
                                 engine.log(

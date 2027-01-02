@@ -473,6 +473,47 @@ impl GroupManager {
         network: &str,
         key: Option<&(String, String)>,
     ) -> Result<String, CoreError> {
+        self.resolve_group_path(tag, network, || key)
+    }
+
+    /// Materialize one key per path, and only when a load balancer needs it.
+    pub fn resolve_group_for_target(
+        &self,
+        tag: &str,
+        target: &common::Target,
+    ) -> Result<String, CoreError> {
+        let key = std::cell::OnceCell::new();
+        self.resolve_group_path(tag, &target.network, || {
+            Some(key.get_or_init(|| {
+                let source = target
+                    .meta
+                    .source_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default();
+                let destination = if target.host.parse::<std::net::IpAddr>().is_ok() {
+                    target
+                        .meta
+                        .sniffed_domain
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&target.host)
+                } else {
+                    &target.host
+                };
+                (
+                    source,
+                    destination.trim_end_matches('.').to_ascii_lowercase(),
+                )
+            }))
+        })
+    }
+
+    fn resolve_group_path<'a>(
+        &self,
+        tag: &str,
+        network: &str,
+        key: impl Fn() -> Option<&'a (String, String)>,
+    ) -> Result<String, CoreError> {
         // Dynamic provider members may change after startup validation.
         // A repeated active tag, never a hop count, terminates the walk.
         let mut current = tag;
@@ -513,8 +554,9 @@ impl GroupManager {
                     self.urltest_pick_network(tag, &members, network)
                 }
                 OutboundKind::LoadBalance { .. } => {
+                    adapter::record_group_chain(tag);
                     let members = self.group_members(tag);
-                    self.loadbalance_pick(tag, &members, network, key)
+                    self.loadbalance_pick(tag, &members, network, key())
                 }
                 _ => return Ok(tag.to_string()),
             };

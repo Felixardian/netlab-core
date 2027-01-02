@@ -395,6 +395,16 @@ pub trait RouteContext: Send + Sync {
     /// plain outbound/endpoint tag) to its current leaf
     /// for a named network, depth 0.
     fn resolve_group_network(&self, tag: &str, network: &str) -> Result<String, common::CoreError>;
+
+    /// Resolve at the point where routing has applied address overrides.
+    /// Hosts without flow-aware groups can keep their network-only resolver.
+    fn resolve_group_for_target(
+        &self,
+        tag: &str,
+        target: &common::Target,
+    ) -> Result<String, common::CoreError> {
+        self.resolve_group_network(tag, &target.network)
+    }
     /// Explicit selector selection by group, if any
     /// (isPassOutbound / reference selector pick; records
     /// no group chain and consumes no dynamic selection).

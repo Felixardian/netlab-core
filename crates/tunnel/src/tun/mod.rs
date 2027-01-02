@@ -2343,6 +2343,7 @@ fn execute_outputs(
                     .await
                     {
                         Ok(Ok(resp)) => resp,
+                        Ok(Err(error)) if error.is_dns_no_reply() => return,
                         Ok(Err(error)) => {
                             adapter::record_dns_hijack_failed();
                             engine.log_tagged(

@@ -7,6 +7,8 @@
 use crate::{msg, CoreError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+mod udp;
+
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_CNAME: u16 = 5;

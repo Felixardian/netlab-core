@@ -106,7 +106,9 @@ pub(crate) async fn start_resolved_inner(
                         return;
                     };
                     if let Ok(response) = engine.host().dns_exchange(&query, &tag).await {
-                        let _ = socket.send_to(&response.encode(), source).await;
+                        if let Ok(wire) = response.encode_udp_response(&query) {
+                            let _ = socket.send_to(&wire, source).await;
+                        }
                     }
                 });
             }

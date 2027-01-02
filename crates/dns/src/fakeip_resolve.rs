@@ -40,7 +40,9 @@ impl DnsRouter {
             ));
         }
         if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
-            return Err(msg("only IP queries are supported by fakeip"));
+            return Err(CoreError::dns_no_reply(
+                "only IP queries are supported by fakeip",
+            ));
         }
         let (range, want_v6, bits) = if question.qtype == TYPE_A {
             (inet4_range, false, 32)

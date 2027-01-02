@@ -146,9 +146,7 @@ impl RouteManager {
                     }
                     Some(outbound) => {
                         apply_options(&mut plan, &mut target, options);
-                        let leaf = self
-                            .host()
-                            .resolve_group_network(outbound, &target.network)?;
+                        let leaf = self.host().resolve_group_for_target(outbound, &target)?;
                         plan.matched_rule = Some(index);
                         plan.bypass_outbound = true;
                         plan.decision = Some(RouteDecision::Outbound(leaf));
@@ -220,9 +218,7 @@ impl RouteManager {
                         continue;
                     }
                     apply_options(&mut plan, &mut target, options);
-                    let leaf = self
-                        .host()
-                        .resolve_group_network(outbound, &target.network)?;
+                    let leaf = self.host().resolve_group_for_target(outbound, &target)?;
                     plan.matched_rule = Some(index);
                     plan.decision = Some(RouteDecision::Outbound(leaf));
                     return Ok(plan);
@@ -231,8 +227,7 @@ impl RouteManager {
         }
         let final_tag = self.default_outbound_tag();
         plan.decision = Some(RouteDecision::Outbound(
-            self.host()
-                .resolve_group_network(&final_tag, &target.network)?,
+            self.host().resolve_group_for_target(&final_tag, &target)?,
         ));
         Ok(plan)
     }
