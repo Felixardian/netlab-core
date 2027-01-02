@@ -1,0 +1,23 @@
+[package]
+name = "loopbench"
+version = "1.0.0"
+edition = "2021"
+
+# Standalone bench crate: detached from the kernel workspace so it never
+# affects kernel builds. aes-gcm version matches the kernel workspace
+# (Cargo.toml at repo root: aes-gcm = "0.10"), same crate the kernel's
+# Snell/ShadowTLS/QUIC paths use for AES-128-GCM.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

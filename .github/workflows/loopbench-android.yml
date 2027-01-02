@@ -1,0 +1,31 @@
+name: loopbench-android
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: loopbench-android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: loopbench-android
+          workspaces: tools/loopbench-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build APK
+        run: bash tools/loopbench-android/build-apk.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: loopbench-arm64
+          path: tools/loopbench-android/loopbench-arm64.apk
