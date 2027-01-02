@@ -4,8 +4,7 @@
 //! - `option/group.go`: Selector/URLTest option fields.
 //! - `protocol/group/urltest.go`: defaults (interval 3m, tolerance 50,
 //!   idle_timeout 30m via `constant/timeout.go`), Select tolerance logic,
-//!   Touch-started ticker, idle ticker stop (PostStart initial
-//!   check removed by user decision, see urltest_post_start),
+//!   PostStart initial check, Touch-started ticker, idle ticker stop,
 //!   batch concurrency 10, failed member history deletion.
 //! - `common/urltest/urltest.go`: default link
 //!   `https://www.gstatic.com/generate_204`, HEAD request, no redirect
@@ -304,6 +303,13 @@ pub use crate::probe::{
 };
 
 impl GroupManager {
+    /// URLTest groups are checked at PostStart, as in
+    /// `protocol/group/urltest.go`. The group-level fan-out is
+    /// deliberately bounded so a configuration with many groups
+    /// cannot create an unbounded startup dial storm. Each group
+    /// still uses the existing per-batch member limit of ten.
+    pub const URLTEST_STARTUP_CONCURRENCY: usize = 4;
+
     pub(crate) fn build_urltest_states(
         outbounds: &[common::Outbound],
     ) -> HashMap<String, Arc<UrlTestState>> {
@@ -369,24 +375,49 @@ impl GroupManager {
         }
     }
 
-    /// PostStart: mark started, lastActive = now. No ticker
-    /// until the first Touch (dial), so an undialed group
-    /// does not keep rechecking until idle_timeout.
-    ///
-    /// Intentional deviation from official
-    /// protocol/group/urltest.go PostStart (user decision
-    /// 2026-12-23): no initial CheckOutbounds at startup, so
-    /// starting the service does not probe every member of
-    /// every urltest/loadbalance group. Selection uses
-    /// cached history or the first member until the first
-    /// interval tick after Touch, a manual check, or an
-    /// interface-switch recheck.
-    pub fn urltest_post_start(self: &Arc<Self>) {
+    /// PostStart: mark started and run the initial URLTest checks.
+    /// The checks are awaited so the first routed dial observes
+    /// the measured selection. The Go PostStart launches its check
+    /// asynchronously; this startup contract waits for the result.
+    /// Only URLTest groups participate here. LoadBalance keeps its
+    /// separate first-use/health-loop semantics from D03.
+    pub async fn urltest_post_start(self: &Arc<Self>) {
         for state in self.urltest.values() {
             state.clock.inner.lock().unwrap().active = Instant::now();
         }
         for state in self.loadbalance.values() {
             state.clock.inner.lock().unwrap().active = Instant::now();
+        }
+
+        let Some(host) = self.host_opt() else {
+            return;
+        };
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            Self::URLTEST_STARTUP_CONCURRENCY,
+        ));
+        let mut tasks = Vec::with_capacity(self.urltest.len());
+        for (tag, state) in &self.urltest {
+            let weak = Arc::downgrade(self);
+            let tag = tag.clone();
+            let state = state.clone();
+            let permits = permits.clone();
+            let Some(task) = host.scope().spawn_scoped(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                // PostStart uses force=false so a fresh persisted
+                // history entry is reused without a duplicate dial.
+                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
+            }) else {
+                continue;
+            };
+            tasks.push(task);
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 

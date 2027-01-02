@@ -34,6 +34,48 @@ fn reject_implicit_and_cyclic_bootstrap_before_dial() {
 }
 
 #[test]
+fn numeric_dns_group_with_explicit_final_does_not_need_default_resolver() {
+    // D08: numeric DNS server addresses already have a bootstrap
+    // destination. A direct outbound resolves app destinations via
+    // the DNS final and must not be rejected merely because there
+    // are two DNS servers.
+    let config = r#"{
+        "dns":{"servers":[
+            {"type":"udp","tag":"one","server":"127.0.0.1"},
+            {"type":"udp","tag":"two","server":"127.0.0.2"}],
+            "final":"two"},
+        "outbounds":[{"type":"direct","tag":"direct"}],
+        "route":{"final":"direct"}
+    }"#;
+    Engine::new(option::parse(config).unwrap())
+        .validate_dns_startup()
+        .unwrap();
+}
+
+#[test]
+fn domain_proxy_with_multiple_dns_servers_still_requires_resolver() {
+    // D08: removing the blanket direct-outbound gate must not
+    // accept a proxy whose own domain endpoint has no resolver.
+    let config = r#"{
+        "dns":{"servers":[
+            {"type":"udp","tag":"one","server":"127.0.0.1"},
+            {"type":"udp","tag":"two","server":"127.0.0.2"}],
+            "final":"two"},
+        "outbounds":[{"type":"socks","tag":"proxy",
+            "server":"proxy.test","server_port":1080}],
+        "route":{"final":"proxy"}
+    }"#;
+    let error = Engine::new(option::parse(config).unwrap())
+        .validate_dns_startup()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing route.default_domain_resolver"),
+        "{error}"
+    );
+}
+
+#[test]
 fn detour_may_own_a_domain_and_explicit_chains_are_valid() {
     let config = r#"{
         "dns":{"servers":[

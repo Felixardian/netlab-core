@@ -240,16 +240,13 @@ impl RouteManager {
             check!(c.inbound.contains(&target.inbound));
         }
         if let Some(version) = c.ip_version {
-            check!(
-                meta.original_ip_version == Some(version)
-                    || dest_ip.is_some_and(|ip| {
-                        if version == 4 {
-                            ip.is_ipv4()
-                        } else {
-                            ip.is_ipv6()
-                        }
-                    })
-            );
+            // Route rules follow the effective destination after a
+            // resolve or route-options rewrite. The retained
+            // original family is only the DNS query-type marker and
+            // must not make an IPv4 rewrite to a domain/IPv6 keep
+            // matching an IPv4 rule. DNS rules still use that marker
+            // through the preferred_by_dns_context branch.
+            check!(effective_ip_version(target) == Some(version));
         }
         if !c.network.is_empty() {
             check!(c.network.contains(&target.network));
@@ -687,6 +684,29 @@ impl RouteManager {
         }
         !c.invert
     }
+}
+
+/// Return the family that will be used by the current route walk.
+/// A literal destination wins, then resolved destination addresses,
+/// then route-only and response addresses. The latter two are kept
+/// separate because route_only affects dialing, while both feed the
+/// rule re-walk. DNS rule matching has no socket destination and uses
+/// its query type instead.
+fn effective_ip_version(target: &Target) -> Option<u8> {
+    if target.meta.preferred_by_dns_context {
+        return target
+            .meta
+            .original_ip_version
+            .filter(|version| matches!(version, 4 | 6));
+    }
+    let ip = target
+        .host
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| target.meta.destination_ips.first().copied())
+        .or_else(|| target.meta.route_only_destination_ips.first().copied())
+        .or_else(|| target.meta.response_ips.first().copied())?;
+    Some(if ip.is_ipv4() { 4 } else { 6 })
 }
 
 /// Regex item match over the build-time compiled forms;

@@ -146,16 +146,8 @@ impl Engine {
                 "outbound[{tag}]: missing route.default_domain_resolver or domain_resolver with multiple DNS servers"
             ))
         };
-        if self.options.outbounds.is_empty() {
-            return Err(missing("direct"));
-        }
         for outbound in &self.options.outbounds {
             let resolver = match &outbound.kind {
-                Direct {
-                    domain_resolver,
-                    detour: None,
-                    ..
-                } => domain_resolver,
                 Socks {
                     server,
                     domain_resolver,

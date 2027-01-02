@@ -99,8 +99,9 @@
 //! follower retries (small backoff), and gate/pool maps
 //! are capped with idle pruning — internal robustness
 //! constants, not official semantics (official has no
-//! exchange cap); a group member SERVFAIL does not win
-//! the race while another member is still pending. dhcp/mdns interface enumeration
+//! exchange cap); a group returns the first completed response,
+//! including SERVFAIL, while transport errors still wait for
+//! all members. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
 //! other platforms need an explicit `interface` (mdns) or error
 //! explicitly (dhcp, which needs the interface MAC). dhcp

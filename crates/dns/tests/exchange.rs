@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // (D9), race/speculative (D12) ----
 
 struct FakeDns {
+    reply_ready: Arc<std::sync::atomic::AtomicBool>,
     port: u16,
     count: Arc<std::sync::atomic::AtomicUsize>,
     first: Arc<Mutex<Option<Instant>>>,
@@ -42,6 +43,8 @@ async fn fake_dns(
     let port = socket.local_addr().unwrap().port();
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let first = Arc::new(Mutex::new(None));
+    let reply_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_ready = reply_ready.clone();
     let task_socket = socket.clone();
     let task_count = count.clone();
     let task_first = first.clone();
@@ -62,6 +65,7 @@ async fn fake_dns(
             let Ok(query) = Message::decode(&buf[..n]) else {
                 continue;
             };
+            let ready = task_ready.clone();
             let socket = task_socket.clone();
             let ip = ip.clone();
             tokio::spawn(async move {
@@ -74,6 +78,7 @@ async fn fake_dns(
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
+                ready.store(true, std::sync::atomic::Ordering::SeqCst);
                 if garbage {
                     let _ = socket.send_to(&[0xff, 0xff, 0xff], src).await;
                     return;
@@ -118,7 +123,12 @@ async fn fake_dns(
             });
         }
     });
-    FakeDns { port, count, first }
+    FakeDns {
+        port,
+        count,
+        first,
+        reply_ready,
+    }
 }
 
 fn udp_server(tag: &str, port: u16) -> String {
@@ -2063,29 +2073,104 @@ async fn per_server_gate_servfails_instead_of_queueing() {
 }
 
 #[tokio::test]
-async fn group_servfail_member_does_not_win_race() {
-    // Batch 2 item 1 (group): a fast SERVFAIL member
-    // (e.g. gate-dropped) must not beat a slower member
-    // that answers; all-SERVFAIL still returns SERVFAIL.
-    let bad = fake_dns(0, 0, 2, None, false).await;
-    let good = fake_dns(150, 150, 0, Some("192.0.2.9"), false).await;
+async fn numeric_dns_final_starts_and_answers_but_cycle_fails_startup() {
+    let first = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+    let second = fake_dns(0, 0, 0, Some("192.0.2.2"), false).await;
+    for outbounds in ["[]", r#"[{"type":"direct","tag":"direct"}]"#] {
+        let config = format!(
+            r#"{{"dns":{{"servers":[{},{}],"final":"two"}},
+            "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":{outbounds}}}"#,
+            udp_server("one", first.port),
+            udp_server("two", second.port)
+        );
+        let engine = Engine::new(option::parse(&config).unwrap());
+        let start = engine.start_inbounds().await;
+        eprintln!(
+            "D08 implicit={} started={}",
+            outbounds == "[]",
+            start.is_ok()
+        );
+        assert_eq!(start.unwrap().len(), 1);
+        let response = engine
+            .dns_exchange(&Message::query(1, "final.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&response), Some("192.0.2.2".parse().unwrap()));
+        engine.close_tasks();
+    }
+    assert_eq!((first.count(), second.count()), (0, 2));
+
+    let config = r#"{"dns":{"servers":[
+        {"type":"udp","tag":"x","server":"x.test","domain_resolver":"y"},
+        {"type":"udp","tag":"y","server":"y.test","domain_resolver":"x"}],"final":"x"},
+        "route":{"default_domain_resolver":"x"}}"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    let error = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(error.contains("circular server dependency"), "{error}");
+}
+
+#[tokio::test]
+async fn ip_version_dns_rules_follow_question_type() {
+    let a = fake_dns(0, 0, 0, Some("192.0.2.4"), false).await;
+    let aaaa = fake_dns(0, 0, 0, None, false).await;
+    let other = fake_dns(0, 0, 3, None, false).await;
     let engine = dns_engine(
         &[
-            udp_server("bad", bad.port),
-            udp_server("good", good.port),
-            r#"{"type":"group","tag":"g","servers":["bad","good"]}"#.into(),
+            udp_server("v4", a.port),
+            udp_server("v6", aaaa.port),
+            udp_server("other", other.port),
         ],
-        "g",
-        "[]",
+        "other",
+        r#"[{"ip_version":4,"server":"v4"},{"ip_version":6,"server":"v6"}]"#,
         "",
     );
-    let resp = engine
-        .dns_exchange(&Message::query(1, "race.test", TYPE_A), "test")
-        .await
-        .unwrap();
-    assert_eq!(resp.rcode(), 0);
-    assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+    for (qtype, code) in [(TYPE_A, 0), (TYPE_AAAA, 0), (TYPE_HTTPS, 3)] {
+        let resp = engine
+            .dns_exchange(&Message::query(qtype, "family.test", qtype), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), code);
+    }
+    assert_eq!((a.count(), aaaa.count(), other.count()), (1, 1, 1));
+}
 
+#[tokio::test]
+async fn group_fast_servfail_returns_first_response() {
+    // Check the slow peer's state, independent of absolute CI scheduling time.
+    for (case, fast_code, slow_code) in [
+        ("servfail", 2, 0),
+        ("nxdomain", 3, 0),
+        ("both_servfail", 2, 2),
+    ] {
+        let fast = fake_dns(0, 0, fast_code, None, false).await;
+        let slow = fake_dns(150, 150, slow_code, Some("192.0.2.9"), false).await;
+        let engine = dns_engine(
+            &[
+                udp_server("slow", slow.port),
+                udp_server("fast", fast.port),
+                r#"{"type":"group","tag":"g","servers":["slow","fast"]}"#.into(),
+            ],
+            "g",
+            "[]",
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        let ready = slow.reply_ready.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!(
+            "D07 case={case} rcode={} elapsed_us={} slow_ready={ready}",
+            resp.rcode(),
+            start.elapsed().as_micros()
+        );
+        assert_eq!(resp.rcode(), fast_code);
+        assert!(answer_ip(&resp).is_none());
+        assert!(!ready);
+    }
+    let bad = fake_dns(0, 0, 2, None, false).await;
     let engine = dns_engine(
         &[
             udp_server("bad", bad.port),
@@ -2100,6 +2185,50 @@ async fn group_servfail_member_does_not_win_race() {
         .await
         .unwrap();
     assert_eq!(resp.rcode(), 2);
+}
+
+#[tokio::test]
+async fn group_transport_error_still_waits_for_response() {
+    // Close a real TCP connection after reading the DNS frame length.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let failed = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(stream.read_u16().await.unwrap() > 0);
+        drop(stream);
+        Instant::now()
+    });
+    let good = fake_dns(50, 50, 0, Some("192.0.2.11"), false).await;
+    let engine = dns_engine(
+        &[
+            format!(r#"{{"type":"tcp","tag":"closed","server":"127.0.0.1","server_port":{port}}}"#),
+            udp_server("good", good.port),
+            r#"{"type":"group","tag":"g","servers":["closed","good"]}"#.into(),
+        ],
+        "g",
+        "[]",
+        "",
+    );
+    let start = Instant::now();
+    let resp = engine
+        .dns_exchange(&Message::query(4, "race.test", TYPE_A), "test")
+        .await
+        .unwrap();
+    let end = Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), failed)
+            .await
+            .unwrap()
+            .unwrap()
+            < end
+    );
+    eprintln!(
+        "D07 case=transport rcode={} elapsed_us={}",
+        resp.rcode(),
+        (end - start).as_micros()
+    );
+    assert_eq!(resp.rcode(), 0);
+    assert_eq!(answer_ip(&resp), Some("192.0.2.11".parse().unwrap()));
 }
 
 fn cache_engine(servers: &[String], final_tag: &str) -> Arc<Engine> {

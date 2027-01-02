@@ -305,10 +305,13 @@ async fn urltest_unified_delay_second_head() {
     );
     let engine = Engine::new(option::parse(&config).unwrap());
     engine.start_inbounds().await.unwrap();
+    // D05: startup probing already HEADed during start; count only the
+    // explicit check below.
+    let before = heads.load(Ordering::SeqCst);
     let delays = engine.urltest_check("auto").await.unwrap();
     assert!(delays.values().any(|d| *d > 0), "{delays:?}");
     assert_eq!(
-        heads.load(Ordering::SeqCst),
+        heads.load(Ordering::SeqCst) - before,
         2,
         "unified delay must HEAD twice"
     );

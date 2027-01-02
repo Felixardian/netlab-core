@@ -35,15 +35,16 @@ async fn batch80_urltest_interim_deadline_preserves_history() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = tokio::spawn(async move {
-        for step in 0..3 {
+        // The initial PostStart probe precedes the manual checks.
+        for step in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = [0; 1024];
             assert!(stream.read(&mut buf).await.unwrap() > 0);
             let hints = b"HTTP/1.1 103 Early Hints\r\n\r\n";
             let final_head = b"HTTP/1.1 204 No Content\r\n\r\n";
             match step {
-                0 => stream.write_all(final_head).await.unwrap(),
-                1 => {
+                0 | 1 => stream.write_all(final_head).await.unwrap(),
+                2 => {
                     stream.write_all(hints).await.unwrap();
                     // No final response. The client must close on timeout.
                     while let Ok(n) = stream.read(&mut buf).await {
@@ -104,27 +105,34 @@ async fn batch80_urltest_unified_second_head_shares_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        for i in 0..2 {
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(stream.read_u8().await.unwrap());
+        // Reply to both startup HEADs before stalling the second
+        // HEAD of the manual check on a separate connection.
+        for startup in [true, false] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for i in 0..2 {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(b"HEAD "));
+                if startup || i == 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
             }
-            assert!(head.starts_with(b"HEAD "));
-            if i == 0 {
-                stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-                    .await
-                    .unwrap();
-            } else {
-                stream
-                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    .await
-                    .unwrap();
+            if startup {
+                continue;
             }
+            let mut buf = [0; 1];
+            assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
         }
-        let mut buf = [0; 1];
-        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
     });
     let config = format!(
         r#"{{"log":{{"disabled":true}},
@@ -134,12 +142,14 @@ async fn batch80_urltest_unified_second_head_shares_deadline() {
     );
     let engine = Engine::new(option::parse(&config).unwrap());
     engine.start_inbounds().await.unwrap();
+    let prior = engine.urltest_latencies("auto");
+    assert!(prior.contains_key("leaf"));
     let result = engine
         .group_delay_check("auto", "", Duration::from_millis(500))
         .await
         .unwrap();
     assert!(result.is_empty(), "{result:?}");
-    assert!(engine.urltest_latencies("auto").is_empty());
+    assert_eq!(engine.urltest_latencies("auto"), prior);
     tokio::time::timeout(Duration::from_secs(2), peer)
         .await
         .unwrap()
@@ -149,11 +159,18 @@ async fn batch80_urltest_unified_second_head_shares_deadline() {
 /// Minimal SOCKS5 server that delays the connect reply, to make its
 /// member measurably slower.
 async fn slow_socks_server(delay: Duration) -> SocketAddr {
+    counted_slow_socks(delay).await.0
+}
+
+async fn counted_slow_socks(delay: Duration) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted = count.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut head = [0u8; 3];
                 if stream.read_exact(&mut head).await.is_err() {
@@ -194,7 +211,7 @@ async fn slow_socks_server(delay: Duration) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, count)
 }
 
 fn engine(json: &str) -> Arc<Engine> {
@@ -251,6 +268,127 @@ async fn tolerance_keeps_slower_first_member() {
     let engine = make(1);
     engine.urltest_check("auto").await.unwrap();
     assert_eq!(engine.urltest_selected("auto").as_deref(), Some("direct"));
+}
+
+#[tokio::test]
+async fn startup_urltest_selects_fastest_before_first_dial() {
+    // D05: PostStart completes the URLTest check before start
+    // returns, so the first dial sees the measured fastest member.
+    let probe = probe_server().await;
+    let (slow, connections) = counted_slow_socks(Duration::from_millis(120)).await;
+    let engine = engine(&format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["slow","direct"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h",
+              "tolerance":1}},
+            {{"type":"socks","tag":"slow","server":"127.0.0.1","server_port":{}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto"}}}}"#,
+        probe.port(),
+        slow.port()
+    ));
+    use std::sync::atomic::Ordering;
+    let start = std::time::Instant::now();
+    engine.start_inbounds().await.unwrap();
+    let startup = start.elapsed();
+    let selected = engine.urltest_selected("auto");
+    let latencies = engine.urltest_latencies("auto");
+    let before = connections.load(Ordering::SeqCst);
+    let echo = echo_server().await;
+    let start = std::time::Instant::now();
+    let mut stream = engine.dial(&target(echo)).await.unwrap();
+    assert!(echo_roundtrip(&mut stream, b"first").await);
+    let after = connections.load(Ordering::SeqCst);
+    eprintln!("D05 startup_us={} first_us={} slow_before={before} slow_after={after} selected={selected:?}", startup.as_micros(), start.elapsed().as_micros());
+    engine.close_tasks();
+    assert_eq!(selected.as_deref(), Some("direct"));
+    assert!(latencies["direct"] < latencies["slow"]);
+    assert_eq!((before, after), (1, 1), "only the startup probe used SOCKS");
+}
+
+#[tokio::test]
+async fn startup_urltest_bounds_groups_and_members() {
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    // Distinct members prevent shared history from suppressing probes.
+    // Each listener identifies its group independently of accept order.
+    #[derive(Default)]
+    struct Stats {
+        active: HashMap<usize, usize>,
+        total: usize,
+        groups: usize,
+        members: usize,
+        requests: usize,
+    }
+    for groups in [1, 4, 12] {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let mut outbounds = Vec::new();
+        for i in 0..groups {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let members: Vec<_> = (0..12).map(|j| format!("m{i}-{j}")).collect();
+            for tag in &members {
+                outbounds.push(json!({"type":"direct","tag":tag}));
+            }
+            outbounds.push(json!({"type":"urltest","tag":format!("g{i}"),
+                "outbounds":members,"url":url,"interval":"1h","idle_timeout":"2h"}));
+            let shared = stats.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0; 1024];
+                        let n = stream.read(&mut buf).await.unwrap();
+                        assert!(buf[..n].starts_with(b"HEAD"));
+                        {
+                            let mut s = shared.lock().unwrap();
+                            *s.active.entry(i).or_default() += 1;
+                            s.requests += 1;
+                            s.groups = s.groups.max(s.active.len());
+                            s.members = s.members.max(s.active[&i]);
+                            s.total = s.total.max(s.active.values().sum());
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        {
+                            let mut s = shared.lock().unwrap();
+                            let n = s.active.get_mut(&i).unwrap();
+                            *n -= 1;
+                            if *n == 0 {
+                                s.active.remove(&i);
+                            }
+                        }
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                            .await
+                            .unwrap();
+                    });
+                }
+            });
+        }
+        let (lazy, hits) = counting_probe().await;
+        outbounds.push(json!({"type":"direct","tag":"lazy-leaf"}));
+        outbounds.push(
+            json!({"type":"loadbalance","tag":"lazy","url":format!("http://{lazy}/"),
+            "outbounds":["lazy-leaf"]}),
+        );
+        let engine = engine(&json!({"log":{"disabled":true},"outbounds":outbounds}).to_string());
+        let start = std::time::Instant::now();
+        engine.start_inbounds().await.unwrap();
+        let elapsed = start.elapsed();
+        let lazy_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let samples: usize = (0..groups)
+            .map(|i| engine.urltest_latencies(&format!("g{i}")).len())
+            .sum();
+        engine.close_tasks();
+        let s = stats.lock().unwrap();
+        eprintln!("D05 groups={groups} startup_us={} requests={} samples={samples} peak_groups={} peak_members={} peak_total={} lazy={lazy_hits}",elapsed.as_micros(),s.requests,s.groups,s.members,s.total);
+        assert_eq!(lazy_hits, 0);
+        assert_eq!(s.requests, groups * 12);
+        assert_eq!(samples, groups * 12);
+        assert!(s.active.is_empty());
+        assert!(s.groups <= 4 && s.members <= 10 && s.total <= 40);
+    }
 }
 
 #[tokio::test]
@@ -1358,8 +1496,9 @@ async fn counting_probe() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
 
 /// A6: Touch is per-group (protocol/group/urltest.go
 /// DialContext/ListenPacket/AttachConnection Touch only
-/// their own group; PostStart starts no ticker and, by
-/// user decision 2026-12-23, runs no initial check).
+/// their own group). D05 PostStart probes URLTest groups,
+/// while it still starts no ticker and leaves LoadBalance's
+/// first-use behavior unchanged.
 /// Traffic through one group must not keep another
 /// group's idle_timeout from expiring.
 #[tokio::test]
@@ -1380,11 +1519,13 @@ async fn touch_only_touches_dialed_group() {
     );
     let engine = engine(&json);
     engine.start_inbounds().await.unwrap();
-    // No startup probe (user decision 2026-12-23): well past
-    // one interval, neither group has probed before any dial.
+    // D05: startup waits for the bounded URLTest fan-out, so both
+    // groups have an initial sample before the first dial.
+    let baseline1 = count1.load(Ordering::SeqCst);
+    let baseline2 = count2.load(Ordering::SeqCst);
+    assert!(baseline1 >= 1, "startup probe auto1");
+    assert!(baseline2 >= 1, "startup probe auto2");
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(count1.load(Ordering::SeqCst), 0, "startup probe auto1");
-    assert_eq!(count2.load(Ordering::SeqCst), 0, "startup probe auto2");
     // Keep dialing through auto1 only, well past auto2's
     // idle_timeout: auto1 keeps rechecking, auto2 must not.
     let target = singbox::Target {
@@ -1412,8 +1553,8 @@ async fn touch_only_touches_dialed_group() {
     );
     assert_eq!(
         count2.load(Ordering::SeqCst),
-        0,
-        "undialed group must never probe, probes={}",
+        baseline2,
+        "undialed group must not start a ticker, probes={}",
         count2.load(Ordering::SeqCst)
     );
     engine.close_tasks();
@@ -1432,6 +1573,8 @@ async fn demand_probe_parks_then_refreshes_on_real_dial() {
     );
     let engine = engine(&json);
     engine.start_inbounds().await.unwrap();
+    let startup = count.load(Ordering::SeqCst);
+    assert_eq!(startup, 1);
     let target = singbox::Target {
         host: "127.0.0.1".into(),
         port: probe.port(),
@@ -1441,12 +1584,12 @@ async fn demand_probe_parks_then_refreshes_on_real_dial() {
     };
     drop(engine.dial(&target).await.unwrap());
     tokio::time::sleep(Duration::from_secs(170)).await;
-    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(count.load(Ordering::SeqCst), startup);
     tokio::time::sleep(Duration::from_secs(20)).await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), startup + 1);
     tokio::time::sleep(Duration::from_secs(185)).await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), startup + 1);
     drop(engine.dial(&target).await.unwrap());
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(count.load(Ordering::SeqCst), startup + 2);
 }
