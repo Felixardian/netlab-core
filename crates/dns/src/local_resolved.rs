@@ -260,19 +260,12 @@ fn load_manager_servers(
             // exchange (VM: every DNS hijack exchange died
             // on this parse, curl could not resolve).
             let parsed = match fields.as_slice() {
-                [
-                    DbusValue::Int32(index),
-                    DbusValue::Int32(_family),
-                    address,
-                    DbusValue::Uint16(port),
-                    DbusValue::Str(server_name),
-                ] => Some((*index, address, *port, server_name)),
-                [
-                    DbusValue::Int32(index),
-                    address,
-                    DbusValue::Uint16(port),
-                    DbusValue::Str(server_name),
-                ] => Some((*index, address, *port, server_name)),
+                [DbusValue::Int32(index), DbusValue::Int32(_family), address, DbusValue::Uint16(port), DbusValue::Str(server_name)] => {
+                    Some((*index, address, *port, server_name))
+                }
+                [DbusValue::Int32(index), address, DbusValue::Uint16(port), DbusValue::Str(server_name)] => {
+                    Some((*index, address, *port, server_name))
+                }
                 _ => None,
             };
             let Some((index, address, port, server_name)) = parsed else {
