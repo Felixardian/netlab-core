@@ -8,6 +8,22 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
 }
 
+// Keep the no-reply decision typed across DNS and inbound trait boundaries.
+// Like other internal I/O markers, it retains the original error for callers.
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct DnsNoReply(&'static str);
+
+impl CoreError {
+    pub fn dns_no_reply(reason: &'static str) -> Self {
+        Self::Io(std::io::Error::other(DnsNoReply(reason)))
+    }
+
+    pub fn is_dns_no_reply(&self) -> bool {
+        matches!(self, Self::Io(e) if e.get_ref().is_some_and(|cause| cause.is::<DnsNoReply>()))
+    }
+}
+
 pub fn msg(s: impl Into<String>) -> CoreError {
     CoreError::Msg(s.into())
 }

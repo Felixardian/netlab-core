@@ -777,7 +777,7 @@ impl DnsRouter {
             .ctx()
             .reject_effective_method("dns", rule_index, method, no_drop);
         if method == common::RejectMethod::Drop {
-            return Err(msg("dns: query dropped by reject rule"));
+            return Err(CoreError::dns_no_reply("dns: query dropped by reject rule"));
         }
         // dns/router.go dnsRejectResponse: default reject
         // replies REFUSED (or the configured rcode); without

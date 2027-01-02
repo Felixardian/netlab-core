@@ -196,6 +196,10 @@ impl adapter::RouteContext for Engine {
         Engine::resolve_group_network(self, tag, 0, network)
     }
 
+    fn resolve_group_for_target(&self, tag: &str, target: &Target) -> Result<String, CoreError> {
+        self.group.resolve_group_for_target(tag, target)
+    }
+
     fn group_selection(&self, tag: &str) -> Option<String> {
         self.group.selection(tag)
     }

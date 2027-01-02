@@ -707,6 +707,7 @@ pub async fn forward_udp(
         // upstream (that would leak past the hijack rule).
         match engine.dns_exchange_for_flow(payload, &target).await {
             Ok(response) => sink.deliver(dst, &response).await,
+            Err(error) if error.is_dns_no_reply() => {}
             Err(error) => {
                 adapter::record_dns_hijack_failed();
                 engine.log(

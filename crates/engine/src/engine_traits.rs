@@ -532,7 +532,12 @@ impl DialContext for Engine {
             let engine = self.arc_self()?;
             let query = dns::Message::decode(query)?;
             let ctx = common::QueryCtx::for_flow(flow);
-            Ok(engine.dns_exchange_ctx(&query, &ctx).await?.encode())
+            let response = engine.dns_exchange_ctx(&query, &ctx).await?;
+            if flow.network == "udp" {
+                response.encode_udp_response(&query)
+            } else {
+                response.try_encode()
+            }
         })
     }
     fn dns_hijack_timeout(&self) -> std::time::Duration {
