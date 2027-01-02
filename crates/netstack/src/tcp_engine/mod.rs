@@ -267,8 +267,10 @@ impl Conn {
     // Return the offered window even for an old segment: duplicate ACK
     // processing compares it with the previously accepted window.
     fn update_peer_window(&mut self, seg: &Segment) -> u64 {
+        // RFC 7323 §2.2: a retransmitted or crossed SYN-ACK can also
+        // reach this ACK path. A SYN window is always in bytes.
         let window = (seg.window as u64)
-            << if self.ws_enabled {
+            << if self.ws_enabled && seg.flags & FLAG_SYN == 0 {
                 self.peer_ws_shift
             } else {
                 0
@@ -1059,6 +1061,9 @@ impl TcpEngine {
         }
         conn.peer_wnd = seg.window as u64; // SYN window never scaled
         conn.peer_wnd_seq = seg.seq;
+        // A crossed SYN-ACK uses the same sequence as the SYN. Compare
+        // its ACK against our ISN, not zero (sequence numbers wrap).
+        conn.peer_wnd_ack = conn.send_isn;
         conn.receive_capacity = params.receive_base;
         conn.published_edge = conn.receive_capacity as i64;
         conn.cong = Congestion::new(self.config.congestion, conn.mss);
@@ -4804,6 +4809,71 @@ mod tests {
                 30,
             );
             assert!(e.cwnd_bytes(id) > iw, "{kind:?} grows on ACK");
+        }
+    }
+
+    #[test]
+    fn p1_f02_ipv6_ecn_is_independent_of_flow_label() {
+        let mut packet = vec![0; 60];
+        packet[0] = 0x6f;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = PROTO_TCP;
+        packet[52] = 5 << 4;
+        for ecn in 0..4 {
+            for label in 0..4 {
+                packet[1] = 0xcf | (ecn << 4);
+                packet[2] = label << 6;
+                assert_eq!(parse_segment(&packet).unwrap().ecn, ecn);
+            }
+        }
+    }
+
+    #[test]
+    fn p1_f02_ipv6_ce_reaches_the_ack_path() {
+        let a = ("2001:db8::1".parse().unwrap(), 8000);
+        let b = ("2001:db8::2".parse().unwrap(), 443);
+        let (mut tx, mut rx) = (engine(), engine());
+        let id = tx.connect(a, b, 0).unwrap();
+        rx.accept_syn(&tx.take_output()[0], 1).unwrap();
+        tx.input(&rx.take_output()[0], 2);
+        rx.input(&tx.take_output()[0], 3);
+        tx.write(id, b"data", 4);
+        let mut packet = tx.take_output().remove(0);
+        packet[1] |= 0x30; // CE in Traffic Class, flow label unchanged.
+        rx.input(&packet, 5);
+        assert_eq!(rx.stats().ecn_ce_received, 1);
+        assert!(rx
+            .take_output()
+            .iter()
+            .any(|ack| parse_segment(ack).unwrap().flags & FLAG_ECE != 0));
+    }
+
+    #[test]
+    fn p1_f04_repeated_and_crossed_syn_ack_keep_raw_window() {
+        for crossed in [false, true] {
+            let mut e = engine();
+            let id = e.connect(CLIENT, SERVER, 0).unwrap();
+            let ack = parse_segment(&e.take_output()[0])
+                .unwrap()
+                .seq
+                .wrapping_add(1);
+            let opts = syn_options(1460, Some(7), false, false);
+            if crossed {
+                e.input(&server_packet(100, 0, FLAG_SYN, 9, &opts, &[], 0), 1);
+                assert_eq!(e.state(id), Some(TcpState::SynReceived));
+                let reply = e.take_output();
+                assert_eq!(parse_segment(&reply[0]).unwrap().window, u16::MAX);
+            }
+            let reply = server_packet(100, ack, FLAG_SYN | FLAG_ACK, 17, &opts, &[], 0);
+            e.input(&reply, 2);
+            assert_eq!(e.state(id), Some(TcpState::Established));
+            assert_eq!(e.conns[&id].peer_wnd, 17);
+            e.input(&reply, 3);
+            assert_eq!(e.conns[&id].peer_wnd, 17);
+            e.input(&server_packet(101, ack, FLAG_ACK, 19, &[], &[], 0), 4);
+            assert_eq!(e.conns[&id].peer_wnd, 19 << 7);
+            e.input(&reply, 5);
+            assert_eq!(e.conns[&id].peer_wnd, 19 << 7);
         }
     }
 

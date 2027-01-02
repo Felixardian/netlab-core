@@ -22,7 +22,7 @@ row below claims official interop. Rows marked "unit" are
 | TLS 入口 | 选择后端 | min/max 预检 | 实际版本校验 | 测试 |
 |---|---|---|---|---|
 | 普通 TCP | rustls | Resolver：min>max/未知版本/显式 1.0/1.1 报错（TLS 1.0/1.1 已删除，最低 1.2），offer = bounds ∩ {1.3,1.2} | Validator：协商版本/cipher/ALPN/验证结果 | unit `rustls_offered_versions_follow_bounds`；loopback 5 行 |
-| 固定 uTLS 与 randomized | CustomTls13 预检，合格 TCP 走 fork | 仅新建 TLS 1.3 连接。Firefox/Safari 的 HTTP/1.1 双版本路径见 `handwritten_tls12` | 版本、套件、ALPN 和验证结果 | `utls_fork::tests` |
+| 固定 uTLS 与 randomized | CustomTls13 预检，合格 TCP 走 fork | 仅新建 TLS 1.3 连接。Firefox/Safari 的双版本路径与 ALPN 无关，见 `handwritten_tls12` | 版本、套件、ALPN 和验证结果 | `utls_fork::tests` |
 | 360 / android | 360_11_0 / chrome_133 | 保留原名，实际规格按 TLS 1.3 能力预检，拨号时告警 | 受信静态 ECH 走手写路径，普通 TCP 与 REALITY 可走 fork | `fixed_fingerprints_resolve_with_parrot`、`remap_warning_is_scoped_to_the_actual_dial` |
 | REALITY | Custom TLS1.3，含 Vision 时也用目录指纹 | 需要 uTLS 和可用的 TLS 1.3 指纹。禁用 SNI、ECH、证书固定冲突和版本上限不足均预检。保留原有认证参数检查 | 只接受 TLS 1.3 和 RealityVerified | `reality_requires_utls_and_valid_key`、`batch99_reality_profiles_match_catalogue_even_with_vision` |
 | Vision（无 REALITY） | Custom TLS1.3，两个新别名使用实际规格，其他保留旧指纹 | Vision 与 ECH 冲突，版本上限不足时报错，保留矩阵豁免 | Validator | `vision_without_reality_keeps_legacy_shapes` |
@@ -59,8 +59,9 @@ row below claims official interop. Rows marked "unit" are
 | plain min1.2/max1.3 | rustls | supported_versions=1.3,1.2 | loopback 1.3 | insecure（测试配置） | 未跑 |
 | plain min>max | — | 无字节写出 | 预检报错 | — | 未跑 |
 | ECH | rustls | ech present；supported_versions=1.3 | 1.3（unit offer） | roots | 未跑 |
-| uTLS firefox | custom-tls13 | fingerprint=firefox；supported_versions=1.3；alpn=h2,http/1.1 | 1.3（unit offer） | roots | 未跑 |
-| uTLS max1.2 | — | 无字节写出（loopback 断言对端读不到） | 预检报错 | — | 未跑 |
+| uTLS firefox / safari | custom-tls13 | supported_versions=1.3,1.2，默认或自定义 ALPN | 内存握手 1.2 / 1.3 | roots | reF1nd-testing 客户端对照通过（1.2 服务端） |
+| Firefox max1.2 | custom-tls13 | supported_versions=1.2 | 双版本服务端协商 1.2 | roots | reF1nd-testing 的 Firefox 仍可协商 1.3，本实现遵守上限 |
+| Chrome max1.2 | — | 无字节写出 | 预检报错 | — | 未跑 |
 | 不符合静态配置条件的指纹 + ECH | — | 无字节写出 | 预检报错 | — | 未跑 |
 | REALITY | custom-tls13 | fingerprint + reality；supported_versions=1.3 | 1.3（unit offer） | reality-auth | 未跑 |
 | Vision splice | custom-tls13 | vision present；supported_versions=1.3 | 1.3（unit offer） | roots | 未跑 |

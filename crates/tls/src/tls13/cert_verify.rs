@@ -119,6 +119,13 @@ pub(crate) fn decode_pins(pins: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
         .collect()
 }
 
+type AnchorCache = std::sync::Mutex<
+    Option<(
+        Vec<u8>,
+        std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>>,
+    )>,
+>;
+
 /// Trust anchors derived from a root pool, cached by
 /// pool content (single-entry): the installed
 /// certificate store hands the same pool to every
@@ -128,6 +135,14 @@ pub(crate) fn decode_pins(pins: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
 pub(crate) fn anchors_for_roots(
     roots_der: &[Vec<u8>],
 ) -> std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>> {
+    static CACHE: AnchorCache = std::sync::Mutex::new(None);
+    cached_anchors(roots_der, &CACHE)
+}
+
+pub(crate) fn cached_anchors(
+    roots_der: &[Vec<u8>],
+    cache: &AnchorCache,
+) -> std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     for der in roots_der {
@@ -135,14 +150,7 @@ pub(crate) fn anchors_for_roots(
         hasher.update(der);
     }
     let key: Vec<u8> = hasher.finalize().to_vec();
-    type AnchorCache = std::sync::Mutex<
-        Option<(
-            Vec<u8>,
-            std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>>,
-        )>,
-    >;
-    static CACHE: AnchorCache = std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = cache.lock().unwrap();
     if let Some((cached_key, anchors)) = &*cache {
         if *cached_key == key {
             return anchors.clone();
