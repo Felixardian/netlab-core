@@ -253,26 +253,28 @@ fn load_manager_servers(
             // interface, family, address, port, name
             // (org.freedesktop.resolve1(5); the a(iayqs)
             // shape is SetLinkDNSEx/Link, not Manager).
-            let (
-                Some(DbusValue::Int32(index)),
-                Some(DbusValue::Int32(_family)),
-                Some(address),
-                Some(DbusValue::Uint16(port)),
-                Some(DbusValue::Str(server_name)),
-            ) = (
-                fields.first(),
-                fields.get(1),
-                fields.get(2),
-                fields.get(3),
-                fields.get(4),
-            )
-            else {
-                return Err(msg(format!("parse resolved property {name}Ex")));
+            // Accept both the Manager a(iiayqs) shape and
+            // the Link/SetLinkDNSEx a(iayqs) shape: resolved
+            // versions and property sources differ, and one
+            // unparseable entry must not fail the whole
+            // exchange (VM: every DNS hijack exchange died
+            // on this parse, curl could not resolve).
+            let parsed = match fields.as_slice() {
+                [DbusValue::Int32(index), DbusValue::Int32(_family), address, DbusValue::Uint16(port), DbusValue::Str(server_name)] => {
+                    Some((*index, address, *port, server_name))
+                }
+                [DbusValue::Int32(index), address, DbusValue::Uint16(port), DbusValue::Str(server_name)] => {
+                    Some((*index, address, *port, server_name))
+                }
+                _ => None,
+            };
+            let Some((index, address, port, server_name)) = parsed else {
+                continue;
             };
             servers.push(ManagerServer {
-                interface_index: *index,
+                interface_index: index,
                 address: dbus_byte_array(address),
-                port: *port,
+                port,
                 server_name: server_name.clone(),
             });
         }
