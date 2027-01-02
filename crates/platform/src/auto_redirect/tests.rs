@@ -37,9 +37,24 @@ fn verdict_mapping() {
         destination: "10.99.0.2:80".parse().unwrap(),
         first_payload: Vec::new(),
     };
+    // nftables mode: ACCEPT+mark (NF_REPEAT on the route
+    // output hook duplicated the first packet into the
+    // tun); iptables mode keeps REPEAT.
     assert_eq!(
         verdict_for(Some(&FlowAction::Bypass), &packet, false, 1, 2, 3),
+        (NF_ACCEPT, Some(2))
+    );
+    assert_eq!(
+        verdict_for(Some(&FlowAction::Bypass), &packet, true, 1, 2, 3),
         (NF_REPEAT, Some(2))
+    );
+    assert_eq!(
+        verdict_for(Some(&FlowAction::Flow), &packet, false, 1, 2, 3),
+        (NF_ACCEPT, Some(1))
+    );
+    assert_eq!(
+        verdict_for(Some(&FlowAction::Flow), &packet, true, 1, 2, 3),
+        (NF_REPEAT, Some(1))
     );
     assert_eq!(
         verdict_for(

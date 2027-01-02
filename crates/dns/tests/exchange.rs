@@ -1652,6 +1652,7 @@ fn resolved_scope_specs_and_selection() {
     let dns_ex = |index: i32, ip: [u8; 4], port: u16, name: &str| {
         V::Struct(vec![
             V::Int32(index),
+            V::Int32(2), // AF_INET family (Manager DNSEx a(iiayqs))
             V::Array(ip.iter().map(|byte| V::Byte(*byte)).collect()),
             V::Uint16(port),
             V::Str(name.to_string()),
@@ -1903,9 +1904,10 @@ async fn local_resolved_loads_scopes_over_mock_system_bus() {
                             vec![dict(vec![
                                 (
                                     "DNSEx",
-                                    "a(iayqs)",
+                                    "a(iiayqs)",
                                     V::Array(vec![V::Struct(vec![
                                         V::Int32(1),
+                                        V::Int32(2),
                                         V::Array(vec![
                                             V::Byte(127),
                                             V::Byte(0),

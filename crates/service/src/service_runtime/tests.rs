@@ -558,15 +558,16 @@ fn nq_stability_rpm_and_probe_interval() {
 #[test]
 fn dbus_resolved_properties_roundtrip() {
     // resolve1 Manager GetAll reply shape: a{sv} with
-    // DNSEx a(iayqs), Domains a(isb), DNSOverTLS s. The
+    // DNSEx a(iiayqs), Domains a(isb), DNSOverTLS s. The
     // local resolved client parses exactly this.
     let dict = DbusValue::Array(vec![
         DbusValue::DictEntry(
             Box::new(DbusValue::Str("DNSEx".into())),
             Box::new(DbusValue::Variant(
-                "a(iayqs)".into(),
+                "a(iiayqs)".into(),
                 Box::new(DbusValue::Array(vec![DbusValue::Struct(vec![
                     DbusValue::Int32(1),
+                    DbusValue::Int32(2),
                     DbusValue::Array(vec![
                         DbusValue::Byte(127),
                         DbusValue::Byte(0),
