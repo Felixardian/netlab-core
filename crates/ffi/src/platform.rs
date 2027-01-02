@@ -285,6 +285,11 @@ fn tun_options_for_host(
         "dns_mode": dns_mode,
         "dns_address": effective_dns_address(options)?,
         "auto_route": options.auto_route,
+        "auto_redirect": options.auto_redirect,
+        "auto_redirect_input_mark": options.auto_redirect_input_mark,
+        "auto_redirect_output_mark": options.auto_redirect_output_mark,
+        "auto_redirect_reset_mark": options.auto_redirect_reset_mark,
+        "auto_redirect_nfqueue": options.auto_redirect_nfqueue,
         "strict_route": options.strict_route,
         "route_address": options.route_address,
         "route_range": ranges,
@@ -326,6 +331,31 @@ impl CallbackTunPlatform {
 }
 
 impl TunPlatform for CallbackTunPlatform {
+    fn handled_fields(&self) -> &'static [&'static str] {
+        // Android auto_redirect v1: the host owns the root
+        // netfilter installation (official sing-tun runs the
+        // whole core as root; here the app process cannot).
+        // The kernel exports the fields via tun_options_json
+        // and the host either installs via its root helper
+        // or logs and falls back to plain TUN. Default off
+        // in the client; never silently claim redirect.
+        #[cfg(target_os = "android")]
+        {
+            &[
+                "auto_redirect",
+                "auto_redirect_input_mark",
+                "auto_redirect_output_mark",
+                "auto_redirect_reset_mark",
+                "auto_redirect_nfqueue",
+                "auto_redirect_iproute2_fallback_rule_index",
+            ]
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            &[]
+        }
+    }
+
     fn validate_tun(&self, tag: &str, options: &TunOptions) -> Result<(), CoreError> {
         // Validate before an adopted descriptor can be removed from its map.
         effective_dns_address(options)?;

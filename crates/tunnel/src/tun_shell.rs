@@ -189,7 +189,7 @@ pub fn packet_channel_from_fd_batched(
         } else {
             limit
         };
-        let mut slot = vec![0u8; 65535];
+        let mut slot = vec![0u8; 65575]; // 40 + 65535 max IPv6 packet
         let mut batch = Vec::with_capacity(burst);
         let mut ready = false;
         loop {
