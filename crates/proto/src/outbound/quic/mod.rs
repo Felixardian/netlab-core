@@ -723,6 +723,8 @@ enum StreamResponse {
 /// response header is consumed lazily on first read (official
 /// clientConn.Read), buffering until it is complete.
 pub struct QuicStream {
+    // Retry with borrowed slices while Quinn has little or no write credit.
+    vectored_backpressure: bool,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     response: StreamResponse,
@@ -735,6 +737,7 @@ impl QuicStream {
 
     pub fn new_hy1(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
+            vectored_backpressure: false,
             send,
             recv,
             response: StreamResponse::Header {
@@ -746,6 +749,7 @@ impl QuicStream {
 
     fn new(send: quinn::SendStream, recv: quinn::RecvStream, hy2_response: bool) -> Self {
         Self {
+            vectored_backpressure: false,
             send,
             recv,
             response: if hy2_response {
@@ -891,6 +895,35 @@ impl AsyncRead for QuicStream {
     }
 }
 
+// Match the TUN bridge's batch budget. No waiting for more slices, and no
+// per-stream staging allocation. Quinn takes ownership of the gathered bytes.
+const QUIC_WRITE_LIMIT: usize = 64 * 1024;
+
+fn gather_write(slices: &[std::io::IoSlice<'_>]) -> Option<bytes::Bytes> {
+    let first = slices.first()?;
+    if first.len() >= QUIC_WRITE_LIMIT {
+        return None;
+    }
+    let mut len = first.len();
+    for part in &slices[1..] {
+        len += part.len().min(QUIC_WRITE_LIMIT - len);
+        if len == QUIC_WRITE_LIMIT {
+            break;
+        }
+    }
+    if len == first.len() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(len);
+    for part in slices {
+        buf.extend_from_slice(&part[..part.len().min(len - buf.len())]);
+        if buf.len() == len {
+            break;
+        }
+    }
+    Some(buf.into())
+}
+
 impl AsyncWrite for QuicStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -902,6 +935,44 @@ impl AsyncWrite for QuicStream {
             Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e.to_string()))),
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        use std::future::Future;
+
+        let Some(start) = bufs.iter().position(|b| !b.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        let bufs = &bufs[start..];
+        if !self.vectored_backpressure {
+            if let Some(data) = gather_write(bufs) {
+                let len = data.len();
+                let mut chunks = [data];
+                // write_chunks is cancel-safe. Poll once: Pending consumed
+                // nothing, and a partial write commits only the returned prefix.
+                let result = {
+                    let write = std::pin::pin!(self.send.write_chunks(&mut chunks));
+                    write.poll(cx)
+                };
+                self.vectored_backpressure =
+                    !matches!(&result, Poll::Ready(Ok(w)) if w.bytes == len);
+                return result.map(|r| {
+                    r.map(|w| w.bytes)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                });
+            }
+        }
+        let result = self.as_mut().poll_write(cx, &bufs[0]);
+        self.vectored_backpressure = !matches!(result, Poll::Ready(Ok(n)) if n == bufs[0].len());
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -918,6 +989,23 @@ impl AsyncWrite for QuicStream {
 mod tests {
     use super::*;
     use quic::quic::{salamander_decode, salamander_encode};
+
+    #[test]
+    fn quic_gather_preserves_order_and_caps_a_partial_last_slice() {
+        use std::io::IoSlice;
+        let empty = IoSlice::new(&[]);
+        let small = IoSlice::new(b"ab");
+        assert!(gather_write(&[]).is_none());
+        assert!(gather_write(&[small, empty]).is_none());
+        let full = vec![0x7b; QUIC_WRITE_LIMIT];
+        let large = IoSlice::new(&full);
+        assert!(gather_write(&[large, small]).is_none());
+        let parts = [small, empty, IoSlice::new(b"cd"), large, small];
+        let buf = gather_write(&parts).unwrap();
+        assert_eq!(buf.len(), QUIC_WRITE_LIMIT);
+        assert_eq!(&buf[..4], b"abcd");
+        assert_eq!(&buf[4..], &full[4..]);
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     #[tokio::test]
