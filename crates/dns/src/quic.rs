@@ -46,6 +46,7 @@ impl DnsRouter {
             send.write_all(&framed)
                 .await
                 .map_err(|e| msg(format!("dns quic write: {e}")))?;
+            common::power::DNS_QUIC.inc();
             let _ = send.finish();
             let mut len = [0u8; 2];
             recv.read_exact(&mut len)
@@ -147,6 +148,7 @@ impl DnsRouter {
                 .finish()
                 .await
                 .map_err(|e| msg(format!("dns h3: {e}")))?;
+            common::power::DNS_HTTPS.inc();
             let response = stream
                 .recv_response()
                 .await

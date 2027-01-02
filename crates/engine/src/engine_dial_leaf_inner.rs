@@ -59,7 +59,6 @@ impl Engine {
         target: &Target,
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
-        let ctx: Arc<dyn DialContext> = self.clone();
         // Groups resolve to a leaf below; restriction applies to leaves.
         if !matches!(
             self.kind_clone(tag),
@@ -130,7 +129,26 @@ impl Engine {
                 .await;
             }
         }
-        match self.dial_outbound_kind(tag)? {
+        let kind = self.dial_outbound_kind(tag)?;
+        let (host, port) = kind
+            .as_ref()
+            .and_then(OutboundKind::server_endpoint)
+            .unwrap_or((&target.host, target.port));
+        let permit = self.dial_gate.enter(tag, host, port)?;
+        permit
+            .run(Box::pin(self.dial_kind(tag, target, depth, kind)))
+            .await
+    }
+
+    async fn dial_kind(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+        depth: usize,
+        kind: Option<OutboundKind>,
+    ) -> Result<BoxStream, CoreError> {
+        let ctx: Arc<dyn DialContext> = self.clone();
+        match kind {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
@@ -170,7 +188,11 @@ impl Engine {
                 // Race addresses (staggered): serial connects
                 // burned 5s per blackholed IP and starved
                 // urltest probes of their budget.
-                match net::connect_tcp_any(&addrs).await {
+                common::power::DIAL.inc();
+                match net::connect_tcp_any(&addrs)
+                    .await
+                    .inspect_err(common::power::dial_failed)
+                {
                     Ok(stream) => {
                         // 140: PROXY header dst = actually
                         // connected peer, not addrs[0].

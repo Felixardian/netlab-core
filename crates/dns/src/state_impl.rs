@@ -173,6 +173,8 @@ impl DnsState {
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(EchCache::default()),
             doh_pool: Mutex::new(HashMap::new()),
+            dial_gate: Default::default(),
+            tls_gate: Default::default(),
             conn_pools: DnsConnPools::default(),
             doh_h2_pool: Mutex::new(HashMap::new()),
             doh_gates: Mutex::new(HashMap::new()),
@@ -347,6 +349,8 @@ impl DnsState {
     /// pooled connections (DoH pool here) and the cached
     /// network environment is recomputed.
     pub fn reset_network(&self) {
+        self.dial_gate.clear();
+        self.tls_gate.clear();
         self.doh_pool.lock().unwrap().clear();
         self.doh_h2_pool.lock().unwrap().clear();
         self.doh_gates.lock().unwrap().clear();

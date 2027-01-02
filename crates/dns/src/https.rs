@@ -136,6 +136,7 @@ impl DohRequest<'_> {
                     .send_data(bytes::Bytes::copy_from_slice(body), true)
                     .map_err(|e| H2Failure::transport("body", e))?;
             }
+            common::power::DNS_HTTPS.inc();
             let response = response
                 .await
                 .map_err(|e| H2Failure::transport("response", e))?;
@@ -823,6 +824,7 @@ impl DnsRouter {
         strict_media: bool,
     ) -> Result<(Message, bool), CoreError> {
         tls.write_all(request).await?;
+        common::power::DNS_HTTPS.inc();
         // Read the HTTP response by framing, not to EOF: DoH
         // servers (e.g. Tencent 1.12.12.12) close without TLS
         // close_notify, and rustls read_to_end then errors with

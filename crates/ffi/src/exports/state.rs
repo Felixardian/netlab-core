@@ -272,7 +272,8 @@ pub(crate) unsafe fn impl_status(
                     "traffic_up": traffic_up,
                     "traffic_down": traffic_down,
                     "connections": connections,
-                    "connection_revision": connection_revision,
+                    "power": common::power::snapshot(),
+                "connection_revision": connection_revision,
                     "udp_sessions": engine.udp_session_count(),
                     "inbounds": engine.inbounds_info().iter()
                         .map(|i| json!({"tag": i.tag, "type": i.outbound_type}))

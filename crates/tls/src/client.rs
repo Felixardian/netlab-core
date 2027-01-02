@@ -393,9 +393,21 @@ async fn tls_wrap_alpn_inner(
         resolved.validate_handshake_result(&negotiated)?;
         Ok((stream, negotiated.alpn))
     };
-    tokio::time::timeout(timeout, handshake)
-        .await
-        .map_err(|_| msg("tls: handshake timeout"))?
+    measured_handshake(timeout, handshake).await
+}
+
+async fn measured_handshake<T>(
+    timeout: std::time::Duration,
+    handshake: impl std::future::Future<Output = Result<T, CoreError>>,
+) -> Result<T, CoreError> {
+    common::power::TLS.inc();
+    match tokio::time::timeout(timeout, handshake).await {
+        Ok(result) => result.inspect_err(|_| common::power::tls_failed(false)),
+        Err(_) => {
+            common::power::tls_failed(true);
+            Err(msg("tls: handshake timeout"))
+        }
+    }
 }
 
 /// secp521r1 key exchange for rustls. The aws-lc-rs provider
@@ -1198,9 +1210,7 @@ async fn tls_wrap_exporter_inner(
         resolved.validate_handshake_result(&negotiated)?;
         Ok((stream, exported))
     };
-    tokio::time::timeout(resolved.handshake_timeout, handshake)
-        .await
-        .map_err(|_| msg("tls: handshake timeout"))?
+    measured_handshake(resolved.handshake_timeout, handshake).await
 }
 
 /// Like `tls_wrap`, also returning the peer leaf certificate
@@ -1239,9 +1249,8 @@ pub async fn tls_wrap_peer_certificate(
             peer_certificate.ok_or_else(|| msg("tls: peer presented no certificate"))?;
         Ok::<_, CoreError>((stream, peer_certificate))
     };
-    let (stream, peer_certificate) = tokio::time::timeout(resolved.handshake_timeout, handshake)
-        .await
-        .map_err(|_| msg("tls: handshake timeout"))??;
+    let (stream, peer_certificate) =
+        measured_handshake(resolved.handshake_timeout, handshake).await?;
     Ok((
         common::preserve_raw_fd(stream, underlay_fd),
         peer_certificate,

@@ -48,6 +48,7 @@ pub(crate) struct GroupConnection {
 /// manager weakly, exactly as they held the engine
 /// weakly before.
 pub struct GroupManager {
+    pub(crate) probe_gate: common::dial_gate::DialGate,
     // Keep a temporarily absent preferred tag private. Public selections
     // still expose only members that can currently be used.
     network_paused: tokio::sync::watch::Sender<bool>,
@@ -116,6 +117,7 @@ impl GroupManager {
     /// is not stored).
     pub fn new(outbounds: &[common::Outbound], urltest_unified_delay: bool) -> Arc<Self> {
         Arc::new(Self {
+            probe_gate: Default::default(),
             network_paused: tokio::sync::watch::Sender::new(false),
             provider_selectors: outbounds
                 .iter()
@@ -150,6 +152,10 @@ impl GroupManager {
             urltest_unified_delay,
             host: Mutex::new(None),
         })
+    }
+
+    pub fn reset_probe_backoff(&self) {
+        self.probe_gate.clear();
     }
 
     pub fn set_network_paused(&self, paused: bool) {

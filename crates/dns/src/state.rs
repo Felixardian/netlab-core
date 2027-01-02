@@ -150,6 +150,8 @@ pub struct DnsState {
     /// Shared multiplexing connections for the udp/tcp/tls
     /// transports (dns/transport/multiplexer.go), keyed by
     /// server identity; see conn_pool.rs.
+    pub(crate) dial_gate: common::dial_gate::DialGate,
+    pub(crate) tls_gate: common::dial_gate::DialGate,
     pub conn_pools: DnsConnPools,
     /// Shared HTTP/2 DoH sessions per server identity: unlike
     /// HTTP/1.1 (exclusive checkout from `doh_pool`), an h2
