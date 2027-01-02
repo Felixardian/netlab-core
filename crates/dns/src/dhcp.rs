@@ -307,6 +307,7 @@ impl DnsRouter {
             let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
             let conn = Box::pin(self.ctx().listen_packet_leaf(&leaf, &dst, inbound)).await?;
             conn.send_to(&query.encode(), &dst).await?;
+            common::power::DNS_UDP.inc();
             let deadline = Instant::now() + timeout.saturating_sub(Duration::from_millis(50));
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());

@@ -146,6 +146,7 @@ pub(super) async fn serve_frame_session_with_keepalive(
                     let _ = dead_tx.send(());
                     return;
                 }
+                common::power::YAMUX_PING.inc();
             }
         });
     }

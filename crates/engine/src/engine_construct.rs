@@ -215,6 +215,7 @@ impl Engine {
             route: route_manager,
             tunnel: tunnel_manager,
             trim_gate: Mutex::new(common::TrimGate::default()),
+            dial_gate: Default::default(),
             proto_cache: ProtoCacheState {
                 interface_history: Mutex::new(HashMap::new()),
                 inbound_replay: Default::default(),

@@ -65,7 +65,9 @@ impl Engine {
             .await;
             if let Err(error) = &result {
                 let chain = adapter::group_chain_snapshot();
-                self.urltest_dial_failed(&chain, tag, error);
+                if !common::dial_gate::suppressed(error) {
+                    self.urltest_dial_failed(&chain, tag, error);
+                }
             }
             return result;
         }
@@ -90,7 +92,9 @@ impl Engine {
         match result {
             Ok(stream) => Ok(self.wrap_group_stream(stream, &groups, false)),
             Err(error) => {
-                self.urltest_dial_failed(&groups, tag, &error);
+                if !common::dial_gate::suppressed(&error) {
+                    self.urltest_dial_failed(&groups, tag, &error);
+                }
                 Err(error)
             }
         }

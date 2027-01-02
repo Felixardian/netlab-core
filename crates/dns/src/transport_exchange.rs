@@ -480,6 +480,8 @@ impl DnsRouter {
                     stream
                         .write_all(&frame_dns_message(&q.try_encode()?)?)
                         .await?;
+                    common::power::DNS_STREAM.inc();
+                    common::power::DNS_PROBE.inc();
                 }
                 let mut seen = [false; 2];
                 while !seen.iter().all(|v| *v) {
@@ -749,13 +751,24 @@ impl DnsRouter {
             };
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        let stream = tokio::time::timeout(
-            self.ctx_remaining(ctx),
-            net::with_dialer_options(remote.dialer.clone(), net::connect_tcp(addr)),
-        )
-        .await
-        .map_err(|_| msg(format!("dns: connect {}:{port} timeout", remote.server)))?
-        .map_err(|e| msg(format!("{}:{port}: {e}", remote.server)))?;
+        let permit = self.dns_state.dial_gate.enter("", &remote.server, port)?;
+        let stream = permit
+            .run(async {
+                common::power::DIAL.inc();
+                let stream = tokio::time::timeout(
+                    self.ctx_remaining(ctx),
+                    net::with_dialer_options(remote.dialer.clone(), net::connect_tcp(addr)),
+                )
+                .await
+                .map_err(|_| {
+                    common::power::dial_failed(&std::io::ErrorKind::TimedOut.into());
+                    msg(format!("dns: connect {}:{port} timeout", remote.server))
+                })?
+                .inspect_err(common::power::dial_failed)
+                .map_err(|e| msg(format!("{}:{port}: {e}", remote.server)))?;
+                Ok(stream)
+            })
+            .await?;
         Ok(Box::pin(stream))
     }
 }

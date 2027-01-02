@@ -107,6 +107,7 @@ pub async fn udp_exchange(
     let socket = net::bind_udp(bind).await?;
     socket.connect(addr).await?;
     socket.send(&query.encode()).await?;
+    common::power::DNS_UDP.inc();
     // +1 byte detects datagrams larger than advertised size.
     let size = udp_recv_size(query);
     let mut buf = vec![0u8; size + 1];
@@ -191,6 +192,7 @@ where
     let framed = frame_dns_message(&query.try_encode()?)?;
     tokio::time::timeout(timeout, async {
         stream.write_all(&framed).await?;
+        common::power::DNS_STREAM.inc();
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).await?;
         let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
@@ -258,15 +260,25 @@ impl DnsRouter {
         // would misread that as this connection wanting the
         // TLS1.3-only CustomTls13 backend, breaking plain
         // TLS1.2 DoH upstreams (alert 70 / 0xc02b rejected).
-        common::without_vision_splice(async {
-            tls::tls::with_ech_config_query(
-                self.dns_ech_query_handler(remote),
-                Box::pin(tls::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
-            )
+        let port = remote
+            .server_port
+            .filter(|p| *p != 0)
+            .unwrap_or(if default_alpn.is_empty() { 853 } else { 443 });
+        let permit = self.dns_state.tls_gate.enter(
+            remote.detour.as_deref().unwrap_or(""),
+            &remote.server,
+            port,
+        )?;
+        permit
+            .run(common::without_vision_splice(async {
+                tls::tls::with_ech_config_query(
+                    self.dns_ech_query_handler(remote),
+                    Box::pin(tls::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
+                )
+                .await
+            }))
             .await
-        })
-        .await
-        .map_err(|e| msg(format!("dns: tls handshake: {e}")))
+            .map_err(|e| msg(format!("dns: tls handshake: {e}")))
     }
 }
 

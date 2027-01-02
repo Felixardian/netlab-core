@@ -611,7 +611,11 @@ impl Engine {
         // Race addresses (staggered) instead of serial 5s
         // timeouts per blackholed IP (see connect_tcp_any).
         DialStage::Socket.mark();
-        match net::connect_tcp_any(&addrs).await {
+        common::power::DIAL.inc();
+        match net::connect_tcp_any(&addrs)
+            .await
+            .inspect_err(common::power::dial_failed)
+        {
             Ok(stream) => Ok(Box::pin(stream)),
             Err(e) => Err(msg(format!("connect {server}:{server_port}: {e}"))),
         }
