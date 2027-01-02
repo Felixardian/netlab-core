@@ -123,7 +123,9 @@ impl Permit<'_> {
         mut self,
         future: F,
     ) -> Result<T, CoreError> {
-        let (result, reason) = power::observe(future).await;
+        // Box: gated futures sit inside recursive DNS/dial paths; inlining
+        // them overflowed test thread stacks (36 SIGABRT in CI).
+        let (result, reason) = power::observe(Box::pin(future)).await;
         let outcome = match (&result, reason) {
             (Ok(_), _) => Outcome::Success,
             (Err(_), Some(_)) => Outcome::Failure,
