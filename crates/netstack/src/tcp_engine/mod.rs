@@ -1034,23 +1034,47 @@ impl TcpEngine {
     /// `None` when capacity drops it silently (sing-tun
     /// handleTCPSyn) or the packet is not a pure SYN.
     pub fn accept_syn(&mut self, packet: &[u8], now_ms: u64) -> Option<ConnId> {
+        self.open_syn(packet, now_ms, false)
+    }
+
+    /// Charge the normal half-open capacity without sending anything.
+    /// The TUN bridge calls confirm_syn on dial success, abort on failure.
+    pub fn reserve_syn(&mut self, packet: &[u8], now_ms: u64) -> Option<ConnId> {
+        self.open_syn(packet, now_ms, true)
+    }
+
+    fn open_syn(&mut self, packet: &[u8], now_ms: u64, defer: bool) -> Option<ConnId> {
         let seg = parse_segment(packet)?;
         if seg.flags & FLAG_SYN == 0 || seg.flags & FLAG_ACK != 0 {
             return None;
         }
-        if let Some(&id) = self.index.get(&(seg.src, seg.dst)) {
-            self.input(packet, now_ms);
-            return Some(id);
+        let key = (seg.src, seg.dst);
+        if let Some(&id) = self.index.get(&key) {
+            self.input_segment(id, seg, Cow::Borrowed(packet), now_ms);
+            // A new ISN may have replaced the old id.
+            return self.index.get(&key).copied();
         }
+        self.install_syn(&seg, packet, now_ms, defer)
+    }
+
+    fn install_syn(
+        &mut self,
+        seg: &Segment,
+        packet: &[u8],
+        now_ms: u64,
+        defer: bool,
+    ) -> Option<ConnId> {
         if !self.admit() {
             return None;
         }
         let id = self.new_conn((seg.src, seg.dst), TcpState::SynReceived, now_ms);
-        self.negotiate_server(id, &seg, now_ms);
-        self.emit_syn_ack(id, now_ms);
+        self.negotiate_server(id, seg);
+        if !defer {
+            self.confirm_syn(id, now_ms);
+        }
         if seg.payload_len() > 0 {
-            // Data on SYN: queue as out-of-order until the
-            // handshake completes (no TFO cookie semantics).
+            // The TUN bridge holds SYN data until the final ACK.
+            // This does not negotiate a TCP Fast Open cookie.
             self.receive_data(
                 id,
                 0,
@@ -1062,7 +1086,7 @@ impl TcpEngine {
         Some(id)
     }
 
-    fn negotiate_server(&mut self, id: ConnId, seg: &Segment, now_ms: u64) {
+    fn negotiate_server(&mut self, id: ConnId, seg: &Segment) {
         let params = self.params;
         let conn = self.conns.get_mut(&id).unwrap();
         conn.peer_isn = seg.seq;
@@ -1091,8 +1115,23 @@ impl TcpEngine {
         conn.receive_capacity = params.receive_base;
         conn.published_edge = conn.receive_capacity as i64;
         conn.cong = Congestion::new(self.config.congestion, conn.mss);
+        // Also disarm the active-open SYN timer on a crossed SYN.
+        conn.syn_deadline_ms = None;
+        conn.syn_attempts = 0;
+    }
+
+    /// Start retransmission time at the first SYN-ACK, never at dial start.
+    /// A late or repeated completion cannot revive a removed or reset flow.
+    pub fn confirm_syn(&mut self, id: ConnId, now_ms: u64) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if conn.state != TcpState::SynReceived || conn.syn_attempts != 0 {
+            return;
+        }
         conn.syn_deadline_ms = Some(now_ms + SYNACK_RETRANSMIT_MS);
         conn.syn_attempts = 1;
+        self.emit_syn_ack(id, now_ms);
     }
 
     fn emit_syn_ack(&mut self, id: ConnId, now_ms: u64) {
@@ -1234,33 +1273,37 @@ impl TcpEngine {
             }
             return;
         }
+        let is_syn = seg.flags & (FLAG_SYN | FLAG_ACK) == FLAG_SYN;
+        if is_syn && state == TcpState::SynReceived && conn.peer_isn != seg.seq {
+            // Reuse the passive-open path, including its dial gate and
+            // any SYN payload. Only the final ACK can publish Established.
+            let defer = conn.syn_attempts == 0;
+            self.remove_conn(id);
+            self.events.push(TcpEvent::Reset(id));
+            self.install_syn(&seg, &packet, now_ms, defer);
+            return;
+        }
+        // While the bridge is dialing, neither a duplicate SYN nor an
+        // unsolicited ACK may start/complete the server handshake.
+        if state == TcpState::SynReceived && conn.syn_attempts == 0 {
+            if seg.flags & FLAG_RST != 0 && seg.seq == conn.ack_seq() {
+                self.reset_conn(id);
+            }
+            return;
+        }
         // Duplicate SYN handling (sing-tun handleTCPSyn).
-        if seg.flags & FLAG_SYN != 0 && seg.flags & FLAG_ACK == 0 {
+        if is_syn {
             if state == TcpState::SynSent {
                 // Simultaneous open.
-                let peer_isn = seg.seq;
-                self.negotiate_server(id, &seg, now_ms);
-                let conn = self.conns.get_mut(&id).unwrap();
-                conn.peer_isn = peer_isn;
                 conn.state = TcpState::SynReceived;
                 conn.state_since_ms = now_ms;
-                self.emit_syn_ack(id, now_ms);
+                self.negotiate_server(id, &seg);
+                self.confirm_syn(id, now_ms);
             } else if conn.peer_isn == seg.seq {
                 if state == TcpState::SynReceived {
                     self.emit_syn_ack(id, now_ms);
                 } else {
                     self.send_ack(id, now_ms);
-                }
-            } else if state == TcpState::SynReceived {
-                // Replaced by a new SYN: reset old, accept new.
-                self.remove_conn(id);
-                self.events.push(TcpEvent::Reset(id));
-                let packet_key = (seg.src, seg.dst);
-                if self.admit() {
-                    let new_id = self.new_conn(packet_key, TcpState::SynReceived, now_ms);
-                    self.negotiate_server(new_id, &seg, now_ms);
-                    self.emit_syn_ack(new_id, now_ms);
-                    self.events.push(TcpEvent::Established(new_id));
                 }
             } else {
                 // Challenge ACK, keep the established flow.
@@ -2482,10 +2525,14 @@ impl TcpEngine {
             return;
         };
         let seq = conn.seq_of(conn.tx_sent) + u32::from(conn.fin_sent);
-        let (ack, flags) = if matches!(conn.state, TcpState::SynSent | TcpState::SynReceived) {
-            (0, FLAG_RST)
-        } else {
-            (conn.ack_seq(), FLAG_RST | FLAG_ACK)
+        let (seq, ack, flags) = match conn.state {
+            // No SYN-ACK was sent. The client is still in SYN-SENT and
+            // will only accept a reset acknowledging its original SYN.
+            TcpState::SynReceived if conn.syn_attempts == 0 => {
+                (0, conn.ack_seq(), FLAG_RST | FLAG_ACK)
+            }
+            TcpState::SynSent | TcpState::SynReceived => (seq, 0, FLAG_RST),
+            _ => (seq, conn.ack_seq(), FLAG_RST | FLAG_ACK),
         };
         let packet = self.build_packet(conn, seq, ack, flags, &[], &[], 0, now_ms);
         if self.push_out(packet) {
@@ -4878,6 +4925,87 @@ mod tests {
             .take_output()
             .iter()
             .any(|ack| parse_segment(ack).unwrap().flags & FLAG_ECE != 0));
+    }
+
+    #[test]
+    fn p2_f05_replaced_syn_establishes_once_on_ack() {
+        let mut e = engine();
+        let client = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40000);
+        let server = (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443);
+        let segment = |seq, ack, flags| packet(client, server, seq, ack, flags, 4096, &[], &[], 0);
+        let old = e.accept_syn(&segment(10, 0, FLAG_SYN), 0).unwrap();
+        e.take_output();
+        let replacement = segment(20, 0, FLAG_SYN);
+        e.input(&replacement, 1);
+        let id = e.index[&(client, server)];
+        assert_ne!(old, id);
+        assert_eq!(e.state(old), None);
+        assert_eq!(e.state(id), Some(TcpState::SynReceived));
+        let syn_ack = parse_segment(&e.take_output()[0]).unwrap();
+        assert_eq!(syn_ack.ack, 21);
+        let before = e.take_events();
+        e.input(&replacement, 2);
+        assert_eq!(parse_segment(&e.take_output()[0]).unwrap().seq, syn_ack.seq);
+        assert!(e.take_events().is_empty());
+        let ack = segment(21, syn_ack.seq.wrapping_add(1), FLAG_ACK);
+        e.input(&ack, 3);
+        e.input(&ack, 4);
+        assert_eq!(e.state(id), Some(TcpState::Established));
+        let after = e.take_events();
+        assert_eq!(
+            (before, after),
+            (vec![TcpEvent::Reset(old)], vec![TcpEvent::Established(id)])
+        );
+    }
+
+    #[test]
+    fn p2_f09_only_confirmed_syn_can_retransmit_or_establish() {
+        let mut e = engine();
+        let client = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40000);
+        let server = (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443);
+        let syn = packet(client, server, 100, 0, FLAG_SYN, 4096, &[], b"early", 0);
+        let old_syn = packet(client, server, 99, 0, FLAG_SYN, 4096, &[], &[], 0);
+        let old = e.reserve_syn(&old_syn, 0).unwrap();
+        let id = e.reserve_syn(&syn, 1).unwrap();
+        assert_ne!(id, old);
+        assert_eq!(e.take_events(), [TcpEvent::Reset(old)]);
+        e.confirm_syn(old, 1);
+        assert_eq!(e.flow_count(), 1);
+        assert_eq!(e.next_deadline_ms(), None);
+        let ack = packet(
+            client,
+            server,
+            106,
+            e.conns[&id].send_isn.wrapping_add(1),
+            FLAG_ACK,
+            4096,
+            &[],
+            &[],
+            0,
+        );
+        e.input(&syn, 2);
+        e.input(&ack, 3);
+        e.poll(5000);
+        assert!(e.take_output().is_empty());
+        assert!(e.take_events().is_empty());
+        e.confirm_syn(id, 5000);
+        e.confirm_syn(id, 5001);
+        assert_eq!(e.take_output().len(), 1);
+        assert_eq!(e.next_deadline_ms(), Some(5000 + SYNACK_RETRANSMIT_MS));
+        e.poll(5000 + SYNACK_RETRANSMIT_MS);
+        assert_eq!(e.take_output().len(), 1);
+        e.input(&ack, 6000);
+        assert_eq!(e.take_events(), [TcpEvent::Established(id)]);
+        assert_eq!(e.read(id, 32, 6001), b"early");
+        e.forget(id);
+        let id = e.reserve_syn(&syn, 7000).unwrap();
+        e.input(
+            &packet(client, server, 106, 0, FLAG_RST, 0, &[], &[], 0),
+            7001,
+        );
+        e.confirm_syn(id, 7002);
+        assert!(e.is_reset(id));
+        assert!(e.take_output().is_empty());
     }
 
     #[test]
