@@ -107,6 +107,43 @@ pub async fn handle_vless(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UdpFraming {
+    Plain,
+    PacketAddr,
+    Xudp,
+}
+
+impl UdpFraming {
+    fn for_host(host: &str) -> Self {
+        match host {
+            crate::outbound::udp::PACKETADDR_MAGIC => Self::PacketAddr,
+            "v1.mux.cool" => Self::Xudp,
+            _ => Self::Plain,
+        }
+    }
+
+    fn reply(self, src: &UdpAddr, data: &[u8]) -> Result<Vec<u8>, CoreError> {
+        use crate::outbound::udp::{packetaddr_encode, xudp_encode};
+        // PacketAddr is carried *inside* a VLESS UDP length prefix.
+        // XUDP already supplies its own frame.
+        let packet;
+        let payload = match self {
+            Self::Xudp => return xudp_encode(false, src, data),
+            Self::Plain => data,
+            Self::PacketAddr => {
+                packet = packetaddr_encode(src, data)?;
+                &packet[..]
+            }
+        };
+        let len = u16::try_from(payload.len()).map_err(|_| msg("vless udp: packet too large"))?;
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        Ok(frame)
+    }
+}
+
 async fn handle_vless_udp(
     engine: Arc<dyn DialContext>,
     stream: BoxStream,
@@ -116,9 +153,7 @@ async fn handle_vless_udp(
     timeout: std::time::Duration,
     auth_user: Option<String>,
 ) -> Result<(), CoreError> {
-    use crate::outbound::udp::{packetaddr_encode, xudp_encode};
-    let magic = dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
-    let xudp = dst.host == "v1.mux.cool";
+    let framing = UdpFraming::for_host(&dst.host);
     let (rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) =
         tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
@@ -138,26 +173,9 @@ async fn handle_vless_udp(
                     None => break,
                 },
             };
-            let frame = if xudp {
-                match xudp_encode(false, &src, &data) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        adapter::record_vless_udp_reply_encode_failed();
-                        continue;
-                    }
-                }
-            } else if magic {
-                match packetaddr_encode(&src, &data) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        adapter::record_vless_udp_reply_encode_failed();
-                        continue;
-                    }
-                }
-            } else {
-                let mut f = (data.len() as u16).to_be_bytes().to_vec();
-                f.extend_from_slice(&data);
-                f
+            let Ok(frame) = framing.reply(&src, &data) else {
+                adapter::record_vless_udp_reply_encode_failed();
+                continue;
             };
             tokio::select! {
                 _ = &mut close_rx => break 'writer,
@@ -171,7 +189,7 @@ async fn handle_vless_udp(
         let _ = wr.shutdown().await;
     });
     let result = vless_udp_read_loop(
-        engine, rd, tag, source, bound, magic, xudp, timeout, reply_tx, auth_user,
+        engine, rd, tag, source, bound, framing, timeout, reply_tx, auth_user,
     )
     .await;
     let _ = close_tx.send(());
@@ -186,8 +204,7 @@ async fn vless_udp_read_loop(
     tag: &str,
     source: SocketAddr,
     bound: UdpAddr,
-    magic: bool,
-    xudp: bool,
+    framing: UdpFraming,
     timeout: std::time::Duration,
     reply_tx: tokio::sync::mpsc::Sender<(UdpAddr, Vec<u8>)>,
     auth_user: Option<String>,
@@ -198,7 +215,7 @@ async fn vless_udp_read_loop(
     loop {
         let packet: Vec<u8>;
         let mut packet_dst = bound.clone();
-        if xudp {
+        if framing == UdpFraming::Xudp {
             // Assemble the whole frame, then validate it with
             // the parser shared with the VMess path
             // (parse_xudp_frame): identical consistency rules
@@ -239,7 +256,7 @@ async fn vless_udp_read_loop(
             let data_len = u16::from_be_bytes(len) as usize;
             let mut data = vec![0u8; data_len];
             rd.read_exact(&mut data).await?;
-            if magic {
+            if framing == UdpFraming::PacketAddr {
                 let (decoded_dst, payload) = packetaddr_decode(&data)?;
                 packet_dst = decoded_dst;
                 packet = payload;
@@ -310,5 +327,41 @@ mod addon_tests {
         for bytes in [&[1, 0][..], &[10, 2, 1], &[18, 128], &[10, 255, 255, 255]] {
             assert!(read_flow(bytes).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn packetaddr_exact_marker_and_nested_length() {
+        let mode = UdpFraming::for_host("sp.packet-addr.v2fly.arpa");
+        assert_eq!(mode, UdpFraming::PacketAddr);
+        for host in [
+            "x.sp.packet-addr.v2fly.arpa",
+            "sp.v2.udp-over-tcp.arpa",
+            "sp.udp-over-tcp.arpa",
+        ] {
+            assert_eq!(UdpFraming::for_host(host), UdpFraming::Plain);
+        }
+        assert_eq!(UdpFraming::for_host("v1.mux.cool"), UdpFraming::Xudp);
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        assert_eq!(
+            mode.reply(&dst, b"x").unwrap(),
+            [0, 8, 1, 127, 0, 0, 1, 0, 53, b'x']
+        );
+        assert_eq!(UdpFraming::Plain.reply(&dst, b"x").unwrap(), [0, 1, b'x']);
+        let dst = UdpAddr::new("::1", 53);
+        let data = vec![0; u16::MAX as usize - 19];
+        let frame = mode.reply(&dst, &data).unwrap();
+        assert_eq!(&frame[..2], &[255, 255]);
+        assert_eq!(
+            crate::outbound::udp::packetaddr_decode(&frame[2..])
+                .unwrap()
+                .0,
+            dst
+        );
+        assert!(mode.reply(&dst, &vec![0; data.len() + 1]).is_err());
     }
 }

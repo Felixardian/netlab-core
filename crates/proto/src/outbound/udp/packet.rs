@@ -195,19 +195,58 @@ pub fn uot_magic_target(version: i64, inbound: &str) -> Target {
     }
 }
 
-/// Wrap a stream already dialed to the UoT magic destination as
-/// a packet conn (sing common/uot NewLazyConn, IsConnect=false):
-/// request `[0][destination socksaddr]` prepended to the first
-/// packet, then `[AddrParser address][u16 length][payload]`.
+/// UoT v2 over a stream already dialed to the magic destination.
 pub fn uot_packet_conn(stream: BoxStream, dst: &UdpAddr) -> Arc<dyn adapter::PacketConnection> {
+    uot_packet_conn_version(stream, dst, 2)
+}
+
+/// sing/common/uot/client.go: legacy streams start directly with
+/// addressed frames. Only v2 sends a lazy, non-connect request.
+pub fn uot_packet_conn_version(
+    stream: BoxStream,
+    dst: &UdpAddr,
+    version: i64,
+) -> Arc<dyn adapter::PacketConnection> {
     let (read, write) = tokio::io::split(stream);
-    let mut header = vec![0u8]; // isConnect = false
-    header.extend_from_slice(&socksaddr(&dst.host, dst.port));
+    let header = (version != 1).then(|| {
+        let mut request = vec![0]; // isConnect = false
+        request.extend_from_slice(&socksaddr(&dst.host, dst.port));
+        request
+    });
     Arc::new(UotPacketConn {
         write: tokio::sync::Mutex::new(write),
         read: tokio::sync::Mutex::new(read),
-        pending_header: tokio::sync::Mutex::new(Some(header)),
+        pending_header: tokio::sync::Mutex::new(header),
         scratch: tokio::sync::Mutex::new(Vec::new()),
         destination: dst.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uot_legacy_starts_with_address_v2_has_one_request() {
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        let next = UdpAddr::new("::1", 54);
+        for version in [1, 2, 0] {
+            let (mut peer, stream) = tokio::io::duplex(256);
+            let conn = uot_packet_conn_version(Box::pin(stream), &dst, version);
+            conn.send_to(b"a", &dst).await.unwrap();
+            conn.send_to(b"bc", &next).await.unwrap();
+            drop(conn);
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            let mut expected = Vec::new();
+            if version != 1 {
+                expected.extend_from_slice(&[0, 1, 127, 0, 0, 1, 0, 53]);
+            }
+            expected.extend_from_slice(&[0, 127, 0, 0, 1, 0, 53, 0, 1, b'a']);
+            expected.push(1);
+            expected.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            expected.extend_from_slice(&[0, 54, 0, 2, b'b', b'c']);
+            assert_eq!(wire, expected, "version {version}");
+        }
+    }
 }

@@ -1649,3 +1649,146 @@ async fn batch116_snell_userkey_matrix() {
         }
     }
 }
+
+// Use the real inbound, outbound, and direct UDP socket. A successful
+// send alone cannot tell us whether a peer received just a prefix.
+mod udp_interop {
+    use super::*;
+    use serde_json::{json, Value};
+    use singbox::udp::UdpAddr;
+    use tokio::net::UdpSocket;
+    use tokio::time::{timeout, Duration};
+
+    fn fresh_id() -> String {
+        let n = getrandom::u64().unwrap();
+        format!(
+            "{:08x}-{:04x}-4000-8000-{:012x}",
+            n >> 32,
+            n & 65535,
+            getrandom::u64().unwrap() >> 16
+        )
+    }
+
+    async fn exchange(mut inbound: Value, mut outbound: Value, sizes: &[usize]) {
+        require_udp();
+        let proto = inbound["type"].clone();
+        let version = inbound["version"].clone();
+        inbound["tag"] = json!("server");
+        inbound["listen"] = json!("127.0.0.1");
+        inbound["listen_port"] = json!(0);
+        let (_server, addrs) = start(
+            &json!({
+                "inbounds": [inbound], "outbounds": [{"type":"direct","tag":"direct"}]
+            })
+            .to_string(),
+        )
+        .await;
+        outbound["tag"] = json!("proxy");
+        outbound["server"] = json!("127.0.0.1");
+        outbound["server_port"] = json!(addrs["server"].port());
+        let (engine, _) = client(outbound.to_string()).await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = UdpAddr::new("127.0.0.1", echo.local_addr().unwrap().port());
+        let target = singbox::Target {
+            host: dst.host.clone(),
+            port: dst.port,
+            network: "udp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        let conn = timeout(Duration::from_secs(10), engine.listen_packet(&target))
+            .await
+            .expect("open UDP association")
+            .unwrap();
+        let mut buf = vec![0u8; 65536];
+        for (index, &size) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..size).map(|i| (i + index) as u8).collect();
+            let send_and_echo = async {
+                conn.send_to(&payload, &dst).await.unwrap();
+                let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+                assert_eq!(n, size, "request length");
+                assert!(buf[..n] == payload, "request content");
+                echo.send_to(&buf[..n], peer).await.unwrap();
+            };
+            let (src, reply) = timeout(Duration::from_secs(5), async {
+                // After the first round trip, poll the next read *before*
+                // sending. A pending read must not block the writer.
+                if index == 0 {
+                    send_and_echo.await;
+                    conn.recv_from().await
+                } else {
+                    tokio::join!(biased; conn.recv_from(), send_and_echo).0
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("UDP timeout {proto} {version} packet {index} size {size}"))
+            .unwrap();
+            assert_eq!(src, dst);
+            assert_eq!(reply.len(), size, "reply length");
+            assert!(reply == payload, "reply content");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn snell_pending_read_allows_next_send() {
+        for (version, lazy) in [(5, false), (6, false), (6, true)] {
+            let side = json!({"type":"snell","version":version,"psk":fresh_id()});
+            let mut outbound = side.clone();
+            if lazy {
+                outbound["quic_proxy_mode"] = json!(true);
+            }
+            exchange(side, outbound, &[32, 32, 32]).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn snell_v5_first_large_packet_is_atomic() {
+        let side = json!({"type":"snell","version":5,"psk":fresh_id()});
+        exchange(side.clone(), side, &[4096]).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn tuic_uni_large_packet() {
+        let (tls, cert) = tls_pair_json();
+        let user = json!({"uuid":fresh_id(),"password":fresh_id()});
+        let mut outbound = user.clone();
+        outbound["type"] = json!("tuic");
+        outbound["udp_relay_mode"] = json!("quic");
+        outbound["tls"] = json!({"enabled":true,"server_name":"localhost",
+            "alpn":["h3"],"certificate":serde_json::from_str::<Value>(&cert).unwrap()});
+        let mut inbound = json!({"type":"tuic","users":[user],
+            "tls":serde_json::from_str::<Value>(&tls).unwrap()});
+        inbound["tls"]["alpn"] = json!(["h3"]);
+        exchange(inbound, outbound, &[32, 1180, 1181, 1400, 4096, 32]).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn uot_legacy_and_v2() {
+        for version in [1, 2] {
+            for inbound in [
+                json!({"type":"socks"}),
+                json!({"type":"shadowsocks","method":"aes-128-gcm","password":fresh_id()}),
+            ] {
+                let mut outbound = inbound.clone();
+                outbound["udp_over_tcp"] = json!({"enabled":true,"version":version});
+                exchange(inbound, outbound, &[32, 1400, 32]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn vless_packetaddr_round_trip() {
+        let id = fresh_id();
+        exchange(
+            json!({"type":"vless","users":[{"uuid":id}]}),
+            json!({"type":"vless","uuid":id,"packet_encoding":"packetaddr"}),
+            &[32, 1400, 32],
+        )
+        .await;
+    }
+}

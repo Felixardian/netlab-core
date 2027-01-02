@@ -3,6 +3,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// sing-vmess/packetaddr.SeqPacketMagicAddress.
+pub const PACKETADDR_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
+
 pub fn packetaddr_encode(dst: &UdpAddr, payload: &[u8]) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     match dst.ip() {
