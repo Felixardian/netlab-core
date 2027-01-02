@@ -109,6 +109,20 @@ impl RouteManager {
         result
     }
 
+    /// Use the same file cap and format parser as startup. Do not install
+    /// rules, create watchers, or touch remote sets during a config check.
+    pub fn validate_local_rule_sets(&self) -> Result<(), CoreError> {
+        for set in &self.options.route.rule_sets {
+            if let RuleSetKind::Local { path, format } = &set.kind {
+                for tag in &set.tags {
+                    let path = path.replace("{tag}", tag);
+                    let content = self.read_rule_set_file_counted(&path)?;
+                    self.parse_rule_set_content(format, &content)?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn start_rule_sets_inner(self: &Arc<Self>) -> Result<(), CoreError> {
         // Precheck every entry before spawning any background
         // loop or installing anything: a config error in a
@@ -128,16 +142,10 @@ impl RouteManager {
                         return Err(msg("rule-set initial_path requires cache_file"));
                     }
                 }
-                RuleSetKind::Local { path, format } => {
-                    for tag in &set.tags {
-                        let path = path.replace("{tag}", tag);
-                        let content = self.read_rule_set_file_counted(&path)?;
-                        self.parse_rule_set_content(format, &content)?;
-                    }
-                }
-                RuleSetKind::Inline { .. } => {}
+                RuleSetKind::Local { .. } | RuleSetKind::Inline { .. } => {}
             }
         }
+        self.validate_local_rule_sets()?;
         // All remote initial loads run concurrently across
         // entries, not just within one entry's tags: configs
         // list each remote set as its own entry, so per-entry

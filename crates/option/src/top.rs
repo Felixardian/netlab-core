@@ -329,8 +329,50 @@ pub fn check_fragment(input: &str) -> Result<(), ConfigError> {
     decode(input, false).map(|_| ())
 }
 
+/// Decode one file before any cross-file merge. Repeated top-level route
+/// objects update the fields already decoded. An explicit rules array
+/// replaces the old array, including when it is empty.
+pub fn config_value(input: &str) -> Result<Value, serde_json::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::Deserializer;
+
+    struct ConfigObject;
+    impl<'de> Visitor<'de> for ConfigObject {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a configuration object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut root = Map::new();
+            while let Some((key, mut value)) = map.next_entry::<String, Value>()? {
+                if key == "route" {
+                    if !value.is_null() && !value.is_object() {
+                        return Err(A::Error::custom("route must be an object"));
+                    }
+                    if let (Some(Value::Object(previous)), Value::Object(fields)) =
+                        (root.get_mut(&key), &mut value)
+                    {
+                        previous.append(fields);
+                        continue;
+                    }
+                }
+                root.insert(key, value);
+            }
+            Ok(Value::Object(root))
+        }
+    }
+    let text = strip_json_comments(input);
+    if !text.trim_start().starts_with('{') {
+        return serde_json::from_str(&text);
+    }
+    let mut decoder = serde_json::Deserializer::from_str(&text);
+    let value = (&mut decoder).deserialize_map(ConfigObject)?;
+    decoder.end()?;
+    Ok(value)
+}
+
 fn decode(input: &str, complete: bool) -> Result<Options, ConfigError> {
-    let value = serde_json::from_str(&strip_json_comments(input))?;
+    let value = config_value(input)?;
     decode_value(&value, complete)
 }
 
@@ -2727,5 +2769,107 @@ mod parity_regressions {
             parse(r#"{"outbounds":[{"type":"direct","tag":""},{"type":"direct","tag":"0"}]}"#)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod config_p1 {
+    use super::{config_value, parse};
+    use serde_json::json;
+
+    #[test]
+    fn preferred_by_checks_every_member_and_nested_rule() {
+        for (section, supported, unsupported) in
+            [("route", "node", "direct"), ("dns", "hosts", "plain")]
+        {
+            let mut cfg = json!({
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "endpoints":[{"type":"tailscale","tag":"node"}],
+                "dns":{"servers":[
+                    {"type":"hosts","tag":"hosts"},
+                    {"type":"udp","tag":"plain","server":"127.0.0.1"}
+                ]},
+                "route":{"default_domain_resolver":"hosts"}
+            });
+            cfg[section]["rules"] = json!([{
+                "type":"logical","mode":"or","action":"reject",
+                "rules":[{"domain":"probe.test"},{"preferred_by":supported}]
+            }]);
+            parse(&cfg.to_string()).unwrap();
+            cfg[section]["rules"][0]["rules"][1]["preferred_by"] =
+                json!([supported, "absent", unsupported]);
+            let err = parse(&cfg.to_string()).err().unwrap().to_string();
+            assert!(
+                err.contains("preferred_by") && err.contains("absent") && err.contains(unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_route_updates_fields_without_concatenating_arrays() {
+        for input in [
+            r#"{"route":{"rules":[{"action":"reject"}]},"route":{}}"#,
+            r#"{"route":{},"route":{"rules":[{"action":"reject"}]}}"#,
+            r#"{"route":{"rules":[{"action":"reject"}]},"rou\u0074e":{"auto_detect_interface":true}}"#,
+        ] {
+            assert_eq!(parse(input).unwrap().route.rules.len(), 1);
+            assert_eq!(
+                config_value(input).unwrap()["route"]["rules"][0]["action"],
+                "reject"
+            );
+        }
+        let cleared = r#"{"route":{"rules":[{"action":"reject"}]},"route":{"rules":[]}}"#;
+        assert!(parse(cleared).unwrap().route.rules.is_empty());
+        assert!(parse(r#"{"route":{"final":"absent"},"route":{}}"#).is_err());
+        assert!(parse(r#"{"route":3,"route":{}}"#).is_err());
+    }
+
+    #[test]
+    fn http_resolver_is_required_for_named_proxy_with_or_without_detour() {
+        let mut cfg = json!({
+            "dns":{"servers":[{"type":"hosts","tag":"boot"}]},
+            "outbounds":[{"type":"http","tag":"proxy","server":"proxy.test","server_port":8080,
+                "domain_resolver":"missing"},{"type":"direct","tag":"hop","connect_timeout":"2s"}]
+        });
+        for detour in [false, true] {
+            if detour {
+                cfg["outbounds"][0]["detour"] = json!("hop");
+            }
+            cfg["outbounds"][0]["domain_resolver"] = json!("missing");
+            assert!(parse(&cfg.to_string())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing"));
+            cfg["outbounds"][0]["domain_resolver"] = json!({"server":"boot"});
+            parse(&cfg.to_string()).unwrap();
+        }
+        cfg["outbounds"][0]["server"] = json!("127.0.0.1");
+        cfg["outbounds"][0]["domain_resolver"] = json!("missing");
+        parse(&cfg.to_string()).unwrap();
+    }
+
+    #[test]
+    fn inner_resolver_is_checked_only_for_consumers() {
+        let mut cfg = json!({"dns":{"servers":[{"type":"hosts","tag":"boot"}]},
+            "outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080}]});
+        for version in ["4", "4a", "5"] {
+            cfg["outbounds"][0]["version"] = json!(version);
+            for missing in [json!("absent"), json!({"server":"absent"})] {
+                cfg["outbounds"][0]["inner_domain_resolver"] = missing;
+                assert_eq!(parse(&cfg.to_string()).is_err(), version == "4");
+            }
+            cfg["outbounds"][0]["inner_domain_resolver"] = json!("boot");
+            parse(&cfg.to_string()).unwrap();
+        }
+        cfg["endpoints"] =
+            json!([{"type":"tailscale","tag":"node","inner_domain_resolver":"absent"}]);
+        assert!(parse(&cfg.to_string())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("absent"));
+        cfg["endpoints"][0]["inner_domain_resolver"] = json!({"server":"boot"});
+        parse(&cfg.to_string()).unwrap();
     }
 }

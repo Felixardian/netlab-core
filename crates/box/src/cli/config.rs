@@ -108,7 +108,7 @@ fn read_entries(global: &Global) -> Result<Vec<Entry>, String> {
 fn merged_value(entries: &[Entry]) -> Result<Value, String> {
     let mut merged: Option<Value> = None;
     for entry in entries {
-        let value: Value = serde_json::from_str(&option::strip_json_comments(&entry.content))
+        let value: Value = option::config_value(&entry.content)
             .map_err(|e| format!("decode config at {}: {e}", entry.path))?;
         merged = Some(match merged {
             None => value,
@@ -192,6 +192,10 @@ fn precheck_with_mode(
     engine
         .validate_dns_startup()
         .map_err(|error| error.to_string())?;
+    engine
+        .route_manager()
+        .validate_local_rule_sets()
+        .map_err(|err| err.to_string())?;
     match engine.construction_error() {
         Some(error) => Err(error),
         None => Ok(options),
@@ -237,8 +241,7 @@ pub(super) fn cmd_format(global: &Global, write: bool) -> ExitCode {
         Err(e) => return fatal(&e),
     };
     for entry in &entries {
-        let value: Value = match serde_json::from_str(&option::strip_json_comments(&entry.content))
-        {
+        let value: Value = match option::config_value(&entry.content) {
             Ok(v) => v,
             Err(e) => return fatal(&format!("decode config at {}: {e}", entry.path)),
         };

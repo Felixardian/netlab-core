@@ -233,7 +233,8 @@ fn endpoint_device_fields_validation() {
     let parse_err = |json: &str| option::parse(json).unwrap_err().to_string();
     let wg = |extra: &str| {
         format!(
-            r#"{{"endpoints": [{{"type": "wireguard", "tag": "wg",
+            r#"{{"dns": {{"servers": [{{"type": "local", "tag": "local"}}]}},
+             "endpoints": [{{"type": "wireguard", "tag": "wg",
              "address": ["10.0.0.2/24"],
              "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
              "peers": [{{"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",

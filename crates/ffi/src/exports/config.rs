@@ -43,13 +43,20 @@ impl ServiceConfig {
 /// strict validation + construction-time validation (box.New:
 /// netns manager, DNS transport-manager checks), without
 /// starting anything. The C shim prechecks with the old listener
-/// alive. Configured hub starts retire the old instance first.
+/// alive. The hub also checks candidates with local rule sets before teardown.
 pub(crate) fn precheck_config(config: &str) -> Result<ServiceConfig, String> {
-    let config = ServiceConfig::parse(config)?;
+    precheck_prepared(ServiceConfig::parse(config)?)
+}
+
+pub(crate) fn precheck_prepared(config: ServiceConfig) -> Result<ServiceConfig, String> {
     let engine = Engine::from_prepared(config.prepared.clone());
     engine
         .validate_dns_startup()
         .map_err(|error| error.to_string())?;
+    engine
+        .route_manager()
+        .validate_local_rule_sets()
+        .map_err(|err| err.to_string())?;
     match engine.construction_error() {
         Some(error) => Err(error),
         None => Ok(config),
@@ -84,9 +91,7 @@ pub(crate) unsafe fn impl_format_config(
         if let Err(error) = option::parse(&config) {
             return fail(err_out, SBFFI_ERROR, error.to_string());
         }
-        match serde_json::from_str::<Value>(&option::strip_json_comments(&config))
-            .and_then(|value| serde_json::to_string_pretty(&value))
-        {
+        match option::config_value(&config).and_then(|value| serde_json::to_string_pretty(&value)) {
             Ok(text) => {
                 // Go FormatConfig re-applies the local-node marker.
                 let text = ::service::ui::preserve_config_nodes(&config, &text).unwrap_or(text);
