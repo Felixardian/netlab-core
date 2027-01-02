@@ -218,14 +218,14 @@ fn setup_namespace_thread(pid: u32) -> Result<(), String> {
             let mut request: libc::ifreq = std::mem::zeroed();
             request.ifr_name[0] = b'l' as libc::c_char;
             request.ifr_name[1] = b'o' as libc::c_char;
-            if libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) != 0 {
+            if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut request) != 0 {
                 return Err(format!(
                     "find lo: {}",
                     format_os_error(&std::io::Error::last_os_error())
                 ));
             }
             request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            if libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) != 0 {
+            if libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &request) != 0 {
                 return Err(format!(
                     "set lo up: {}",
                     format_os_error(&std::io::Error::last_os_error())
@@ -255,7 +255,7 @@ fn owns_user_namespace() -> bool {
     // NS_GET_OWNER_UID (linux/nsfs.h); ioctl returns the uid.
     const NS_GET_OWNER_UID: libc::c_ulong = 0xb701;
     // SAFETY: fd is a namespace handle.
-    let owner_uid = unsafe { libc::ioctl(user_namespace.as_raw_fd(), NS_GET_OWNER_UID) };
+    let owner_uid = unsafe { libc::ioctl(user_namespace.as_raw_fd(), NS_GET_OWNER_UID as _) };
     owner_uid >= 0 && owner_uid as u32 == effective_uid
 }
 
